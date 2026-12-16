@@ -1,0 +1,14 @@
+# Reapplies Last1 Panel settings at every login: NVIDIA vibrance is lost on
+# reboot and when a screen gets plugged back in (docs/DESIGN.md).
+# Enabled for every account by the package. With nothing saved it does nothing.
+[Unit]
+Description=Last1 Panel: screen vibrance and colors
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/last1-panel-cli watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

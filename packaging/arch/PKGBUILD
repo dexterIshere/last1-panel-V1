@@ -1,0 +1,108 @@
+# Last1 Panel Arch package. Built by packaging/arch/build.sh (CI or by hand)
+# from the current commit, then published on last1.fun: go-to-linux installs
+# it out of the box on CachyOS and keeps it updated. Nothing from the AUR:
+# nvibrant (MIT) ships inside, binaries taken as is from its PyPI release
+# (checksum verified). vkBasalt (zlib), built from its release, applies color
+# profiles to the game window only, under its own Vulkan layer name. Frame
+# generation (framegen/, based on afmf-linux, MIT) is built from this repo.
+pkgname=last1-panel
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="GPU and display settings for Linux gaming on Wayland: screen colors, vibrance, display modes, GPU tuning, per-game 3D settings"
+arch=('x86_64')
+url="https://last1.fun/last1-panel"
+license=('GPL-3.0-or-later' 'MIT' 'Zlib' 'BSD-3-Clause')
+depends=('webkit2gtk-4.1' 'gtk3' 'lcms2' 'hicolor-icon-theme' 'systemd' 'lact' 'libx11')
+makedepends=('cargo' 'bun' 'meson' 'cmake' 'ninja' 'glslang' 'spirv-headers' 'spirv-tools' 'vulkan-headers' 'vulkan-icd-loader')
+optdepends=(
+  'mangohud: on-screen performance and frame limiter for native games'
+  'kscreen: KDE Plasma screen settings (kscreen-doctor)'
+)
+options=('!lto' '!debug')
+_nvibrant=1.3.0
+_vkbasalt=0.3.2.10
+# commit tarball, dropped next to the PKGBUILD by build.sh (git archive)
+source=("$pkgname-$pkgver.tar.gz"
+  "nvibrant-$_nvibrant.whl::https://files.pythonhosted.org/packages/5e/fc/453cf625d659ffaac14ef5a89edd5ac1d9e5ff3708c120efd4a3ac145b22/nvibrant-$_nvibrant-py3-none-manylinux_2_17_x86_64.whl"
+  "nvibrant-$_nvibrant-license.txt::https://raw.githubusercontent.com/Tremeschin/nvibrant/v$_nvibrant/license.txt"
+  "https://github.com/DadSchoorse/vkBasalt/releases/download/v$_vkbasalt/vkBasalt-$_vkbasalt.tar.gz")
+noextract=("nvibrant-$_nvibrant.whl")
+sha256sums=('SKIP'
+  'd60a080b52e4a16e16d16a7d4b6405a32a3fe1b8ee0df65dc3685213ef0393e8'
+  '015b42dfc301724c0f8ac8de7658e36801a7a86463d91024bf173ee9ceec495f'
+  'eb196ff446fa36ec0ca99c4406d753c1fa210afddeec5e7a76e1c2e74ed605e3')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  bun install --frozen-lockfile
+  mkdir -p "$srcdir/nvibrant"
+  bsdtar -xf "$srcdir/nvibrant-$_nvibrant.whl" -C "$srcdir/nvibrant" 'nvibrant/resources/*'
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  # absolute path, the Tauri CLI runs cargo from src-tauri/
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$PWD/target"
+  # version shown in reports and last launch ("0.1.0.r149", not "0.1.0")
+  export LAST1_PANEL_RELEASE=$pkgver
+  # UI built into the binary (no Tauri bundle), then the games tool, no GTK
+  # or WebKit there
+  bun run tauri build --no-bundle -- --frozen
+  cargo build --frozen --release -p last1-panel-core --bin last1-panel-cli
+
+  # vkBasalt: just the lib, our layer manifest instead of theirs
+  arch-meson "$srcdir/vkBasalt-$_vkbasalt" "$srcdir/vkbasalt-build" -Dwith_json=false
+  meson compile -C "$srcdir/vkbasalt-build"
+
+  # frame generation: just the layer (the package manifest has the full path)
+  cmake -S framegen -B "$srcdir/framegen-build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+  ninja -C "$srcdir/framegen-build"
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$PWD/target"
+  cargo test --frozen --release -p last1-panel-core
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/last1-panel "$pkgdir/usr/bin/last1-panel"
+  install -Dm755 target/release/last1-panel-cli "$pkgdir/usr/bin/last1-panel-cli"
+  install -Dm644 packaging/last1-panel.desktop "$pkgdir/usr/share/applications/last1-panel.desktop"
+  install -Dm644 src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/last1-panel.png"
+  # small sizes rendered from the drawing (tools/make-app-icons.sh) so they
+  # stay sharp in the taskbar and tray
+  install -Dm644 src-tauri/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/last1-panel.png"
+  install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/last1-panel.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/last1-panel.png"
+  install -Dm644 packaging/last1-panel-apply.service "$pkgdir/usr/lib/systemd/user/last1-panel-apply.service"
+  # session service on for every account
+  install -dm755 "$pkgdir/usr/lib/systemd/user/default.target.wants"
+  ln -s ../last1-panel-apply.service "$pkgdir/usr/lib/systemd/user/default.target.wants/last1-panel-apply.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # nvibrant: one binary per NVIDIA driver version, Last1 Panel picks the one
+  # matching the installed driver (core/src/color/vibrance.rs)
+  install -dm755 "$pkgdir/usr/lib/last1-panel/nvibrant"
+  install -m755 "$srcdir"/nvibrant/nvibrant/resources/nvibrant-* "$pkgdir/usr/lib/last1-panel/nvibrant/"
+  install -Dm644 "$srcdir/nvibrant-$_nvibrant-license.txt" "$pkgdir/usr/share/licenses/$pkgname/nvibrant-LICENSE"
+
+  # vkBasalt: Vulkan layer only kicks in for a game launched with a color
+  # profile (LAST1_PANEL_COLOR=1, core/src/color/lut.rs)
+  install -Dm755 "$srcdir/vkbasalt-build/src/libvkbasalt.so" "$pkgdir/usr/lib/last1-panel/vkbasalt/libvkbasalt.so"
+  install -Dm644 packaging/last1-panel-color.json "$pkgdir/usr/share/vulkan/implicit_layer.d/last1-panel-color.json"
+  install -Dm644 "$srcdir/vkBasalt-$_vkbasalt/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/vkBasalt-LICENSE"
+  install -Dm644 "$srcdir/vkBasalt-$_vkbasalt/src/reshade/LICENSE.md" "$pkgdir/usr/share/licenses/$pkgname/vkBasalt-reshade-LICENSE"
+
+  # frame generation: explicit Vulkan layer, only on for a game Last1 Panel
+  # launches with VK_LOADER_LAYERS_ENABLE (sits below the implicit layers:
+  # MangoHud, vkBasalt, Steam overlay)
+  install -Dm755 "$srcdir/framegen-build/layer/libVkLayer_last1_framegen.so" "$pkgdir/usr/lib/last1-panel/framegen/libVkLayer_last1_framegen.so"
+  install -Dm644 packaging/last1-panel-framegen.json "$pkgdir/usr/share/vulkan/explicit_layer.d/last1-panel-framegen.json"
+  install -Dm644 framegen/LICENSE "$pkgdir/usr/share/licenses/$pkgname/afmf-linux-LICENSE"
+  install -Dm644 framegen/shaders/fidelityfx/LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/FidelityFX-LICENSE"
+  install -Dm644 framegen/NOTICE.md "$pkgdir/usr/share/licenses/$pkgname/framegen-NOTICE.md"
+}

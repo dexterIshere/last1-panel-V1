@@ -1,0 +1,521 @@
+// fake PC for `vite dev` outside Tauri, so the UI can be built and tested in a
+// browser. Never shipped in release builds.
+//
+// URL params:
+//   ?bureau=plasma        KDE Plasma (live colors), Hyprland otherwise
+//   ?carte=amd            AMD card (no vibrance, no DLSS)
+//   ?lact=arrete          LACT installed but stopped
+//   ?lact=absent          LACT not installed
+//   ?steam=ouvert         Steam running (launch options locked)
+//   ?page=display|mouse|gpu|games|perf   page shown at startup
+//   ?lang=en              english system
+//   ?maj=1                newer version on last1.fun
+//   ?nouveautes=1         release notes after an update
+//   ?ratbag=absent|vide   libratbag not installed, or no gaming mouse
+
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import type {
+  ColorAdjust,
+  ColorProfile,
+  GameProfile,
+  GamingMouse,
+  GamesSettings,
+  Output,
+  OutputChange,
+  SystemInfo,
+  Tuning,
+} from "$lib/api/types";
+import { app, type Section } from "$lib/state/app.svelte";
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function installMockBackend(): void {
+  const params = new URLSearchParams(window.location.search);
+  const plasma = params.get("bureau") === "plasma";
+  const amd = params.get("carte") === "amd";
+  let lactRunning = !["arrete", "absent"].includes(params.get("lact") ?? "");
+  const steamRunning = params.get("steam") === "ouvert";
+  const page = params.get("page");
+  if (page && ["colors", "display", "mouse", "gpu", "games", "clips", "perf"].includes(page)) app.section = page as Section;
+
+  const system: SystemInfo = {
+    version: "0.1.0",
+    lang: params.get("lang") === "en" ? "en" : "fr",
+    desktop: plasma ? "plasma" : "hyprland",
+    features: plasma
+      ? { primary: true, bitDepths: [0, 8, 10], liveColor: true, readOnly: null }
+      : { primary: false, bitDepths: [8, 10], liveColor: false, readOnly: null },
+    // ?gpus=hybride: Ryzen laptop (Vega iGPU) + GTX 1650
+    gpus: params.get("gpus") === "hybride" ? [
+      { card: "card0", pciSlot: "0000:05:00.0", vendor: "amd", name: "Radeon Vega Series / Radeon Vega Mobile Series", driver: "amdgpu", driverVersion: null, bootVga: true, integrated: true, games: false },
+      { card: "card1", pciSlot: "0000:01:00.0", vendor: "nvidia", name: "GeForce GTX 1650 Mobile / Max-Q", driver: "nvidia", driverVersion: "615.78.08", bootVga: false, integrated: false, games: true },
+    ] : [
+      amd
+        ? { card: "card1", pciSlot: "0000:03:00.0", vendor: "amd", name: "Radeon RX 7800 XT", driver: "amdgpu", driverVersion: null, bootVga: true, integrated: false, games: true }
+        : { card: "card1", pciSlot: "0000:01:00.0", vendor: "nvidia", name: "GeForce RTX 4070", driver: "nvidia", driverVersion: "595.58.03", bootVga: true, integrated: false, games: true },
+    ],
+    tools: { nvibrant: !amd, lact: params.get("lact") !== "absent", lactRunning, pacman: true, mangohud: true, dlssSwapper: true, steam: true },
+  };
+
+  const mode = (width: number, height: number, hz: number) => ({ width, height, refreshMhz: Math.round(hz * 1000) });
+  let outputs: Output[] = [
+    {
+      name: "DP-1",
+      label: "AW2723DF",
+      enabled: true,
+      primary: true,
+      modes: [mode(2560, 1440, 280), mode(2560, 1440, 240), mode(2560, 1440, 165), mode(2560, 1440, 144), mode(2560, 1440, 59.951), mode(1920, 1080, 240), mode(1920, 1080, 60), mode(1280, 720, 60)],
+      currentMode: mode(2560, 1440, 165),
+      preferredMode: mode(2560, 1440, 280),
+      position: { x: 0, y: 0 },
+      scale: 1,
+      rotation: "normal",
+      vrr: "fullscreen",
+      hdr: false,
+      bitDepth: plasma ? 0 : 8,
+      iccProfile: "",
+    },
+    {
+      name: "HDMI-A-1",
+      label: "LG TV SSCR2",
+      enabled: true,
+      primary: false,
+      modes: [mode(3840, 2160, 120), mode(3840, 2160, 60), mode(3840, 2160, 59.94), mode(1920, 1080, 120), mode(1920, 1080, 60)],
+      currentMode: mode(3840, 2160, 60),
+      preferredMode: mode(3840, 2160, 60),
+      position: { x: 2560, y: 0 },
+      scale: 2,
+      rotation: "normal",
+      vrr: "never",
+      hdr: true,
+      bitDepth: plasma ? 10 : 10,
+      iccProfile: "",
+    },
+  ];
+
+  const neutral = { brightness: 50, contrast: 50, gamma: 1 };
+  const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = {
+    "DP-1": { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 },
+    "HDMI-A-1": { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 },
+  };
+
+  let tuning: Tuning = { powerCap: null, fans: { mode: "auto" }, gpuOffset: null, memOffset: null };
+  let pending: Tuning | null = null;
+
+  const profile = (p: Partial<GameProfile>): GameProfile => ({
+    fpsLimit: null,
+    vsync: "app",
+    lowLatency: "app",
+    anisotropic: null,
+    dlssLatest: null,
+    dlssIndicator: null,
+    smoothMotion: null,
+    frameGeneration: null,
+    hdr: null,
+    overlay: null,
+    colorProfile: null,
+    ...p,
+  });
+  const guide = (b: number, c: number, g: number) => ({ brightness: b, contrast: c, gamma: g });
+  let tray = true;
+  let lowLatencyForced = true;
+  const perfFixed = new Set<string>();
+  const pointer = { mice: ["Logitech G502 HERO Gaming Mouse"], acceleration: true, speed: 0, unavailable: null };
+  let ratbagInstalled = params.get("ratbag") !== "absent";
+  const dpiChoices = Array.from({ length: 512 }, (_, i) => 50 + i * 50);
+  const gamingMice: GamingMouse[] = params.get("ratbag") === "vide" ? [] : [
+    {
+      id: "/org/freedesktop/ratbag1/device/hidraw3",
+      name: "Logitech G502 HERO Gaming Mouse",
+      profile: "/org/freedesktop/ratbag1/profile/hidraw3/p0",
+      stages: [400, 800, 1600, 3200, 6400].map((dpi, i) => ({ id: `/org/freedesktop/ratbag1/resolution/hidraw3/p0/r${i}`, dpi, active: i === 1 })),
+      dpiChoices,
+      rate: 500,
+      rateChoices: [125, 250, 500, 1000],
+    },
+  ];
+  let shadersFast = false;
+  let newsDismissed = false;
+  // ?clips=absent: gpu-screen-recorder not installed
+  const clipsState = {
+    installed: params.get("clips") !== "absent",
+    hotkeys: params.get("clips") !== "absent",
+    enabled: true,
+    // ?clips=vice: Vice handles clips
+    vice: params.get("clips") === "vice",
+    folder: "/home/joueur/Vidéos/Last1 Panel",
+    clips: [
+      { name: "ARC Raiders 2026-10-21 21-30-05", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 21-30-05.mp4", size: 48_200_000, modified: 1792617005 },
+      { name: "ARC Raiders 2026-10-21 20-58-41", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 20-58-41.mp4", size: 51_700_000, modified: 1792615121 },
+      { name: "DayZ 2026-10-20 23-12-09", path: "/home/joueur/Vidéos/Last1 Panel/DayZ 2026-10-20 23-12-09.mp4", size: 412_000_000, modified: 1792537929 },
+    ],
+  };
+  let sharingChoice: boolean | null = null;
+  // ?shaders=1: Steam compiles Cyberpunk 2077 shaders (90 s)
+  const shadersStart = Date.now();
+  let colorProfiles: ColorProfile[] = [
+    { id: "p1", name: "Arc Raiders", color: { red: guide(52, 47, 1.47), green: guide(52, 47, 1.47), blue: guide(62, 72, 1.65) }, vibrance: 50 },
+  ];
+  let gameSettings: GamesSettings = {
+    global: profile({ lowLatency: "on" }),
+    perGame: { "1091500": profile({ dlssLatest: true, fpsLimit: 117 }) },
+  };
+  const games = [
+    { appId: 1091500, name: "Cyberpunk 2077", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/Cyberpunk 2077", launchOptions: "$(command -v last1-panel-cli && echo run) %command%", wrapped: true },
+    { appId: 570, name: "Dota 2", installDir: "~/.local/share/Steam/steamapps/common/dota 2 beta", launchOptions: "", wrapped: false },
+    { appId: 1245620, name: "ELDEN RING", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/ELDEN RING", launchOptions: "PROTON_LOG=1 %command%", wrapped: false },
+    { appId: 2694490, name: "Path of Exile 2", installDir: "", launchOptions: "", wrapped: false },
+    { appId: 553850, name: "HELLDIVERS 2", installDir: "", launchOptions: "", wrapped: false },
+    { appId: 1172470, name: "Apex Legends", installDir: "", launchOptions: "", wrapped: false },
+  ];
+
+  const stats = () => {
+    const t = Date.now() / 1000;
+    const load = 80 + Math.sin(t / 3) * 15;
+    return amd
+      ? {
+          temperatures: { edge: 61 + Math.sin(t / 5) * 2, junction: 78 + Math.sin(t / 4) * 3, mem: 70 },
+          fanPercent: 41,
+          fanRpm: 1380,
+          fanAuto: tuning.fans.mode === "auto",
+          power: 210 + Math.sin(t) * 20,
+          powerCap: tuning.powerCap ?? 263,
+          powerCapMin: 223,
+          powerCapMax: 280,
+          powerCapDefault: 263,
+          gpuClock: 2410,
+          vramClock: 2425,
+          vramUsed: 7.1 * 1024 ** 3,
+          vramTotal: 16 * 1024 ** 3,
+          busyPercent: Math.round(load),
+        }
+      : {
+          temperatures: { GPU: 63 + Math.sin(t / 5) * 2, "GPU Hotspot": 75 + Math.sin(t / 4) * 3 },
+          fanPercent: tuning.fans.mode === "fixed" ? tuning.fans.percent : 45,
+          fanRpm: 1450,
+          fanAuto: tuning.fans.mode === "auto",
+          power: 165 + Math.sin(t) * 18,
+          powerCap: tuning.powerCap ?? 200,
+          powerCapMin: 100,
+          powerCapMax: 220,
+          powerCapDefault: 200,
+          gpuClock: 2715,
+          vramClock: 10501,
+          vramUsed: 5.4 * 1024 ** 3,
+          vramTotal: 12 * 1024 ** 3,
+          busyPercent: Math.round(load),
+        };
+  };
+
+  const applyChange = (c: OutputChange) => {
+    outputs = outputs.map((o) =>
+      o.name !== c.name
+        ? o
+        : {
+            ...o,
+            enabled: c.enabled ?? o.enabled,
+            primary: c.primary ?? o.primary,
+            currentMode: c.mode ?? o.currentMode,
+            position: c.position ?? o.position,
+            scale: c.scale ?? o.scale,
+            rotation: c.rotation ?? o.rotation,
+            vrr: c.vrr ?? o.vrr,
+            hdr: c.hdr ?? o.hdr,
+            bitDepth: c.bitDepth ?? o.bitDepth,
+          },
+    );
+  };
+
+  const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
+    system_info: () => system,
+    set_language: () => undefined,
+    outputs: () => outputs,
+    apply_outputs: async (args) => {
+      await wait(500);
+      (args.changes as OutputChange[]).forEach(applyChange);
+      return outputs;
+    },
+    color_state: (args) => {
+      const name = args.output as string;
+      const screen = outputs.find((o) => o.name === name);
+      return {
+        output: name,
+        adjust: colors[name].adjust,
+        vibrance: colors[name].vibrance,
+        vibranceUnavailable: amd ? "Vibrance du bureau : cartes NVIDIA seulement (Wayland ne la permet pas aux autres). Dans les jeux, elle passe par un profil de couleurs (Couleurs dans le jeu), sur toutes les cartes." : null,
+        colorUnavailable: screen?.hdr
+          ? "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR (désactivez le HDR dans Matériel › Écran)."
+          : null,
+        replacedProfile: null,
+      };
+    },
+    set_color: async (args) => {
+      await wait(plasma ? 60 : 700);
+      colors[args.output as string].adjust = args.adjust as ColorAdjust;
+    },
+    set_vibrance: async (args) => {
+      await wait(300);
+      colors[args.output as string].vibrance = args.percent as number;
+    },
+    gpu_devices: () => {
+      if (!lactRunning) throw "Le service LACT ne tourne pas (paquet lact, service lactd).";
+      return [
+        amd
+          ? { id: "1002:747E-1DA2:E453-0000:03:00.0", name: "Radeon RX 7800 XT", integrated: false, pciSlot: "0000:03:00.0" }
+          : { id: "10DE:2786-1458:4111-0000:01:00.0", name: "GeForce RTX 4070", integrated: false, pciSlot: "0000:01:00.0" },
+      ];
+    },
+    gpu_stats: () => stats(),
+    gpu_tuning: () => ({
+      tuning,
+      gpuOffset: amd ? null : { current: tuning.gpuOffset ?? 0, min: -1000, max: 1000 },
+      memOffset: amd ? null : { current: tuning.memOffset ?? 0, min: -2000, max: 3000 },
+      stats: stats(),
+    }),
+    gpu_try: async (args) => {
+      await wait(300);
+      pending = args.tuning as Tuning;
+      return 5;
+    },
+    gpu_confirm: (args) => {
+      if (args.keep && pending) tuning = pending;
+      pending = null;
+    },
+    update_available: () => (params.get("maj") ? "0.1.0.r12" : null),
+    install_update: async () => {
+      await wait(1500);
+      window.location.reload();
+    },
+    sharing: () => ({ asked: sharingChoice !== null, enabled: sharingChoice === true, goToLinux: !params.get("arch"), tester: false }),
+    set_sharing: (args) => {
+      sharingChoice = args.enabled as boolean;
+    },
+    quit: async () => {
+      window.location.reload();
+    },
+    shader_precache: () => {
+      const elapsed = (Date.now() - shadersStart) / 1000;
+      if (!params.get("shaders") || elapsed > 90) return null;
+      // six cores busy = 600 hundredths of a second per second
+      const alive = {
+        processes: 7,
+        cpuTicks: Math.round(elapsed * 600),
+        runningSecs: Math.round(3120 + elapsed),
+        threads: shadersFast ? 16 : 2,
+        cores: 16,
+        restartToSpeedUp: !shadersFast,
+      };
+      if (elapsed < 6) return { game: "Cyberpunk 2077", done: null, total: null, readable: true, ...alive };
+      return {
+        game: "Cyberpunk 2077",
+        done: Math.min(10_000, Math.round((elapsed - 6) * 120)),
+        total: 10_000,
+        readable: true,
+        ...alive,
+      };
+    },
+    news: () =>
+      params.get("nouveautes") && !newsDismissed
+        ? { version: "0.1.0.r95", notes: ["Votre carte graphique se libère d'un clic.", "Les portables Razer refroidissent pendant les jeux.", "La courbe de chaque partie, dans Performances."] }
+        : null,
+    dismiss_news: () => {
+      newsDismissed = true;
+    },
+    clips_state: async () => {
+      await wait(200);
+      return structuredClone(clipsState);
+    },
+    set_clips: (args) => {
+      clipsState.enabled = args.enabled as boolean;
+    },
+    install_clips: async () => {
+      await wait(1500);
+      clipsState.installed = true;
+      clipsState.hotkeys = true;
+    },
+    open_clip: () => undefined,
+    open_vice: () => undefined,
+    delete_clip: (args) => {
+      clipsState.clips = clipsState.clips.filter((c) => c.path !== args.path);
+    },
+    mouse_state: async () => {
+      await wait(250);
+      return { pointer: structuredClone(pointer), ratbag: { installed: ratbagInstalled, mice: structuredClone(ratbagInstalled ? gamingMice : []) } };
+    },
+    set_pointer: async (args) => {
+      await wait(150);
+      pointer.acceleration = args.acceleration as boolean;
+      pointer.speed = args.speed as number;
+    },
+    set_mouse_hardware: async (args) => {
+      await wait(700);
+      const mouse = gamingMice.find((m) => m.id === args.id)!;
+      const dpis = args.dpis as number[];
+      mouse.stages = mouse.stages.map((stage, i) => ({ ...stage, dpi: dpis[i], active: i === args.active }));
+      mouse.rate = args.rate as number | null;
+    },
+    install_ratbag: async () => {
+      await wait(1500);
+      ratbagInstalled = true;
+    },
+    speed_up_shaders: async () => {
+      await wait(2500);
+      shadersFast = true;
+    },
+    enable_lact: async () => {
+      await wait(1200);
+      lactRunning = true;
+      system.tools.lact = true;
+      system.tools.lactRunning = true;
+    },
+    games: () => ({
+      steam: true,
+      steamRunning,
+      games,
+      settings: structuredClone(gameSettings),
+      launchOption: "$(command -v last1-panel-cli && echo run) %command%",
+      colorProfiles: structuredClone(colorProfiles),
+      colorLayer: params.get("vkbasalt") !== "absent",
+      // ?testeur=1: tester PC, ?testeur=sans-couche: layer missing
+      frameGen: params.get("testeur")
+        ? {
+            installed: params.get("testeur") !== "sans-couche",
+            lsfg: params.get("testeur") === "lsfg",
+            lastGames: [
+              { game: "1091500", when: Math.floor(Date.now() / 1000) - 7200, loaded: true, presents: 182400, generated: 90120, heldBack: null, alert: null },
+              { game: "1245620", when: Math.floor(Date.now() / 1000) - 86400, loaded: true, presents: null, generated: null, heldBack: "swapchain 0x5: pass-through (surface capabilities unavailable)", alert: null },
+            ],
+          }
+        : null,
+      // ?smooth=non: card or driver without Smooth Motion
+      smoothMotion: params.get("smooth") !== "non",
+    }),
+    color_profiles: () => ({ profiles: structuredClone(colorProfiles), tray }),
+    save_color_profile: async (args) => {
+      await wait(150);
+      const next = Math.max(0, ...colorProfiles.map((p) => Number(p.id.slice(1)) || 0)) + 1;
+      const id = (args.id as string | null) ?? `p${next}`;
+      const profile: ColorProfile = { id, name: (args.name as string).trim() || "Sans nom", color: args.color as ColorAdjust, vibrance: args.vibrance as number };
+      colorProfiles = colorProfiles.some((p) => p.id === id) ? colorProfiles.map((p) => (p.id === id ? profile : p)) : [...colorProfiles, profile];
+      return structuredClone(profile);
+    },
+    apply_color_profile: async (args) => {
+      await wait(plasma ? 100 : 700);
+      const profile = colorProfiles.find((p) => p.id === args.id);
+      const name = args.output as string;
+      colors[name].adjust = structuredClone(profile?.color ?? { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } });
+      if (!amd) colors[name].vibrance = profile?.vibrance ?? 50;
+    },
+    set_tray: (args) => {
+      tray = args.shown as boolean;
+    },
+    delete_color_profile: async (args) => {
+      await wait(150);
+      colorProfiles = colorProfiles.filter((p) => p.id !== args.id);
+    },
+    save_game_settings: async (args) => {
+      await wait(200);
+      gameSettings = args.settings as GamesSettings;
+    },
+    performance_report: async () => {
+      await wait(400);
+      const open = (fix: string) => !perfFixed.has(fix);
+      const checks = [
+        ...(open("gpu-power-max")
+          ? [{ id: "gpu-limited", level: "warning", title: "Votre carte graphique peut aller plus vite", detail: "Elle est bridée à 170 W alors qu'elle peut aller à 180 W. Un clic la libère, pour de bon.", fix: "gpu-power-max" }]
+          : [{ id: "gpu-limited", level: "ok", title: "Votre carte graphique donne tout dans les jeux", detail: "Rien ne la retient. Pour encore plus d'images : DLSS en Qualité dans le jeu.", fix: null }]),
+        ...(open("x3d-cache")
+          ? [{ id: "x3d", level: "problem", title: "Les jeux tournent sans la 3D V-Cache", detail: "Processeur X3D en mode « frequency » : les jeux partent sur le bloc sans 3D V-Cache, beaucoup d'images en moins quand le processeur limite.", fix: "x3d-cache" }]
+          : [{ id: "x3d", level: "ok", title: "Jeux sur la 3D V-Cache", detail: "Mode « cache ».", fix: null }]),
+        ...(lowLatencyForced
+          ? [{ id: "low-latency", level: "warning", title: "Mode de faible latence forcé (Last1 Panel)", detail: "Une seule image préparée d'avance : quand le processeur et la carte prennent chacun autant de temps (jeux Unreal Engine 5), ils s'attendent l'un l'autre et les images par seconde chutent.", fix: "low-latency" }]
+          : []),
+        ...(open("ntsync")
+          ? [{ id: "ntsync", level: "warning", title: "NTSync absent", detail: "Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.", fix: "ntsync" }]
+          : [{ id: "ntsync", level: "ok", title: "NTSync", detail: "Disponible pour Proton.", fix: null }]),
+        ...(open("shader-cache")
+          ? [{ id: "shader-cache", level: "warning", title: "Cache des shaders limité à 1 Go", detail: "Les shaders d'un gros jeu (Unreal Engine 5) n'y tiennent pas et se recompilent à chaque partie : saccades, chutes d'images par seconde.", fix: "shader-cache" }]
+          : [{ id: "shader-cache", level: "info", title: "Cache des shaders agrandi à la prochaine connexion", detail: "C'est fait : Steam et ses jeux le prendront après un redémarrage du PC (ou une déconnexion-reconnexion).", fix: "restart" }]),
+        ...(open("zram")
+          ? [{ id: "swap", level: "info", title: "Conseil : mémoire bien remplie pendant les parties", detail: "3 Go de programmes en arrière-plan sont sur le disque pour laisser la mémoire au jeu. La mémoire compressée (zram, comme CachyOS) les garderait en mémoire, bien plus vite à reprendre.", fix: "zram" }]
+          : []),
+        { id: "rebar", level: "warning", title: "Resizable BAR désactivé", detail: "Le processeur ne voit la mémoire de la carte que par une fenêtre de 256 Mo, ce qui freine les jeux DirectX 12 (VKD3D-Proton). À activer dans le BIOS : Resizable BAR et Above 4G Decoding.", fix: null },
+        ...(open("scheduler")
+          ? [{ id: "scheduler", level: "info", title: "Ordonnanceur lavd actif", detail: "Conçu pour le Steam Deck : aucun gain d'images par seconde prouvé, et des chutes rapportées. go-to-linux garde celui du noyau.", fix: "scheduler" }]
+          : []),
+        { id: "power", level: "ok", title: "Mode performance", detail: "Processeur à pleine vitesse.", fix: null },
+        { id: "vulkan", level: "ok", title: "Pilotes Vulkan installés", detail: "En 64 et 32 bits, pour les jeux Proton (nvidia-utils, lib32-nvidia-utils).", fix: null },
+        { id: "driver-update", level: "ok", title: "Pilote graphique à jour", detail: "nvidia 595.58.03 : la version la plus récente des dépôts.", fix: null },
+      ];
+      const facts: [string, string][] = [
+        ["Processeur", "AMD Ryzen 9 7950X3D 16-Core Processor"],
+        ["Fréquence du processeur", "amd-pstate-epp / powersave / performance"],
+        ["Profil d'énergie", "performance"],
+        ["Ordonnanceur", open("scheduler") ? "lavd" : "celui du noyau"],
+        ["Noyau", "6.17.2-2-cachyos"],
+        ["Carte card1", "GeForce RTX 4070 (nvidia 595.58.03)"],
+        ["Proton par défaut (Steam)", "proton-cachyos-slr"],
+        ["Derniers jeux lancés", "ARC Raiders (proton-cachyos-slr), Cyberpunk 2077 (proton-cachyos-slr)"],
+        ["Mémoire", "32 Go"],
+      ];
+      const sessions = [
+        { program: "PioneerGame.exe", started: "2026-10-18 21:04", minutes: 32, fpsAverage: 58, fpsOnePercentLow: 31, cpuLoad: 45, gpuLoad: 60, gpuClock: 2610, limit: "cpu", details: ["dessinée par GeForce RTX 3080 Laptop GPU", "carte 95 W (au plus 130 W)", "processeur jusqu'à 96 °C, 3200 MHz en moyenne", "processeur 45 W", "processeur en balance_performance", "processeur limité à 45 W, 90 W en pointe", "processeur bridé par la chaleur 14 fois", "image affichée par une autre puce (portable hybride)"], timeline: Array.from({ length: 30 }, (_, i) => ({ minute: Math.round((i + 0.5) * 10.7) / 10, fps: Math.round(110 - i * 1.6 + Math.sin(i) * 6), fpsLow: Math.round(80 - i * 1.4 + Math.cos(i) * 8), cpuLoad: 45, gpuLoad: 60 })) },
+        { program: "Cyberpunk2077.exe", started: "2026-10-17 20:12", minutes: 75, fpsAverage: 96, fpsOnePercentLow: 71, cpuLoad: 38, gpuLoad: 98, gpuClock: 2745, limit: "gpu", details: [], timeline: [] },
+      ];
+      const text = ["Last1 Panel — diagnostic des performances", "", ...facts.map(([n, v]) => `${n} : ${v}`), "", ...checks.map((c) => `[${c.level}] ${c.title} — ${c.detail}`)].join("\n");
+      return { checks, facts, sessions, text, goToLinux: !params.get("arch") };
+    },
+    performance_fix: async (args) => {
+      await wait(600);
+      const fixes = args.fixes as string[];
+      if (fixes.includes("restart")) {
+        window.location.reload();
+        return [];
+      }
+      for (const fix of fixes) perfFixed.add(fix);
+      if (fixes.includes("low-latency")) lowLatencyForced = false;
+      return fixes.includes("shader-cache") ? ["Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage)."] : [];
+    },
+    link_game_color: async (args) => {
+      await wait(200);
+      const id = String(args.appId);
+      const next = profile({ ...gameSettings.perGame[id], colorProfile: (args.profile as string | null) ?? null });
+      gameSettings.perGame[id] = next;
+      if (JSON.stringify(next) === JSON.stringify(profile({}))) delete gameSettings.perGame[id];
+      const game = games.find((g) => g.appId === args.appId);
+      if (!args.profile || !game || game.wrapped) return { needsSteamClosed: false };
+      if (steamRunning) return { needsSteamClosed: true };
+      game.wrapped = true;
+      game.launchOptions = `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}`;
+      return { needsSteamClosed: false };
+    },
+    close_steam_and_wrap: async (args) => {
+      await wait(1500);
+      const ids = args.appIds as number[];
+      for (const game of games.filter((g) => ids.includes(g.appId) && !g.wrapped)) {
+        game.wrapped = true;
+        game.launchOptions = `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}`;
+      }
+      return ids.length;
+    },
+    set_wrapped: async (args) => {
+      await wait(steamRunning ? 1500 : 300);
+      const ids = args.appIds as number[];
+      let count = 0;
+      for (const game of games) {
+        if (!ids.includes(game.appId) || game.wrapped === args.wrapped) continue;
+        game.wrapped = args.wrapped as boolean;
+        game.launchOptions = game.wrapped ? `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}` : game.launchOptions.replace("$(command -v last1-panel-cli && echo run) ", "");
+        count++;
+      }
+      return count;
+    },
+  };
+
+  mockWindows("main");
+  mockIPC(async (cmd, args) => {
+    const handler = commands[cmd];
+    if (!handler) throw `commande simulée inconnue : ${cmd}`;
+    return handler((args ?? {}) as Record<string, unknown>);
+  });
+}

@@ -1,0 +1,43 @@
+[package]
+name = "last1-panel-core"
+description = "Last1 Panel GPU and display settings, no UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "last1_panel_core"
+
+# cli: reapplies settings at login (`last1-panel-cli apply`) and launches games
+# (`last1-panel-cli run %command%`). no GTK or WebKit, so games still start
+# even if the window can't open.
+[[bin]]
+name = "last1-panel-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+# ICC profiles (VCGT calibration curves), same color lib KWin and Hyprland use
+lcms2 = "6.2"
+# AppImage updates: manifest signed by last1.fun (Ed25519, base64url tokens)
+# and SHA-256 of the downloaded file
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
+# tray icon (StatusNotifierItem, pure Rust, no GTK) + fallback image when
+# the icon theme doesn't ship ours
+ksni = { version = "0.3", features = ["blocking"] }
+png = "0.18"
+# HID report ioctls for the Razer laptop controller (system/razer.rs), and
+# signals to gpu-screen-recorder (clips.rs): save the last minute, start/stop a recording
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

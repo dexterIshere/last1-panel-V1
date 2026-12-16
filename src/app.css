@@ -1,0 +1,557 @@
+/*
+ * Last1 Panel, "Signal" v2 art direction (docs/DA.md in the go-to-linux repo),
+ * same as last1.fun and the go-to-linux app. Neutral black, Volt for actions and
+ * fills, white for titles, links and focus, teal as the app's own marker (never
+ * an action, never navigation). Shared tokens use the same names and values as
+ * go-to-linux. No hardcoded colors outside :root (src-tauri/tests/design.rs).
+ */
+
+@font-face {
+  font-family: "Archivo";
+  src: url("/archivo-900.woff2") format("woff2");
+  font-weight: 900;
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* colors: neutral black and grays, Volt for actions and fills */
+  --color-bg: #0E0E0E;
+  --color-surface: #171717;
+  --color-surface-raised: #212121;
+  --color-border: #333333;
+  --color-border-input: #777777;
+  --color-heading: #FFFFFF;
+  --color-text: #D9D9D9;
+  --color-text-muted: #A3A3A3;
+  --color-volt: #D9F56F;
+  --color-volt-hover: #E6FA94;
+  --color-on-volt: #0E0E0E;
+  --color-link: #FFFFFF;
+  --color-focus: #FFFFFF;
+  --color-pill: #FFFFFF;
+  --color-warning: #FFB547;
+  --color-danger: #FF6B6B;
+  /* message backgrounds and borders: opaque fills (10% and 40% over the bg) */
+  --color-volt-soft: #222518;
+  --color-volt-line: #5F6A35;
+  --color-warning-soft: #261F14;
+  --color-warning-line: #6E5125;
+  --color-danger-soft: #261717;
+  --color-danger-line: #6E3333;
+
+  /* per-app markers (icons, tags, never an action) */
+  --color-gtl: #B7A8FF;
+  --color-gtl-soft: #22202B;
+  --color-gtl-line: #524C6E;
+  --color-sf: #FFC145;
+  --color-sf-soft: #2B2315;
+  --color-sf-line: #6E5624;
+  --color-panel: #5CE6D6;
+  --color-panel-soft: #172826;
+  --color-panel-line: #2D645E;
+
+  /* icons and shapes (SVG as mask, color comes from a token) */
+  --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.5l3 3 7-7' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='square'/%3E%3C/svg%3E");
+  --icon-check-on-volt: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.5l3 3 7-7' fill='none' stroke='%230E0E0E' stroke-width='2.4' stroke-linecap='square'/%3E%3C/svg%3E");
+  /* corner pieces from the cover template (motion/pochettes): bottom-right (big), top-left (small) */
+  --shape-bands-corner: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 62 62'%3E%3Cpath d='M62 62 41 62 41 62 62 41 62 41zM38 62 18 62 18 62 30 50 50 50zM50 50 50 30 62 18 62 18 62 38zM57 20 57 10 62 5 62 5 62 15zM15 62 0 62 0 62 4.5 57.5 19.5 57.5z'/%3E%3C/svg%3E");
+  --shape-bands-corner-tl: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 39 39'%3E%3Cpath d='M0 0 13 0 13 0 0 13 0 13zM16 0 30 0 30 0 22 8 8 8zM8 8 8 22 0 30 0 30 0 16zM33 0 39 0 39 0 35.5 3.5 29.5 3.5z'/%3E%3C/svg%3E");
+
+  /* type */
+  --font-display: "Archivo", system-ui, "Segoe UI", sans-serif;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Liberation Mono", monospace;
+  --weight-display: 900;
+  --leading-display: 0.9;
+  --leading-tight: 1.1;
+  --tracking-tight: -0.01em;
+
+  /* spacing (multiples of 4px) */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+
+  /* shapes: sharp corners, 45° cuts, capsule for the pill and badges */
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+  --radius-pill: 999px;
+  --cut: 1rem;
+  /* top-left and bottom-right corners cut at 45° ("/" way), borderless fills only */
+  --shape-cut: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+  --border: 1px solid var(--color-border);
+  --focus-ring: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-focus);
+  --focus-ring-on-volt: 0 0 0 2px var(--color-volt), 0 0 0 4px var(--color-on-volt);
+
+  /* motion */
+  --duration-fast: 150ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* app only (neutral grays, like go-to-linux) */
+  --color-sidebar: #121212;
+  --color-surface-hover: #2A2A2A;
+  --color-border-strong: #444444;
+  --color-text-faint: #8A8A8A;
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.625rem;
+  --text-3xl: 2rem;
+
+  /* Last1 Panel only */
+  /* backdrop behind an open dialog (85% opaque fill, no blur) */
+  --color-scrim: rgb(14 14 14 / 0.85);
+  /* data: channel curves (color graph) and session charts
+     (same values as the site's --color-chart-*) */
+  --color-red: #FF7A7A;
+  --color-green: #6FDC8C;
+  --color-blue: #6AA8FF;
+  --color-chart-fps: #5CE6D6;
+  --color-chart-low: #B7A8FF;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: var(--text-base) / 1.55 var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 0;
+  color: var(--color-heading);
+  font-family: var(--font-display);
+  font-weight: var(--weight-display);
+  letter-spacing: var(--tracking-tight);
+  line-height: var(--leading-tight);
+}
+
+p {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* black focus on a Volt fill */
+.on-volt {
+  --focus-ring: var(--focus-ring-on-volt);
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .pixel-pill {
+    border: 1px solid CanvasText;
+  }
+}
+
+a {
+  color: var(--color-link);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* big screen title: uppercased by CSS, text stays normal case for screen readers */
+.display-title {
+  font-size: var(--text-3xl);
+  line-height: var(--leading-display);
+  text-transform: uppercase;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.muted {
+  color: var(--color-text-muted);
+}
+
+/* buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 2.5rem;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+  border-color: var(--color-border-input);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  border-color: var(--color-border);
+  background: var(--color-surface-raised);
+  color: var(--color-text-muted);
+  cursor: not-allowed;
+}
+
+.btn--primary {
+  border-color: var(--color-volt);
+  background: var(--color-volt);
+  color: var(--color-on-volt);
+}
+
+.btn--primary:hover:not(:disabled) {
+  border-color: var(--color-volt-hover);
+  background: var(--color-volt-hover);
+}
+
+.btn--danger {
+  border-color: var(--color-danger-line);
+  background: transparent;
+  color: var(--color-danger);
+}
+
+.btn--danger:hover:not(:disabled) {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+}
+
+.btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-text-muted);
+}
+
+.btn--ghost:disabled {
+  border-color: transparent;
+  background: transparent;
+}
+
+.btn--ghost:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+}
+
+.btn--lg {
+  min-height: 2.875rem;
+  padding: 0 var(--space-5);
+  font-size: var(--text-lg);
+}
+
+/* badges */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0.125rem var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--color-text-muted);
+  font: 700 var(--text-xs) / 1.5 var(--font-body);
+  white-space: nowrap;
+}
+
+.badge--success {
+  border-color: var(--color-volt);
+  background: var(--color-volt);
+  color: var(--color-on-volt);
+}
+
+.badge--info {
+  border-color: var(--color-border-input);
+  color: var(--color-heading);
+}
+
+/* Last1 Panel tag (teal fill, black text) */
+.badge--panel {
+  border-color: var(--color-panel);
+  background: var(--color-panel);
+  color: var(--color-on-volt);
+}
+
+.badge--warning {
+  border-color: var(--color-warning-line);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+
+.badge--danger {
+  border-color: var(--color-danger-line);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+/* panels */
+.panel {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+/* value label: small muted lowercase text, monospace stays for the data itself */
+.label {
+  color: var(--color-text-muted);
+  font: 500 var(--text-xs) / 1.4 var(--font-body);
+}
+
+/* low-key scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--color-border-strong) padding-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* inputs */
+.field {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.field__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.field__label {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.field__value {
+  color: var(--color-text-muted);
+  font: 600 var(--text-sm) / 1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.field__hint {
+  color: var(--color-text-faint);
+  font-size: var(--text-sm);
+}
+
+select,
+input[type="number"],
+input[type="search"],
+input[type="text"] {
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-input);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font: inherit;
+  user-select: text;
+}
+
+/* native checkboxes and radios, checked in Volt */
+input[type="radio"],
+input[type="checkbox"] {
+  accent-color: var(--color-volt);
+}
+
+select:disabled,
+input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* sliders: thin track drawn by Slider.svelte (white fill, flat), square white thumb */
+input[type="range"] {
+  width: 100%;
+  height: 1.25rem;
+  margin: 0;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  background: transparent;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  width: 1rem;
+  height: 1rem;
+  margin-top: calc(2px - 0.5rem);
+  border: 2px solid var(--color-bg);
+  border-radius: var(--radius-sm);
+  background: var(--color-heading);
+  appearance: none;
+}
+
+input[type="range"]:focus-visible {
+  box-shadow: none;
+}
+
+input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--focus-ring);
+}
+
+input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* segmented control (All / Red / Green / Blue...) */
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+}
+
+.segmented button {
+  min-height: 2rem;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.segmented button[aria-pressed="true"] {
+  outline: 1px solid var(--color-heading);
+  outline-offset: -1px;
+  background: var(--color-surface-raised);
+  color: var(--color-heading);
+}
+
+.segmented button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* toggle */
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 2.5rem;
+  height: 1.375rem;
+  border: 1px solid var(--color-border-input);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-raised);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--color-text-muted);
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.switch[aria-checked="true"] {
+  border-color: var(--color-volt);
+  background: var(--color-volt);
+}
+
+.switch[aria-checked="true"]::after {
+  background: var(--color-on-volt);
+  transform: translateX(1.125rem);
+}
+
+.switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* pixel pill: white capsule, crisp black icons (docs/DA.md). Only one, on the
+   first screen's title, always aria-hidden */
+.pixel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--pixel-size, 3px) * 2);
+  padding: calc(var(--pixel-size, 3px) * 2) calc(var(--pixel-size, 3px) * 4);
+  border-radius: var(--radius-pill);
+  background: var(--color-pill);
+  color: var(--color-on-volt);
+  line-height: 0;
+  vertical-align: middle;
+}
+
+.pixel {
+  display: block;
+  width: calc(var(--pixel-size, 3px) * 9);
+  height: calc(var(--pixel-size, 3px) * 9);
+  fill: currentColor;
+  shape-rendering: crispEdges;
+}
