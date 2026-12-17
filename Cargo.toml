@@ -9,7 +9,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/dexterIshere/last1-panel"
+repository = "https://github.com/dexterIshere/last1-panel-V1"
 authors = ["Last1"]
 
 [workspace.dependencies]

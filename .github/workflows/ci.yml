@@ -121,7 +121,7 @@ jobs:
   # on last1.fun (GitHub OIDC token, the site checks it comes from this repo
   # on main, no secrets). Only this exact repo publishes, not forks or copies
   publish:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'dexterIshere/last1-panel'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'dexterIshere/last1-panel-V1'
     needs: [check, appimage]
     runs-on: ubuntu-24.04
     container: archlinux:latest
