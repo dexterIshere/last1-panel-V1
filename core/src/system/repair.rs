@@ -237,15 +237,18 @@ done"#
 printf '%s\n' '# Last1 Panel : Panel Self Refresh coupé (quadrillage, image figée)' 'options i915 enable_psr=0' 'options xe enable_psr=0' 'options amdgpu dcdebugmask=0x10' > {etc}/modprobe.d/99-last1-panel-psr.conf
 if command -v mkinitcpio >/dev/null; then mkinitcpio -P; elif command -v dracut >/dev/null; then dracut --regenerate-all -f; elif command -v update-initramfs >/dev/null; then update-initramfs -u -k all; fi"#
             )),
-            // hand the cpu RAPL limits to the player's user, every boot (tmpfiles) and now.
-            // Their session service lifts them while gaming (power_limit.rs)
+            // hand the cpu's long-term RAPL limit (PL1) to the player's user, every boot
+            // (tmpfiles) and now. Their session service lifts it while gaming
+            // (power_limit.rs), the only one it writes: the short-term and peak ones stay root's
             Fix::CpuPowerLimit => parts.push(format!(
                 r#"user=$(id -nu "$PKEXEC_UID")
 mkdir -p {etc}/tmpfiles.d
 conf={etc}/tmpfiles.d/last1-panel-power-limit.conf
-echo '# Last1 Panel : limites de puissance du processeur relevées le temps des jeux' > "$conf"
-for f in /sys/class/powercap/intel-rapl:0/constraint_*_power_limit_uw /sys/class/powercap/intel-rapl-mmio:0/constraint_*_power_limit_uw; do
-  [ -e "$f" ] && echo "z $f 0644 $user root -" >> "$conf"
+echo '# Last1 Panel : limite de puissance longue du processeur relevée le temps des jeux' > "$conf"
+for name in /sys/class/powercap/intel-rapl:0/constraint_*_name /sys/class/powercap/intel-rapl-mmio:0/constraint_*_name; do
+  if [ "$(cat "$name" 2>/dev/null)" = long_term ] && [ -e "${{name%_name}}_power_limit_uw" ]; then
+    echo "z ${{name%_name}}_power_limit_uw 0644 $user root -" >> "$conf"
+  fi
 done
 grep -q '^z ' "$conf" || {{ echo "pas de limite de puissance réglable sur ce processeur" >&2; exit 1; }}
 systemd-tmpfiles --create "$conf""#
@@ -267,6 +270,11 @@ systemd-tmpfiles --create "$conf""#
 
     if parts.iter().any(|part| part.contains("pacman ")) {
         parts.insert(0, pacman_wait(PACMAN_LOCK));
+    }
+    // while we're root anyway: the keyboard rule of older versions goes (an
+    // AppImage update can't take it off on its own)
+    if !parts.is_empty() {
+        parts.push(crate::clips::drop_old_rule_script(&etc, "/dev"));
     }
 
     // never a full update that would break the desktop (system_update.rs)
@@ -333,7 +341,9 @@ mod tests {
             "/etc/modprobe.d/99-last1-panel-psr.conf",
             "options i915 enable_psr=0",
             "/etc/tmpfiles.d/last1-panel-power-limit.conf",
+            "= long_term ]",
             "systemd-tmpfiles --create",
+            "rm -f /etc/udev/rules.d/70-last1-panel-input.rules",
             "systemctl enable --now lactd.service",
             "/etc/udev/rules.d/70-last1-panel-razer.rules",
             "udevadm trigger --subsystem-match=hidraw",
@@ -341,6 +351,8 @@ mod tests {
         ] {
             assert!(script.contains(expected), "{expected}\n{script}");
         }
+        // only the long-term cpu limit goes to the player, not every RAPL constraint
+        assert!(!script.contains("constraint_*_power_limit_uw"), "{script}");
         // system update goes before everything else
         assert!(script.contains("\ndone\nrm -f /var/lib/pacman/db.lck\nlast1_syu --noconfirm\n"), "{script}");
         assert!(script.starts_with("last1_syu() {"), "{script}");

@@ -429,7 +429,7 @@ export interface Clip {
 export interface ClipsState {
   /** gpu-screen-recorder installed. */
   installed: boolean;
-  /** Keyboards readable, so F8 and F9 work. */
+  /** The desktop gives Last1 Panel F8 and F9 (Hyprland, KDE Plasma). */
   hotkeys: boolean;
   enabled: boolean;
   /** Vice (installed by the player) handles clips, so Last1 Panel steps aside. */

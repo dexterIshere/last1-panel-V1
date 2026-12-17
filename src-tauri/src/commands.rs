@@ -363,7 +363,11 @@ pub async fn dismiss_news() -> Result<()> {
 pub async fn clips_state() -> Result<last1_panel_core::clips::ClipsState> {
     blocking(|| {
         let enabled = Settings::load().clips != Some(false);
-        Ok(last1_panel_core::clips::state(&last1_panel_core::paths::home_dir(), Path::new("/dev"), enabled))
+        Ok(last1_panel_core::clips::state(
+            &last1_panel_core::paths::home_dir(),
+            last1_panel_core::system::desktop::Desktop::detect(),
+            enabled,
+        ))
     })
     .await
 }
@@ -374,8 +378,9 @@ pub async fn set_clips(enabled: bool) -> Result<()> {
     blocking(move || Settings::update(&Settings::path(), |s| s.clips = Some(enabled))).await
 }
 
-/// Installs gpu-screen-recorder (pacman) and opens keyboards to the logged-in user
-/// (udev "uaccess" rule, like Vice) so F8 and F9 work.
+/// Installs gpu-screen-recorder (pacman). F8 and F9 are desktop shortcuts the
+/// session service sets up once it's there (clip_keys.rs). The keyboard rule
+/// older versions dropped goes away with it.
 #[tauri::command]
 pub async fn install_clips() -> Result<()> {
     blocking(|| {
@@ -386,13 +391,10 @@ pub async fn install_clips() -> Result<()> {
             )));
         }
 
-        let rule = last1_panel_core::clips::UDEV_RULE;
+        // the install last: its result is the script's
         let script = format!(
-            "command -v gpu-screen-recorder >/dev/null || pacman -S --needed --noconfirm gpu-screen-recorder || pacman -Syu --needed --noconfirm gpu-screen-recorder\n\
-             mkdir -p \"$(dirname {rule})\"\n\
-             echo 'KERNEL==\"event*\", SUBSYSTEM==\"input\", TAG+=\"uaccess\"' > {rule}\n\
-             udevadm control --reload\n\
-             udevadm trigger --subsystem-match=input --action=change"
+            "{}\ncommand -v gpu-screen-recorder >/dev/null || pacman -S --needed --noconfirm gpu-screen-recorder || pacman -Syu --needed --noconfirm gpu-screen-recorder",
+            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev")
         );
         let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
         exec.run_ok("pkexec", &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(&script)])?;
@@ -426,9 +428,10 @@ pub async fn open_clip(path: String) -> Result<()> {
     blocking(move || {
         let folder = last1_panel_core::clips::dir(&last1_panel_core::paths::home_dir());
         let _ = std::fs::create_dir_all(&folder);
-        if !Path::new(&path).starts_with(&folder) {
+        // resolved first: `..` or a link can't lead out of the folder
+        let Some(path) = last1_panel_core::clips::inside(&folder, Path::new(&path)) else {
             return Err(CoreError::message(t("Fichier hors du dossier des clips.", "File outside the clips folder.")));
-        }
+        };
         let mut command = std::process::Command::new("xdg-open");
         command.arg(&path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
         last1_panel_core::exec::without_appimage_env(&mut command);

@@ -2,22 +2,26 @@
 //! last minute in memory (GPU encoder, costs almost no fps). F8 saves it,
 //! F9 starts or stops a full recording. Videos land in "Videos/Last1 Panel".
 //!
-//! Keys are read straight from the keyboards (/dev/input/event*), like Vice
-//! (splitshotz/Vice, GPL-3.0), so they work on any desktop and even when the
-//! game grabs the keyboard. Needs the "uaccess" udev rule the install drops (clips fix).
+//! F8 and F9 are desktop shortcuts (clip_keys.rs) that run `last1-panel-cli
+//! clip save` / `clip toggle`. The CLI hands the key to the session service
+//! over a socket in the session's runtime dir, only this user can reach it.
+//! Nothing reads the keyboards.
 
 use crate::exec::which;
+use crate::system::desktop::Desktop;
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Seconds kept in memory, saved by F8.
 pub const REPLAY_SECS: u32 = 60;
-/// udev rule that gives the logged-in user access to keyboards.
-pub const UDEV_RULE: &str = "/etc/udev/rules.d/70-last1-panel-input.rules";
+/// udev rule older versions dropped so they could read the keyboards (every
+/// program of the session could then read and type keys). Removed on update
+/// (packaging/arch/last1-panel.install) and by any root script we run.
+pub const OLD_INPUT_RULE: &str = "/etc/udev/rules.d/70-last1-panel-input.rules";
 
 /// A clip hotkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,10 +32,31 @@ pub enum Key {
     Record,
 }
 
-/// Key codes (linux/input-event-codes.h).
-const KEY_F8: u16 = 66;
-const KEY_F9: u16 = 67;
-const EV_KEY: u16 = 1;
+impl Key {
+    /// `last1-panel-cli clip <word>`, also what goes over the socket.
+    pub fn word(self) -> &'static str {
+        match self {
+            Key::Clip => "save",
+            Key::Record => "toggle",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word.trim() {
+            "save" => Some(Key::Clip),
+            "toggle" => Some(Key::Record),
+            _ => None,
+        }
+    }
+
+    /// Key the desktop binds.
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Key::Clip => "F8",
+            Key::Record => "F9",
+        }
+    }
+}
 
 /// The user's videos folder (xdg-user-dirs), with "Last1 Panel" inside.
 pub fn dir(home: &Path) -> PathBuf {
@@ -85,7 +110,7 @@ pub fn list(dir: &Path) -> Vec<Clip> {
 pub struct ClipsState {
     /// gpu-screen-recorder is installed.
     pub installed: bool,
-    /// Keyboards are readable, so F8 and F9 work.
+    /// The desktop gives us F8 and F9 (Hyprland, KDE Plasma).
     pub hotkeys: bool,
     pub enabled: bool,
     /// Vice (splitshotz/Vice) is installed and does the clips, so we step aside
@@ -112,32 +137,92 @@ pub fn vice_in_use() -> bool {
     })
 }
 
-/// Can this user read the keyboards through our own udev rule? Vice's rule goes
-/// away when go-to-linux removes Vice, so without ours F8/F9 die on next reboot.
-pub fn hotkeys_ready(rule: &Path, dev: &Path) -> bool {
-    rule.exists() && keyboards(dev).next().is_some()
+/// Desktops where F8 and F9 get bound (clip_keys.rs).
+pub fn hotkeys_on(desktop: Desktop) -> bool {
+    matches!(desktop, Desktop::Hyprland | Desktop::Plasma)
 }
 
-/// Input devices this user can read.
-fn keyboards(dev: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(dev.join("input"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
-        .filter(|path| fs::File::open(path).is_ok())
-}
-
-pub fn state(home: &Path, dev: &Path, enabled: bool) -> ClipsState {
+pub fn state(home: &Path, desktop: Desktop, enabled: bool) -> ClipsState {
     let folder = dir(home);
     ClipsState {
         installed: installed(),
-        hotkeys: hotkeys_ready(Path::new(UDEV_RULE), dev),
+        hotkeys: hotkeys_on(desktop),
         enabled,
         vice: vice_in_use(),
         clips: list(&folder),
         folder: folder.to_string_lossy().into_owned(),
+    }
+}
+
+/// `path` resolved (`..` and links), if it really is in `folder` (or is the
+/// folder). Anything else is refused before it gets opened.
+pub fn inside(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let folder = fs::canonicalize(folder).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    path.starts_with(&folder).then_some(path)
+}
+
+/// Root shell lines that take the old keyboard rule off the PC: the rule
+/// goes, then the access it gave to keyboards already plugged in (ACLs set
+/// by udev's uaccess), then udev puts back the access other rules still give
+/// (gamepads). Nothing happens on a PC that never had it. `etc` is /etc or a
+/// test folder, `dev` is /dev or a test folder.
+pub fn drop_old_rule_script(etc: &str, dev: &str) -> String {
+    let rule = OLD_INPUT_RULE.replacen("/etc", etc, 1);
+    format!(
+        r#"if [ -e {rule} ]; then
+  rm -f {rule}
+  if command -v setfacl >/dev/null; then for node in {dev}/input/event*; do if [ -e "$node" ]; then setfacl -b "$node" || true; fi; done; fi
+  udevadm control --reload || true
+  udevadm trigger --subsystem-match=input --action=change || true
+fi"#
+    )
+}
+
+/// Session socket the CLI sends keys to (the runtime dir is this user's only).
+pub fn socket_path(runtime: &Path) -> PathBuf {
+    runtime.join("last1-panel-clips.sock")
+}
+
+/// $XDG_RUNTIME_DIR, or /run/user/<uid>.
+pub fn runtime_dir() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        // SAFETY: getuid(2) can't fail
+        _ => PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })),
+    }
+}
+
+/// `last1-panel-cli clip save|toggle`: hands the key to the session service.
+pub fn send(socket: &Path, key: Key) -> std::io::Result<()> {
+    UnixDatagram::unbound()?.send_to(key.word().as_bytes(), socket).map(|_| ())
+}
+
+/// One press can come in twice for a moment (a bind added live while the
+/// desktop loaded the same one from its config): same key within this delay
+/// counts once.
+const SAME_PRESS: Duration = Duration::from_millis(400);
+
+/// Session service: keys sent by the CLI, until the socket breaks.
+pub fn listen(socket: &Path, keys: Sender<Key>) -> std::io::Result<()> {
+    let _ = fs::remove_file(socket);
+    let listener = UnixDatagram::bind(socket)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    }
+    let mut last: Option<(Key, Instant)> = None;
+    let mut buffer = [0u8; 32];
+    loop {
+        let size = listener.recv(&mut buffer)?;
+        let Some(key) = std::str::from_utf8(&buffer[..size]).ok().and_then(Key::from_word) else { continue };
+        if last.is_some_and(|(previous, at)| previous == key && at.elapsed() < SAME_PRESS) {
+            continue;
+        }
+        last = Some((key, Instant::now()));
+        if keys.send(key).is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -195,53 +280,6 @@ pub fn rename_saved(path: &Path, game: &str, stamp: &str) -> PathBuf {
     if fs::rename(path, &target).is_ok() { target } else { path.to_path_buf() }
 }
 
-/// F8 or F9 pressed in an input event (struct input_event: 16 byte timestamp,
-/// type, code, value).
-fn key_of(event: &[u8; 24]) -> Option<Key> {
-    let kind = u16::from_ne_bytes([event[16], event[17]]);
-    let code = u16::from_ne_bytes([event[18], event[19]]);
-    let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
-    match (kind, code, value) {
-        (EV_KEY, KEY_F8, 1) => Some(Key::Clip),
-        (EV_KEY, KEY_F9, 1) => Some(Key::Record),
-        _ => None,
-    }
-}
-
-/// Watches F8 and F9 on every keyboard, hotplugged ones too (rescan every 3s).
-/// Never returns.
-pub fn watch_keys(dev: &Path, keys: Sender<Key>) {
-    let mut watched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let (gone, ended) = std::sync::mpsc::channel::<PathBuf>();
-
-    loop {
-        while let Ok(path) = ended.try_recv() {
-            watched.remove(&path);
-        }
-
-        for path in keyboards(dev) {
-            if !watched.insert(path.clone()) {
-                continue;
-            }
-            let (keys, gone) = (keys.clone(), gone.clone());
-            std::thread::spawn(move || {
-                if let Ok(mut file) = fs::File::open(&path) {
-                    let mut event = [0u8; 24];
-                    while file.read_exact(&mut event).is_ok() {
-                        if let Some(key) = key_of(&event) {
-                            let _ = keys.send(key);
-                        }
-                    }
-                }
-                // unplugged, picked up again on next scan
-                let _ = gone.send(path);
-            });
-        }
-
-        std::thread::sleep(Duration::from_secs(3));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,20 +310,146 @@ mod tests {
     }
 
     #[test]
-    fn f8_and_f9_are_read_from_keyboard_events() {
-        let event = |kind: u16, code: u16, value: i32| {
-            let mut e = [0u8; 24];
-            e[16..18].copy_from_slice(&kind.to_ne_bytes());
-            e[18..20].copy_from_slice(&code.to_ne_bytes());
-            e[20..24].copy_from_slice(&value.to_ne_bytes());
-            e
+    fn cli_keys_reach_the_session_service_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = socket_path(dir.path());
+        let (keys, pressed) = std::sync::mpsc::channel();
+        let path = socket.clone();
+        std::thread::spawn(move || listen(&path, keys));
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        send(&socket, Key::Clip).unwrap();
+        // same press twice (bind loaded twice): counted once
+        send(&socket, Key::Clip).unwrap();
+        send(&socket, Key::Record).unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(pressed.recv_timeout(wait), Ok(Key::Clip));
+        assert_eq!(pressed.recv_timeout(wait), Ok(Key::Record));
+        assert!(pressed.recv_timeout(Duration::from_millis(200)).is_err());
+        // no service: the CLI gets an error, not a hang
+        assert!(send(&dir.path().join("none.sock"), Key::Clip).is_err());
+        assert_eq!(Key::from_word("save"), Some(Key::Clip));
+        assert_eq!(Key::from_word("toggle\n"), Some(Key::Record));
+        assert_eq!(Key::from_word("F8"), None);
+    }
+
+    #[test]
+    fn only_files_really_in_the_clips_folder_open() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Vidéos/Last1 Panel");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("clip.mp4"), b"v").unwrap();
+        fs::write(root.path().join("secret.txt"), b"s").unwrap();
+        std::os::unix::fs::symlink(root.path().join("secret.txt"), folder.join("lien.mp4")).unwrap();
+
+        assert_eq!(inside(&folder, &folder.join("clip.mp4")), Some(fs::canonicalize(folder.join("clip.mp4")).unwrap()));
+        assert!(inside(&folder, &folder).is_some());
+        // `..` and links out of the folder, missing files: refused
+        assert_eq!(inside(&folder, &folder.join("../../secret.txt")), None);
+        assert_eq!(inside(&folder, &folder.join("lien.mp4")), None);
+        assert_eq!(inside(&folder, &folder.join("absent.mp4")), None);
+    }
+
+    /// The old keyboard rule goes, with the access it gave; other rules are
+    /// left alone, and a PC without it isn't touched.
+    #[test]
+    fn old_keyboard_rule_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let etc = dir.path().join("etc");
+        let dev = dir.path().join("dev");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(etc.join("udev/rules.d")).unwrap();
+        fs::create_dir_all(dev.join("input")).unwrap();
+        fs::write(dev.join("input/event3"), "").unwrap();
+        for tool in ["udevadm", "setfacl"] {
+            let path = bin.join(tool);
+            fs::write(&path, format!("#!/bin/sh\necho \"{tool} $*\" >> {}/calls\n", dir.path().display())).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let rule = etc.join("udev/rules.d/70-last1-panel-input.rules");
+        let razer = etc.join("udev/rules.d/70-last1-panel-razer.rules");
+        fs::write(&rule, "KERNEL==\"event*\", SUBSYSTEM==\"input\", TAG+=\"uaccess\"\n").unwrap();
+        fs::write(&razer, "SUBSYSTEM==\"hidraw\"\n").unwrap();
+
+        let script = format!("set -e\n{}\n", drop_old_rule_script(&etc.to_string_lossy(), &dev.to_string_lossy()));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let run = || {
+            assert!(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", &script])
+                    .env("PATH", &path)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
         };
-        assert_eq!(key_of(&event(EV_KEY, KEY_F8, 1)), Some(Key::Clip));
-        assert_eq!(key_of(&event(EV_KEY, KEY_F9, 1)), Some(Key::Record));
-        // release, repeat, other key: nothing
-        assert_eq!(key_of(&event(EV_KEY, KEY_F8, 0)), None);
-        assert_eq!(key_of(&event(EV_KEY, KEY_F8, 2)), None);
-        assert_eq!(key_of(&event(EV_KEY, 30, 1)), None);
+        run();
+        assert!(!rule.exists());
+        assert!(razer.exists());
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(
+            calls,
+            format!(
+                "setfacl -b {}/input/event3\nudevadm control --reload\nudevadm trigger --subsystem-match=input --action=change\n",
+                dev.display()
+            )
+        );
+        // already gone: nothing more
+        run();
+        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), calls);
+    }
+
+    /// Package update (pacman runs it as root): same removal as the root scripts.
+    #[test]
+    fn package_update_removes_the_old_keyboard_rule() {
+        let install = include_str!("../../packaging/arch/last1-panel.install");
+        for line in drop_old_rule_script("/etc", "/dev").lines() {
+            assert!(install.contains(line.trim()), "{line}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.path().join("etc/udev/rules.d")).unwrap();
+        fs::create_dir_all(dir.path().join("dev/input")).unwrap();
+        fs::write(dir.path().join("dev/input/event0"), "").unwrap();
+        for tool in ["udevadm", "setfacl"] {
+            let path = bin.join(tool);
+            fs::write(&path, format!("#!/bin/sh\necho \"{tool} $*\" >> {}/calls\n", dir.path().display())).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let rule = dir.path().join("etc/udev/rules.d/70-last1-panel-input.rules");
+        fs::write(&rule, "KERNEL==\"event*\", SUBSYSTEM==\"input\", TAG+=\"uaccess\"\n").unwrap();
+        let root = dir.path().display().to_string();
+        let script = install
+            .replace("/etc/udev", &format!("{root}/etc/udev"))
+            .replace("/dev/input", &format!("{root}/dev/input"));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        for function in ["post_upgrade", "post_install"] {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("set -e\n{script}\n{function}")])
+                .env("PATH", &path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{function}");
+            assert!(!rule.exists());
+        }
+        // removed once, the second run found nothing to do
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls")).unwrap(),
+            format!(
+                "setfacl -b {root}/dev/input/event0\nudevadm control --reload\nudevadm trigger --subsystem-match=input --action=change\n"
+            )
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! (kscreen-doctor, hyprctl, nvibrant, LACT, Proton...). This crate just drives
 //! them and doesn't redo what they already do (docs/DESIGN.md).
 
+pub mod clip_keys;
 pub mod clips;
 pub mod color;
 pub mod display;

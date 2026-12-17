@@ -19,7 +19,7 @@
   let enabled = $state(true);
   let timer: ReturnType<typeof setInterval> | undefined;
 
-  const ready = $derived(!!info && info.installed && info.hotkeys);
+  const ready = $derived(!!info && info.installed);
 
   async function load() {
     try {
@@ -103,13 +103,7 @@
         </p>
       </div>
       <div class="actions">
-        {#if !info.hotkeys && app.system?.tools.pacman !== false}
-          <!-- its udev rule goes away with its package, ours opens the same keyboards -->
-          <button class="btn btn--primary" onclick={install} disabled={installing}>
-            {#if installing}<Spinner />{/if}{t("Rendre ses touches à Vice", "Give Vice its keys back")}
-          </button>
-        {/if}
-        <button class={info.hotkeys ? "btn btn--primary" : "btn"} onclick={() => act(() => api.openVice())}>{t("Ouvrir Vice", "Open Vice")}</button>
+        <button class="btn btn--primary" onclick={() => act(() => api.openVice())}>{t("Ouvrir Vice", "Open Vice")}</button>
       </div>
     </section>
   {:else if !ready}
@@ -118,8 +112,8 @@
         <h2>{t("Activer les clips", "Turn on clips")}</h2>
         <p class="muted">
           {t(
-            "Last1 Panel installe l'enregistreur (gpu-screen-recorder) et lui permet d'entendre F8 et F9, même quand le jeu garde le clavier. Le mot de passe est demandé une fois.",
-            "Last1 Panel installs the recorder (gpu-screen-recorder) and lets it hear F8 and F9, even when the game keeps the keyboard. The password is asked once.",
+            "Last1 Panel installe l'enregistreur (gpu-screen-recorder). F8 et F9 marchent ensuite, même quand le jeu garde le clavier. Le mot de passe est demandé une fois.",
+            "Last1 Panel installs the recorder (gpu-screen-recorder). F8 and F9 then work, even when the game keeps the keyboard. The password is asked once.",
           )}
         </p>
       </div>
@@ -142,6 +136,14 @@
             )
           : t("Coupés : rien n'est gardé pendant les jeux.", "Off: nothing is kept during games.")}
       />
+      {#if !info.hotkeys}
+        <Callout kind="warning">
+          {t(
+            "F8 et F9 marchent sur Hyprland et KDE Plasma. Ce bureau ne les transmet pas à Last1 Panel.",
+            "F8 and F9 work on Hyprland and KDE Plasma. This desktop doesn't pass them on to Last1 Panel.",
+          )}
+        </Callout>
+      {/if}
       <div class="keys">
         <span class="key mono">F8</span><span>{t("les 60 dernières secondes", "the last 60 seconds")}</span>
         <span class="key mono">F9</span><span>{t("lancer / arrêter une vidéo", "start / stop a video")}</span>
