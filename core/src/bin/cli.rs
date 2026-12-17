@@ -17,6 +17,9 @@
 //!   last1-panel-cli fix wrap-games           put our launch option on every
 //!                                            Steam game while Steam is closed
 //!                                            (go-to-linux)
+//!   last1-panel-cli clip save|toggle         F8 / F9 (desktop shortcuts): keep
+//!                                            the game's last minute, start or
+//!                                            stop a video
 
 use last1_panel_core::error::CoreResult;
 use last1_panel_core::exec::SystemExec;
@@ -53,6 +56,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("fix") if args.get(1).is_some_and(|a| a == "wrap-games") => wrap_games(),
+        // F8 and F9, bound by the desktop (clip_keys.rs)
+        Some("clip") => clip_key(args.get(1).map(String::as_str)),
         // called by gpu-screen-recorder for every saved video
         Some("clip-saved") => clip_saved(&args[1..]),
         // hyprland.conf to Lua (display/hypr_convert.rs), to stdout or a file.
@@ -624,6 +629,47 @@ fn watch() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `clip save` (F8) or `clip toggle` (F9), run by the desktop shortcut: the
+/// key goes to the session service, which owns the recorder.
+fn clip_key(word: Option<&str>) -> ExitCode {
+    use last1_panel_core::clips;
+    let Some(key) = word.and_then(clips::Key::from_word) else {
+        eprintln!("{}", t("Utilisation : last1-panel-cli clip save|toggle", "Usage: last1-panel-cli clip save|toggle"));
+        return ExitCode::from(2);
+    };
+    match clips::send(&clips::socket_path(&clips::runtime_dir()), key) {
+        Ok(()) => ExitCode::SUCCESS,
+        // service not running (or no game): nothing to save
+        Err(error) => {
+            eprintln!("last1-panel-cli clip: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// F8 and F9 as desktop shortcuts (clip_keys.rs), once gpu-screen-recorder is
+/// there. Checked again every call: a Hyprland reload drops runtime binds, the
+/// desktop may come up after the service.
+fn bind_clip_keys() {
+    use last1_panel_core::clip_keys::ClipKeys;
+    if !last1_panel_core::clips::installed() {
+        return;
+    }
+    let session = desktop::session_env();
+    let lookup = |name: &str| session.get(name).cloned().or_else(|| std::env::var(name).ok());
+    let desktop = desktop::Desktop::from_env(lookup);
+    let exec = SystemExec { timeout: Duration::from_secs(60), env: session.clone().into_iter().collect() };
+    let keys = ClipKeys {
+        exec: &exec,
+        hypr_dir: last1_panel_core::paths::user_config_dir().join("hypr"),
+        applications: last1_panel_core::paths::data_home().join("applications"),
+        cli: last1_panel_core::paths::cli(),
+    };
+    if let Err(error) = keys.ensure(desktop) {
+        eprintln!("last1-panel-cli watch: F8/F9: {error}");
+    }
+}
+
 /// Game clips (clips.rs). gpu-screen-recorder keeps the last minute while a
 /// game runs, F8 saves it, F9 starts or stops a recording. Stopped outside
 /// games so nothing from the desktop gets kept.
@@ -631,11 +677,19 @@ fn clips() {
     use last1_panel_core::clips::{self, Key};
     let home = last1_panel_core::paths::home_dir();
     let (keys, pressed) = mpsc::channel();
-    std::thread::spawn(move || clips::watch_keys(std::path::Path::new("/dev"), keys));
+    let socket = clips::socket_path(&clips::runtime_dir());
+    // the recorder loop below keeps going even if the socket can't be set up
+    std::thread::spawn(move || {
+        while let Err(error) = clips::listen(&socket, keys.clone()) {
+            eprintln!("last1-panel-cli watch: F8/F9: {}: {error}", socket.display());
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
     let script = last1_panel_core::paths::cache_dir().join("clip-saved.sh");
     let mut recorder: Option<std::process::Child> = None;
     let mut recording = false;
     let mut retry_at = std::time::Instant::now();
+    let mut bind_at = std::time::Instant::now();
     let signal = |child: &std::process::Child, signal: i32| {
         // SAFETY: kill(2) on a process we spawned ourselves
         unsafe { libc::kill(child.id() as i32, signal) };
@@ -663,6 +717,10 @@ fn clips() {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if std::time::Instant::now() >= bind_at {
+            bind_clip_keys();
+            bind_at = std::time::Instant::now() + Duration::from_secs(15);
         }
         if let Some(child) = recorder.as_mut()
             && child.try_wait().ok().flatten().is_some()

@@ -52,6 +52,13 @@ pub fn read(exec: &dyn Exec) -> Option<Health> {
     })
 }
 
+/// Version of the running Hyprland ("0.57.1"), `None` outside Hyprland.
+pub fn running_version(exec: &dyn Exec) -> Option<String> {
+    let args = ["-i", "0", "-j", "version"].map(String::from);
+    let output = exec.run("hyprctl", &args).ok().filter(|out| out.success())?;
+    Some(version(&output.stdout)).filter(|v| !v.is_empty())
+}
+
 /// What `hyprctl` doesn't tell us: the session came up on Hyprland's example
 /// config (player's config ignored), a hyprland.conf with no Lua on 0.57, or
 /// an auto restore that got refused (`failed`).

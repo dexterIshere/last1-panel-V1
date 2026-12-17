@@ -96,7 +96,7 @@ export const api = {
 
   clipsState: () => invoke<ClipsState>("clips_state"),
   setClips: (enabled: boolean) => invoke<void>("set_clips", { enabled }),
-  /** gpu-screen-recorder and the F8/F9 keys (pkexec asks for the password). */
+  /** gpu-screen-recorder (pkexec asks for the password). F8/F9 come with it. */
   installClips: () => invoke<void>("install_clips"),
   /** Opens a video or folder with the desktop's default app. */
   openClip: (path: string) => invoke<void>("open_clip", { path }),

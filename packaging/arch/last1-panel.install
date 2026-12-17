@@ -1,0 +1,23 @@
+# Last1 Panel package scripts (pacman runs them as root).
+
+# Versions before F8/F9 became desktop shortcuts dropped a udev rule that let
+# every program of the session read and type keys on every keyboard. It goes,
+# with the access it gave to keyboards already plugged in, then udev puts back
+# what other rules give (gamepads). Kept in step with
+# core/src/clips.rs (drop_old_rule_script), a test checks both.
+_last1_drop_old_rule() {
+  if [ -e /etc/udev/rules.d/70-last1-panel-input.rules ]; then
+    rm -f /etc/udev/rules.d/70-last1-panel-input.rules
+    if command -v setfacl >/dev/null; then for node in /dev/input/event*; do if [ -e "$node" ]; then setfacl -b "$node" || true; fi; done; fi
+    udevadm control --reload || true
+    udevadm trigger --subsystem-match=input --action=change || true
+  fi
+}
+
+post_install() {
+  _last1_drop_old_rule
+}
+
+post_upgrade() {
+  _last1_drop_old_rule
+}

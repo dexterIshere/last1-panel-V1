@@ -14,7 +14,7 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-cp "$root/packaging/arch/PKGBUILD" "$work/"
+cp "$root/packaging/arch/PKGBUILD" "$root/packaging/arch/last1-panel.install" "$work/"
 sed -i "s/^pkgver=.*/pkgver=$version/" "$work/PKGBUILD"
 
 # release notes (tools/release-notes.sh) are dropped at the root by CI,

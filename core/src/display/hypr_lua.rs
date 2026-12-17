@@ -41,14 +41,24 @@ pub fn string(text: &str) -> String {
     out
 }
 
+fn require_line(module: &str) -> String {
+    format!("pcall(require, \"./{module}\")")
+}
+
+/// hyprland.lua loads `module` already.
+pub fn is_required(hypr_dir: &Path, module: &str) -> bool {
+    let line = require_line(module);
+    fs::read_to_string(hypr_dir.join("hyprland.lua")).is_ok_and(|text| text.lines().any(|l| l.trim() == line))
+}
+
 /// Makes hyprland.lua load `module` (same folder), once.
 pub fn ensure_required(hypr_dir: &Path, module: &str) -> CoreResult<()> {
-    let main = hypr_dir.join("hyprland.lua");
-    let text = fs::read_to_string(&main).unwrap_or_default();
-    let line = format!("pcall(require, \"./{module}\")");
-    if text.lines().any(|l| l.trim() == line) {
+    if is_required(hypr_dir, module) {
         return Ok(());
     }
+    let main = hypr_dir.join("hyprland.lua");
+    let text = fs::read_to_string(&main).unwrap_or_default();
+    let line = require_line(module);
 
     let mut new = text;
     if !new.is_empty() && !new.ends_with('\n') {

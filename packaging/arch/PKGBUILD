@@ -19,6 +19,8 @@ optdepends=(
   'kscreen: KDE Plasma screen settings (kscreen-doctor)'
 )
 options=('!lto' '!debug')
+# takes the keyboard rule of older versions off the PC
+install=last1-panel.install
 _nvibrant=1.3.0
 _vkbasalt=0.3.2.10
 # commit tarball, dropped next to the PKGBUILD by build.sh (git archive)
