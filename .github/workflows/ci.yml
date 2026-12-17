@@ -133,6 +133,9 @@ jobs:
       cancel-in-progress: false
     env:
       SITE_URL: https://last1.fun
+      # Release key (signs every release; never on last1.fun): PCs refuse an
+      # AppImage or a package it didn't sign
+      LAST1_RELEASE_KEY: ${{ secrets.LAST1_RELEASE_KEY }}
     steps:
       - name: Build tools
         run: |
@@ -163,6 +166,10 @@ jobs:
           path: /home/builder/appimage
       - name: Publish on last1.fun
         run: |
+          if [ -z "${LAST1_RELEASE_KEY:-}" ]; then
+            echo "::error::LAST1_RELEASE_KEY secret missing: PCs would refuse this release, not published."
+            exit 1
+          fi
           # site isn't deployed with Last1 Panel in its catalog yet, nothing to
           # publish (rerun CI by hand once the site's up to date)
           if ! curl -fsS --max-time 20 "${SITE_URL%/}/api/config" | grep -q '"slug":"last1-panel"'; then
