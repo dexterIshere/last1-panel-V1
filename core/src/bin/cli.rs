@@ -630,13 +630,32 @@ fn watch() -> ExitCode {
 }
 
 /// `clip save` (F8) or `clip toggle` (F9), run by the desktop shortcut: the
-/// key goes to the session service, which owns the recorder.
+/// key goes to the session service, which owns the recorder, or F9 to Vice
+/// when Vice does the clips.
 fn clip_key(word: Option<&str>) -> ExitCode {
     use last1_panel_core::clips;
     let Some(key) = word.and_then(clips::Key::from_word) else {
         eprintln!("{}", t("Utilisation : last1-panel-cli clip save|toggle", "Usage: last1-panel-cli clip save|toggle"));
         return ExitCode::from(2);
     };
+    // Vice does the clips: it no longer reads the keyboard itself (go-to-linux
+    // masks its udev rule), so its key, F9, goes to it. F8 has no use there.
+    if clips::vice_in_use() {
+        if key != clips::Key::Record {
+            return ExitCode::SUCCESS;
+        }
+        let mut command = Command::new("vice");
+        command.arg("clip").stdin(Stdio::null()).stdout(Stdio::null());
+        last1_panel_core::exec::without_appimage_env(&mut command);
+        return match command.status() {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("last1-panel-cli clip: vice: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match clips::send(&clips::socket_path(&clips::runtime_dir()), key) {
         Ok(()) => ExitCode::SUCCESS,
         // service not running (or no game): nothing to save
