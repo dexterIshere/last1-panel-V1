@@ -31,6 +31,10 @@ pub const SITE: &str = "https://last1.fun";
 const PRODUCT: &str = "last1-panel";
 /// last1.fun public key (linux/last1-public-key in the go-to-linux repo).
 const PUBLIC_KEY: &str = "LDh9ERH5mg2iTfgydusH9g8mi662SPRDGJRg9aVgl0s=";
+/// Release key (linux/last1-release-key in the go-to-linux repo). Its private
+/// half is never on last1.fun: the CI signs each release with it, so a
+/// compromised site can't hand out an AppImage on its own.
+const RELEASE_KEY: &str = "ZZkzqdmqdOkG38RW2CobPm8d1HodMUlBUa8bqKl2vRA=";
 
 /// Release version of this build ("0.1.0.r42"), set by the AppImage CI.
 /// Missing (local build, Arch package) means no update offered.
@@ -69,6 +73,25 @@ struct Manifest {
     downloads: Vec<Download>,
     #[serde(default, rename = "criticalSince")]
     critical_since: Option<String>,
+    /// The publisher's statement, signed with the release key.
+    #[serde(default)]
+    release: Option<String>,
+}
+
+/// What the publisher signed: every file of a release and its hash.
+#[derive(Deserialize)]
+struct ReleaseStatement {
+    typ: String,
+    v: u32,
+    prd: String,
+    rel: String,
+    files: Vec<ReleaseFile>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseFile {
+    name: String,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -184,8 +207,9 @@ pub fn verify(token: &str, key: &str) -> CoreResult<Vec<u8>> {
     Ok(payload)
 }
 
-/// Release version + its AppImage, from a verified payload.
-pub fn parse_release(payload: &[u8], now: i64) -> CoreResult<Release> {
+/// Release version + its AppImage, from a verified payload. The AppImage must
+/// also be in the publisher's statement signed with `release_key`.
+pub fn parse_release(payload: &[u8], now: i64, release_key: &str) -> CoreResult<Release> {
     let manifest: Manifest = serde_json::from_slice(payload).map_err(|_| refused("contenu"))?;
     if manifest.typ != "manifest" || manifest.prd != PRODUCT {
         return Err(refused("pas celle de Last1 Panel"));
@@ -200,6 +224,17 @@ pub fn parse_release(payload: &[u8], now: i64) -> CoreResult<Release> {
         .into_iter()
         .find(|d| d.name.ends_with(".AppImage") && !d.name.contains('/') && d.sha256.len() == 64)
         .ok_or_else(|| refused("AppImage absente"))?;
+    let token = manifest.release.as_deref().ok_or_else(|| refused("signature de l'éditeur absente"))?;
+    let statement: ReleaseStatement =
+        serde_json::from_slice(&verify(token, release_key)?).map_err(|_| refused("signature de l'éditeur"))?;
+    let signed = statement.typ == "release"
+        && statement.v == 1
+        && statement.prd == PRODUCT
+        && statement.rel == manifest.rel
+        && statement.files.iter().any(|f| f.name == appimage.name && f.sha256 == appimage.sha256);
+    if !signed {
+        return Err(refused("signature de l'éditeur"));
+    }
     Ok(Release { version: manifest.rel, appimage, critical_since: manifest.critical_since })
 }
 
@@ -260,7 +295,7 @@ pub fn check(exec: &dyn Exec, now: i64) -> CoreResult<Option<Release>> {
     )?;
 
     let response: Response = serde_json::from_str(&output.stdout).map_err(|_| refused("réponse"))?;
-    let release = parse_release(&verify(&response.manifest, PUBLIC_KEY)?, now)?;
+    let release = parse_release(&verify(&response.manifest, PUBLIC_KEY)?, now, RELEASE_KEY)?;
     Ok(newer(&release.version, current).then_some(release))
 }
 
@@ -438,12 +473,35 @@ mod tests {
         format!("{}.{}", URL_SAFE_NO_PAD.encode(payload), URL_SAFE_NO_PAD.encode(signature.to_bytes()))
     }
 
-    fn manifest(product: &str, exp: i64) -> String {
+    fn publisher() -> SigningKey {
+        SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn publisher_key() -> String {
+        STANDARD.encode(publisher().verifying_key().to_bytes())
+    }
+
+    fn statement(product: &str, rel: &str, sha: &str) -> String {
+        sign(
+            &publisher(),
+            &format!(
+                r#"{{"typ":"release","v":1,"prd":"{product}","rel":"{rel}","files":[{{"name":"Last1Panel_0.1.0.r12_amd64.AppImage","sha256":"{sha}"}},{{"name":"last1-panel-0.1.0.r12-1-x86_64.pkg.tar.zst","sha256":"{}"}}]}}"#,
+                "b".repeat(64)
+            ),
+        )
+    }
+
+    fn manifest_with(product: &str, exp: i64, release: Option<&str>) -> String {
+        let release = release.map(|token| format!(r#","release":"{token}""#)).unwrap_or_default();
         format!(
-            r#"{{"typ":"manifest","v":1,"prd":"{product}","rel":"0.1.0.r12","mid":"","iat":1,"exp":{exp},"files":[],"downloads":[{{"name":"Last1Panel_0.1.0.r12_amd64.AppImage","size":11,"sha256":"{}"}},{{"name":"last1-panel-0.1.0.r12-1-x86_64.pkg.tar.zst","size":5,"sha256":"{}"}}]}}"#,
+            r#"{{"typ":"manifest","v":1,"prd":"{product}","rel":"0.1.0.r12","mid":"","iat":1,"exp":{exp},"files":[],"downloads":[{{"name":"Last1Panel_0.1.0.r12_amd64.AppImage","size":11,"sha256":"{}"}},{{"name":"last1-panel-0.1.0.r12-1-x86_64.pkg.tar.zst","size":5,"sha256":"{}"}}]{release}}}"#,
             "a".repeat(64),
             "b".repeat(64)
         )
+    }
+
+    fn manifest(product: &str, exp: i64) -> String {
+        manifest_with(product, exp, Some(&statement(product, "0.1.0.r12", &"a".repeat(64))))
     }
 
     #[test]
@@ -467,13 +525,42 @@ mod tests {
         let signing = SigningKey::from_bytes(&[7; 32]);
         let key = STANDARD.encode(signing.verifying_key().to_bytes());
         let payload = verify(&sign(&signing, &manifest("last1-panel", 2000)), &key).unwrap();
-        let release = parse_release(&payload, 1000).unwrap();
+        let release = parse_release(&payload, 1000, &publisher_key()).unwrap();
         assert_eq!(release.version, "0.1.0.r12");
         assert_eq!(release.appimage.name, "Last1Panel_0.1.0.r12_amd64.AppImage");
         // expired, or another product's manifest: refused
-        assert!(parse_release(&payload, 2000).is_err());
+        assert!(parse_release(&payload, 2000, &publisher_key()).is_err());
         let other = verify(&sign(&signing, &manifest("soundfence", 2000)), &key).unwrap();
-        assert!(parse_release(&other, 1000).is_err());
+        assert!(parse_release(&other, 1000, &publisher_key()).is_err());
+    }
+
+    #[test]
+    fn the_site_alone_cannot_hand_out_an_appimage() {
+        let site = SigningKey::from_bytes(&[7; 32]);
+        let site_key = STANDARD.encode(site.verifying_key().to_bytes());
+        let parse = |manifest: String| {
+            parse_release(&verify(&sign(&site, &manifest), &site_key).unwrap(), 1000, &publisher_key())
+        };
+        // no publisher statement
+        assert!(parse(manifest_with("last1-panel", 2000, None)).is_err());
+        // statement signed by the site's key, not the release key
+        let by_site = sign(
+            &site,
+            &format!(
+                r#"{{"typ":"release","v":1,"prd":"last1-panel","rel":"0.1.0.r12","files":[{{"name":"Last1Panel_0.1.0.r12_amd64.AppImage","sha256":"{}"}}]}}"#,
+                "a".repeat(64)
+            ),
+        );
+        assert!(parse(manifest_with("last1-panel", 2000, Some(&by_site))).is_err());
+        // another hash, another version, another product
+        let tampered = statement("last1-panel", "0.1.0.r12", &"c".repeat(64));
+        assert!(parse(manifest_with("last1-panel", 2000, Some(&tampered))).is_err());
+        let older = statement("last1-panel", "0.1.0.r11", &"a".repeat(64));
+        assert!(parse(manifest_with("last1-panel", 2000, Some(&older))).is_err());
+        let product = statement("go-to-linux", "0.1.0.r12", &"a".repeat(64));
+        assert!(parse(manifest_with("last1-panel", 2000, Some(&product))).is_err());
+        // the real one
+        assert!(parse(manifest("last1-panel", 2000)).is_ok());
     }
 
     #[test]
