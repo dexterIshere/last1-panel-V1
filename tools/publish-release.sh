@@ -18,6 +18,14 @@
 # file is idempotent).
 # PUBLISH_CRITICAL=1: critical version (serious fix, web/critical.go), older
 # PCs install it without a click (X-Critical header).
+#
+# Release key (go-to-linux docs/SECURITE.md, "Clé de publication"): the
+# release (name and SHA-256 of every file) is signed with the publisher's
+# Ed25519 private key, never on the server, and the signature goes with the
+# release call (X-Release-Signature header): PCs refuse any release without
+# it. Key from LAST1_RELEASE_KEY (base64 of the PEM, one line: pipeline
+# secret) or LAST1_RELEASE_KEY_FILE (~/.config/last1/release-key by default,
+# PEM); without it nothing is sent. Never printed nor passed as an argument.
 # Keep this script identical to its copies in the other repos.
 set -euo pipefail
 
@@ -52,6 +60,37 @@ chunk_mib=${PUBLISH_CHUNK_MIB:-90}
 chunk=$((chunk_mib * 1024 * 1024))
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# Release signature, before anything is sent: no key, nothing goes out.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+key_file=${LAST1_RELEASE_KEY_FILE:-$HOME/.config/last1/release-key}
+if [ -n "${LAST1_RELEASE_KEY:-}" ]; then
+  key_file=$work/release-key
+  # printf is a bash builtin: the key never shows up in a command line
+  (umask 077 && printf '%s' "$LAST1_RELEASE_KEY" | base64 -d >"$key_file" 2>/dev/null) || {
+    echo "::error::LAST1_RELEASE_KEY unreadable: base64 of a PEM private key expected." >&2
+    exit 1
+  }
+elif [ ! -s "$key_file" ]; then
+  echo "::error::No release key (LAST1_RELEASE_KEY, or $key_file): nothing published." >&2
+  exit 1
+fi
+signed='[]'
+for entry in "$@"; do
+  file=${entry#*:}
+  [ -f "$file" ] || { echo "::error::file not found: $file" >&2; exit 1; }
+  signed=$(jq -c --arg name "$(basename "$file")" --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
+    '. + [{name: $name, sha256: $sha256}]' <<<"$signed")
+done
+jq -ncj --arg prd "$product" --arg rel "$version" --argjson files "$signed" \
+  '{typ: "release", v: 1, prd: $prd, rel: $rel, files: ($files | sort_by(.name))}' >"$work/release.json"
+if ! signature=$(openssl pkeyutl -sign -inkey "$key_file" -rawin -in "$work/release.json" 2>/dev/null | b64url) ||
+  [ -z "$signature" ]; then
+  echo "::error::Signing with the release key failed ($key_file): Ed25519 PEM private key expected." >&2
+  exit 1
+fi
+rm -f "$work/release-key"
+release_signature="$(b64url <"$work/release.json").$signature"
 
 # put <url> <file> <sha256>: uploads a file or a chunk, prints the HTTP code
 # (body goes to $work/response)
@@ -93,5 +132,6 @@ done
 
 curl --fail-with-body -sS --retry 6 --retry-delay 15 --retry-all-errors --max-time 60 -X POST \
   -H "Authorization: Bearer $(oidc)" -H "X-Commit-SHA: $commit" -H "X-Critical: ${PUBLISH_CRITICAL:-0}" \
+  -H "X-Release-Signature: $release_signature" \
   "$site/api/publish/$product/$version/release" | jq .
 echo "$product $version is live on $site"
