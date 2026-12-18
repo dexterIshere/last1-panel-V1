@@ -10,15 +10,12 @@
   import GpuTuning from "$lib/sections/Gpu.svelte";
   import Performance from "$lib/sections/Performance.svelte";
   import ShaderBanner from "$lib/components/ShaderBanner.svelte";
-  import SharingDialog from "$lib/components/SharingDialog.svelte";
   import { t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
   import { isTauri } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
 
   let ready = $state(false);
-  /** Report sharing still needs asking (once, outside go-to-linux). */
-  let askSharing = $state(false);
 
   onMount(async () => {
     // outside Tauri, `vite dev` runs on a fake PC so the UI can be worked on
@@ -29,7 +26,6 @@
     }
     await app.init();
     ready = true;
-    askSharing = !!app.sharing && !app.sharing.asked && !app.sharing.tester;
   });
 </script>
 
@@ -71,16 +67,6 @@
     </svelte:boundary>
   </main>
 </div>
-
-{#if askSharing}
-  <SharingDialog
-    goToLinux={app.sharing?.goToLinux ?? false}
-    onanswer={(share) => {
-      askSharing = false;
-      app.setSharing(share).catch(() => undefined);
-    }}
-  />
-{/if}
 
 <style>
   .app {

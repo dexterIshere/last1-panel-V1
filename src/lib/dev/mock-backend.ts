@@ -150,7 +150,6 @@ export function installMockBackend(): void {
       { name: "DayZ 2026-10-20 23-12-09", path: "/home/joueur/Vidéos/Last1 Panel/DayZ 2026-10-20 23-12-09.mp4", size: 412_000_000, modified: 1792537929 },
     ],
   };
-  let sharingChoice: boolean | null = null;
   // ?shaders=1: Steam compiles Cyberpunk 2077 shaders (90 s)
   const shadersStart = Date.now();
   let colorProfiles: ColorProfile[] = [
@@ -285,10 +284,6 @@ export function installMockBackend(): void {
     install_update: async () => {
       await wait(1500);
       window.location.reload();
-    },
-    sharing: () => ({ asked: sharingChoice !== null, enabled: sharingChoice === true, goToLinux: !params.get("arch"), tester: false }),
-    set_sharing: (args) => {
-      sharingChoice = args.enabled as boolean;
     },
     quit: async () => {
       window.location.reload();

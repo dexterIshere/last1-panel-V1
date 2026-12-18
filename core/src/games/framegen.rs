@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 /// Vulkan loader var that turns layers on by name.
 pub const LOADER_ENABLE: &str = "VK_LOADER_LAYERS_ENABLE";
 
-/// Tester PC: flagged by go-to-linux (tester account on last1.fun), or by hand
-/// without go-to-linux (`~/.config/last1-panel/testeur`).
-pub fn tester(gtl_state: &Path, config_dir: &Path) -> bool {
-    gtl_state.join("testeur").exists() || config_dir.join("testeur").exists()
+/// Tester PC: flagged by go-to-linux only (`/var/lib/gtl/testeur`, from the
+/// account's tester role on last1.fun). A player can't make themselves one.
+pub fn tester(gtl_state: &Path) -> bool {
+    gtl_state.join("testeur").exists()
 }
 
 /// Layer manifest, from the package or the AppImage.

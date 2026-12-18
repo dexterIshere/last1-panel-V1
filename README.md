@@ -107,16 +107,15 @@ last 30 sessions stay in `~/.local/share/last1-panel/parties` and the page sums
 up the latest ones. If MangoHud is missing, or some games don't go through
 Last1 Panel, the page offers to fix it in one click.
 
-## Shared reports (only if you say yes)
+## Nothing leaves your PC
 
-Outside go-to-linux, Last1 Panel asks once if it can send the **Performance**
-report to last1.fun, at most once a day after you've played: PC parts, what the
-diagnostic read and found, FPS of measured sessions. It's only used to improve
-the product: no name, no account (user and PC names masked, the PC is just an
-anonymous fingerprint). Nothing is sent without "Yes", and the "Share these
-reports" switch in **Performance** turns it off any time
-(`core/src/system/sharing.rs`). On go-to-linux, go-to-linux sends these
-reports itself.
+Last1 Panel sends nothing about you or your PC and never asks you to share
+anything: the **Performance** report stays on your PC (copy it yourself if you
+want help). Earlier versions asked whether to share it with last1.fun; if you
+had said yes, Last1 Panel asks last1.fun once to erase what was sent, then
+forgets your answer (`core/src/system/sharing.rs`). Only testers the author
+picked in person send reports, through go-to-linux, on PCs it marks itself
+(`/var/lib/gtl/testeur`).
 
 ## Build
 

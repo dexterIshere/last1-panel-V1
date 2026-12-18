@@ -325,7 +325,7 @@ fn run(command: &[String]) -> ExitCode {
         }
         let decision = framegen::decide(
             &fg_profile,
-            framegen::tester(std::path::Path::new("/var/lib/gtl"), &last1_panel_core::paths::config_dir()),
+            framegen::tester(std::path::Path::new("/var/lib/gtl")),
             framegen::installed(&data),
             framegen::lsfg_installed(&data) || smooth_motion::lsfg_env(|name| std::env::var(name).ok()),
             framegen::smooth_motion(&env, |name| std::env::var(name).ok()),
@@ -571,8 +571,7 @@ fn watch() -> ExitCode {
     }
     std::thread::spawn(keep_hyprland_config);
     drop_shadowing_cli();
-    std::thread::spawn(share_reports);
-    std::thread::spawn(ask_sharing);
+    std::thread::spawn(forget_shared_reports);
     std::thread::spawn(watch_updates);
     std::thread::spawn(watch_shaders);
     std::thread::spawn(watch_own_update);
@@ -1375,91 +1374,25 @@ fn watch_shaders() {
     }
 }
 
-/// Asks for report sharing consent with a popup ten minutes after login, no
-/// need to open the window (go-to-linux players almost never do). "Answer"
-/// opens the window on the question. At most once a day until they answer,
-/// never for testers or admins, never during a game.
-fn ask_sharing() {
-    use last1_panel_core::games::framegen;
-    std::thread::sleep(Duration::from_secs(600));
-    let tester = framegen::tester(std::path::Path::new("/var/lib/gtl"), &last1_panel_core::paths::config_dir());
-    if tester || Settings::load().share_reports.is_some() {
-        return;
-    }
-    let stamp = last1_panel_core::paths::cache_dir().join("sharing-asked");
-    let today = update::now() / 86_400;
-    let last: i64 = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(-1);
-    if last == today {
-        return;
-    }
-    wait_for_no_game();
-    let _ = std::fs::create_dir_all(last1_panel_core::paths::cache_dir());
-    let _ = std::fs::write(&stamp, today.to_string());
-    let message = t(
-        "Aider à améliorer vos jeux ? Last1 Panel vous demande si vous voulez partager vos rapports de performances avec last1.fun.",
-        "Help improve your games? Last1 Panel asks whether you want to share your performance reports with last1.fun.",
-    );
-    if desktop::ask(&message, &t("Répondre", "Answer")) && Settings::load().share_reports.is_none() {
-        let window = if update::is_package() {
-            std::path::PathBuf::from(last1_panel_core::paths::SYSTEM_APP)
-        } else {
-            last1_panel_core::paths::user_appimage()
-        };
-        desktop::open_window(&window);
-    }
-}
-
-/// Shares performance reports with last1.fun (system/sharing.rs), only with
-/// the player's ok and not on go-to-linux PCs (it sends its own). First check
-/// ten minutes after login, then every 5 minutes outside games, so a report
-/// goes out after each new run.
-fn share_reports() {
+/// Nothing is sent from this PC any more. If its player had once said yes to
+/// sharing performance reports, last1.fun is asked, once and silently, to erase
+/// them, then the answer is forgotten. Without internet, tried again at the next
+/// login. Leftovers of the old sharing (kept PC id, last send) are removed.
+fn forget_shared_reports() {
     use last1_panel_core::system::sharing;
-    std::thread::sleep(Duration::from_secs(600));
-    let state_path = last1_panel_core::paths::cache_dir().join("sharing.json");
-    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default().trim().to_string();
-    loop {
-        // testers and admins without asking, everyone else with their ok.
-        // On a go-to-linux PC, go-to-linux does the sending
-        let tester = last1_panel_core::games::framegen::tester(
-            std::path::Path::new("/var/lib/gtl"),
-            &last1_panel_core::paths::config_dir(),
-        );
-        if (tester || Settings::load().share_reports == Some(true)) && !std::path::Path::new("/var/lib/gtl").exists() {
-            wait_for_no_game();
-            let report = Panel::system().performance_report();
-            let mut state = sharing::State::load(&state_path);
-            let now = update::now();
-            let hyprland = last1_panel_core::display::hypr_health::read(&SystemExec::default()).map(|h| {
-                let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-                last1_panel_core::display::hypr_health::with_desktop(
-                    h,
-                    &home.join(".config/hypr"),
-                    &last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt"),
-                )
-            });
-            if let Some((sum, occasion)) = sharing::due(&report, hyprland.as_ref(), &state, now) {
-                let gpus = gpu::detect(&SysPaths::default());
-                let body = sharing::body(
-                    &report,
-                    occasion,
-                    update::RELEASE.unwrap_or(env!("CARGO_PKG_VERSION")),
-                    &sharing::this_pc(),
-                    &sharing::system(std::path::Path::new("/"), &gpus),
-                    &std::env::var("USER").unwrap_or_default(),
-                    &read("/proc/sys/kernel/hostname"),
-                    hyprland.as_ref(),
-                );
-                let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
-                if sharing::post(&exec, &body, &state_path.with_extension("pending")) {
-                    state = sharing::State { sent_at: now, sum, retry_at: 0 };
-                } else {
-                    state.retry_at = now + sharing::RETRY;
-                }
-                state.save(&state_path);
-            }
-        }
-        std::thread::sleep(Duration::from_secs(300));
+    let forget_local =
+        || sharing::forget_local(&last1_panel_core::paths::config_dir(), &last1_panel_core::paths::cache_dir());
+    if Settings::load().share_reports != Some(true) {
+        forget_local();
+        return;
+    }
+    // network up after login
+    std::thread::sleep(Duration::from_secs(60));
+    let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
+    if sharing::withdraw(&exec, &sharing::this_pc())
+        && Settings::update(&Settings::path(), |s| s.share_reports = None).is_ok()
+    {
+        forget_local();
     }
 }
 
