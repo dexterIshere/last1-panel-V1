@@ -77,7 +77,6 @@ pub fn run() {
             commands::update_available,
             commands::install_update,
             commands::quit,
-            commands::sharing,
             commands::shader_precache,
             commands::speed_up_shaders,
             commands::news,
@@ -92,7 +91,6 @@ pub fn run() {
             commands::set_pointer,
             commands::set_mouse_hardware,
             commands::install_ratbag,
-            commands::set_sharing,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

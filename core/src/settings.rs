@@ -26,8 +26,11 @@ pub struct Settings {
     pub games: GamesSettings,
     /// Tray icon (session service, `tray.rs`).
     pub tray: bool,
-    /// Share perf reports with last1.fun (system/sharing.rs). None until the
-    /// player answers, nothing is ever sent without a yes.
+    /// Old answer to "share performance reports?", a question no longer asked:
+    /// nothing is sent any more. Never shown nor written anew; a yes only makes
+    /// the session service ask last1.fun once to erase what was sent, then it's
+    /// forgotten (system/sharing.rs). A no stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub share_reports: Option<bool>,
     /// Mouse pointer (input/pointer.rs), reapplied at every login.
     pub mouse: MouseSettings,
@@ -258,6 +261,10 @@ mod tests {
         // file from before the tray icon existed: icon is shown
         let old: Settings = serde_json::from_str(r#"{"version": 1}"#).unwrap();
         assert!(old.tray);
+        // old answer about report sharing: read without error, never written anew
+        let shared: Settings = serde_json::from_str(r#"{"version": 1, "shareReports": true}"#).unwrap();
+        assert_eq!(shared.share_reports, Some(true));
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("shareReports"));
     }
     use crate::color::curve::Channel;
 

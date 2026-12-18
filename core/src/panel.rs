@@ -596,7 +596,7 @@ impl Panel {
 
         // frame gen test (testers only): last session
         use crate::games::framegen;
-        if framegen::tester(Path::new("/var/lib/gtl"), &crate::paths::config_dir())
+        if framegen::tester(Path::new("/var/lib/gtl"))
             && let Some(summary) = framegen::summary(&framegen::log_dir(&crate::paths::data_home()))
         {
             report.facts.push((t("Génération d'images (essai)", "Frame generation (test)"), summary));

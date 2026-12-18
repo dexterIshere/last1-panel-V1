@@ -11,7 +11,6 @@ import type {
   GameLink,
   PerfFix,
   Precache,
-  Sharing,
   PerfReport,
   ColorState,
   GamesInfo,
@@ -70,11 +69,9 @@ export const api = {
   updateAvailable: () => invoke<string | null>("update_available"),
   installUpdate: () => invoke<void>("install_update"),
   quit: () => invoke<void>("quit"),
-  sharing: () => invoke<Sharing>("sharing"),
   shaderPrecache: () => invoke<Precache | null>("shader_precache"),
   /** Restarts Steam with every core for compiling. */
   speedUpShaders: () => invoke<void>("speed_up_shaders"),
-  setSharing: (enabled: boolean) => invoke<void>("set_sharing", { enabled }),
 
   games: () => invoke<GamesInfo>("games"),
   saveGameSettings: (settings: GamesSettings) => invoke<void>("save_game_settings", { settings }),

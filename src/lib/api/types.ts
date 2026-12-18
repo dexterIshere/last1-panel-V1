@@ -298,17 +298,6 @@ export interface Precache {
   restartToSpeedUp: boolean;
 }
 
-/** Sharing performance reports with last1.fun (only if the player says yes). */
-export interface Sharing {
-  /** The player answered. */
-  asked: boolean;
-  enabled: boolean;
-  /** PC set up by go-to-linux, which sends the reports based on this answer. */
-  goToLinux: boolean;
-  /** Tester or admin, reports go out without asking. */
-  tester: boolean;
-}
-
 /** Link between a game and a color profile. */
 export interface GameLink {
   /** Last1 Panel's launch option is missing and Steam is open. */

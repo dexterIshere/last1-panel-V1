@@ -16,7 +16,6 @@ use last1_panel_core::system::desktop::Desktop;
 use last1_panel_core::system::diagnostic::{Fix, Report};
 use last1_panel_core::system::gpu::{Gpu, Vendor};
 use last1_panel_core::system::repair;
-use last1_panel_core::system::sharing;
 use last1_panel_core::tuning::lact::{self, ClockRanges, Device, Lact, OffsetRange, Stats, Tuning};
 use last1_panel_core::update;
 use serde::Serialize;
@@ -228,57 +227,6 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<()> {
     .await?;
     app.exit(0);
     Ok(())
-}
-
-/// Performance report sharing (system/sharing.rs). Asked once per player, except
-/// testers and admins (they send reports without asking). On a go-to-linux PC,
-/// go-to-linux does the sending based on this answer (`shareReports` in
-/// ~/.config/last1-panel/settings.json).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Sharing {
-    asked: bool,
-    enabled: bool,
-    go_to_linux: bool,
-    tester: bool,
-}
-
-#[tauri::command]
-pub async fn sharing() -> Result<Sharing> {
-    blocking(|| {
-        let choice = Settings::load().share_reports;
-        Ok(Sharing {
-            asked: choice.is_some(),
-            enabled: choice == Some(true),
-            go_to_linux: Path::new("/var/lib/gtl").is_dir(),
-            tester: last1_panel_core::games::framegen::tester(
-                Path::new("/var/lib/gtl"),
-                &last1_panel_core::paths::config_dir(),
-            ),
-        })
-    })
-    .await
-}
-
-/// Sharing turned on or off. Off: last1.fun deletes this PC's reports (in the
-/// background, it's still turned off without internet), and the next "yes"
-/// sends a report right away instead of waiting a day.
-#[tauri::command]
-pub async fn set_sharing(enabled: bool) -> Result<()> {
-    blocking(move || {
-        let was = Settings::update(&Settings::path(), |s| s.share_reports.replace(enabled))?;
-        if !enabled && was == Some(true) && !Path::new("/var/lib/gtl").is_dir() {
-            let _ = std::fs::remove_file(last1_panel_core::paths::cache_dir().join("sharing.json"));
-            std::thread::spawn(|| {
-                let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
-                if !sharing::withdraw(&exec, &sharing::this_pc()) {
-                    eprintln!("Last1 Panel: reports not deleted on last1.fun yet");
-                }
-            });
-        }
-        Ok(())
-    })
-    .await
 }
 
 /// Shaders Steam is compiling right now and how far along it is (banner on every page).
@@ -532,7 +480,7 @@ pub struct FrameGenInfo {
 fn frame_gen_info() -> Option<FrameGenInfo> {
     use last1_panel_core::games::framegen;
     let data = last1_panel_core::paths::data_home();
-    framegen::tester(Path::new("/var/lib/gtl"), &last1_panel_core::paths::config_dir()).then(|| FrameGenInfo {
+    framegen::tester(Path::new("/var/lib/gtl")).then(|| FrameGenInfo {
         installed: framegen::installed(&data),
         lsfg: framegen::lsfg_installed(&data),
         last_games: framegen::last_games(&framegen::log_dir(&data)),

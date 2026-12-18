@@ -9,8 +9,6 @@
   import Segmented from "$lib/components/ui/Segmented.svelte";
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
-  import Switch from "$lib/components/ui/Switch.svelte";
-  import { app } from "$lib/state/app.svelte";
   import { perfFix } from "$lib/state/perfFix.svelte";
   import { onMount } from "svelte";
   import { i18n, t } from "$lib/i18n.svelte";
@@ -45,9 +43,6 @@
   $effect(() => {
     load();
   });
-
-  const sharing = $derived(app.sharing);
-  const setSharing = (enabled: boolean) => app.setSharing(enabled).catch((e) => (error = errorMessage(e)));
 
   const fix = (kinds: PerfFix[]) => follow(kinds, perfFix.start(kinds));
 
@@ -272,21 +267,6 @@
           "For help: “Copy the report”, with the game's name and the frame rate on Windows and on Linux.",
         )}
       </p>
-      {#if sharing && !sharing.tester}
-        <Switch
-          label={t("Partager ces rapports", "Share these reports")}
-          hint={t(
-            sharing.goToLinux
-              ? "Avec last1.fun, après chacune de vos parties, pour optimiser go-to-linux et Last1 Panel : composants, diagnostic, images par seconde. Rattachés à votre compte last1.fun."
-              : "Avec last1.fun, après chacune de vos parties, pour optimiser Last1 Panel : composants, diagnostic, images par seconde. Ni nom ni compte.",
-            sharing.goToLinux
-              ? "With last1.fun, after each of your games, to optimize go-to-linux and Last1 Panel: components, diagnostic, frame rate. Linked to your last1.fun account."
-              : "With last1.fun, after each of your games, to optimize Last1 Panel: components, diagnostic, frame rate. No name, no account.",
-          )}
-          checked={sharing.enabled}
-          onchange={setSharing}
-        />
-      {/if}
     </aside>
   </div>
 {:else if loading}

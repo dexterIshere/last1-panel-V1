@@ -1,7 +1,7 @@
 // window state: the PC (system_info), current page, language
 
 import { api, errorMessage } from "$lib/api/ipc";
-import type { Gpu, Sharing, SystemInfo } from "$lib/api/types";
+import type { Gpu, SystemInfo } from "$lib/api/types";
 import { i18n, saveLang, savedLang, t, type Lang } from "$lib/i18n.svelte";
 
 export type Section = "colors" | "display" | "mouse" | "gpu" | "games" | "clips" | "perf";
@@ -13,8 +13,6 @@ class App {
   error = $state<string | null>(null);
   /** Newer version on last1.fun (AppImage install). */
   update = $state<string | null>(null);
-  /** Performance report sharing (player's choice). */
-  sharing = $state<Sharing | null>(null);
 
   async init(): Promise<void> {
     try {
@@ -22,7 +20,6 @@ class App {
       i18n.lang = savedLang() ?? this.system.lang;
       await api.setLanguage(i18n.lang);
       api.updateAvailable().then((version) => (this.update = version), () => undefined);
-      this.sharing = await api.sharing().catch(() => null);
     } catch (error) {
       this.error = errorMessage(error);
     }
@@ -32,12 +29,6 @@ class App {
     i18n.lang = lang;
     saveLang(lang);
     await api.setLanguage(lang).catch(() => undefined);
-  }
-
-  /** Player's answer about report sharing (saved, can be changed later). */
-  async setSharing(enabled: boolean): Promise<void> {
-    if (this.sharing) this.sharing = { ...this.sharing, asked: true, enabled };
-    await api.setSharing(enabled);
   }
 
   /** The games GPU, the one settings talk about (Reflex, G-SYNC...) however
