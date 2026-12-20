@@ -118,8 +118,10 @@ jobs:
           if-no-files-found: error
 
   # Arch package built in an Arch container, then published with the AppImage
-  # on last1.fun (GitHub OIDC token, the site checks it comes from this repo
-  # on main, no secrets). Only this exact repo publishes, not forks or copies
+  # on last1.fun with a publish token limited to last1-panel (secret
+  # LAST1_PANEL_PUBLISH_TOKEN, given to the publish step only). No release key
+  # anywhere here: last1.fun signs the release itself. Only this exact repo
+  # publishes, not forks or copies
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'dexterIshere/last1-panel-V1'
     needs: [check, appimage]
@@ -127,15 +129,11 @@ jobs:
     container: archlinux:latest
     permissions:
       contents: read
-      id-token: write
     concurrency:
       group: publish
       cancel-in-progress: false
     env:
       SITE_URL: https://last1.fun
-      # Release key (signs every release; never on last1.fun): PCs refuse an
-      # AppImage or a package it didn't sign
-      LAST1_RELEASE_KEY: ${{ secrets.LAST1_RELEASE_KEY }}
     steps:
       - name: Build tools
         run: |
@@ -165,11 +163,17 @@ jobs:
           name: last1-panel-appimage
           path: /home/builder/appimage
       - name: Publish on last1.fun
+        env:
+          PUBLISH_TOKEN: ${{ secrets.LAST1_PANEL_PUBLISH_TOKEN }}
         run: |
-          if [ -z "${LAST1_RELEASE_KEY:-}" ]; then
-            echo "::error::LAST1_RELEASE_KEY secret missing: PCs would refuse this release, not published."
+          if [ -z "${PUBLISH_TOKEN:-}" ]; then
+            echo "::error::LAST1_PANEL_PUBLISH_TOKEN secret missing: not published."
             exit 1
           fi
+          # last1.fun must sign with the release key PCs know (core/src/update.rs)
+          RELEASE_PUBLIC_KEY=$(sed -n 's/^const RELEASE_KEY: &str = "\(.*\)";$/\1/p' core/src/update.rs)
+          [ -n "$RELEASE_PUBLIC_KEY" ] || { echo "::error::RELEASE_KEY not found in core/src/update.rs"; exit 1; }
+          export RELEASE_PUBLIC_KEY
           # site isn't deployed with Last1 Panel in its catalog yet, nothing to
           # publish (rerun CI by hand once the site's up to date)
           if ! curl -fsS --max-time 20 "${SITE_URL%/}/api/config" | grep -q '"slug":"last1-panel"'; then

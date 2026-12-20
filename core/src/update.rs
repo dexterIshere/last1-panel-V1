@@ -31,9 +31,11 @@ pub const SITE: &str = "https://last1.fun";
 const PRODUCT: &str = "last1-panel";
 /// last1.fun public key (linux/last1-public-key in the go-to-linux repo).
 const PUBLIC_KEY: &str = "LDh9ERH5mg2iTfgydusH9g8mi662SPRDGJRg9aVgl0s=";
-/// Release key (linux/last1-release-key in the go-to-linux repo). Its private
-/// half is never on last1.fun: the CI signs each release with it, so a
-/// compromised site can't hand out an AppImage on its own.
+/// Release key (linux/last1-release-key in the go-to-linux repo), separate
+/// from the site's license key. Its private half only lives on last1.fun, in
+/// a file of its own: the site signs a release only for a publish token
+/// limited to Last1 Panel, a version newer than the live one and files it
+/// received in full.
 const RELEASE_KEY: &str = "ZZkzqdmqdOkG38RW2CobPm8d1HodMUlBUa8bqKl2vRA=";
 
 /// Release version of this build ("0.1.0.r42"), set by the AppImage CI.
