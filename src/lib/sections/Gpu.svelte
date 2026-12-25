@@ -3,7 +3,7 @@
      back by itself (LACT does it, even if this window is gone). -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
-  import type { GpuDevice, GpuStats, OffsetRange, Tuning } from "$lib/api/types";
+  import type { FanLimits, GpuDevice, GpuStats, OffsetRange, Tuning } from "$lib/api/types";
   import FanCurve from "$lib/components/FanCurve.svelte";
   import PageHead from "$lib/components/layout/PageHead.svelte";
   import ApplyBar from "$lib/components/ui/ApplyBar.svelte";
@@ -31,6 +31,7 @@
   let gpuRange = $state<OffsetRange | null>(null);
   let memRange = $state<OffsetRange | null>(null);
   let powerByLaptop = $state(false);
+  let fans = $state<FanLimits | null>(null);
   let unavailable = $state<string | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
@@ -41,7 +42,7 @@
   const device = $derived(devices.find((d) => d.id === selected) ?? null);
   const temperature = $derived(stats ? (stats.temperatures["GPU"] ?? stats.temperatures["edge"] ?? Object.values(stats.temperatures)[0] ?? null) : null);
   const hotspot = $derived(stats?.temperatures["GPU Hotspot"] ?? stats?.temperatures["junction"] ?? null);
-  const changed = $derived(tuning !== null && draft !== null && differs(tuning, draft));
+  const changed = $derived(tuning !== null && draft !== null && fans !== null && differs(tuning, draft, fans));
 
   async function load() {
     loading = true;
@@ -62,7 +63,8 @@
     const info = await api.gpuTuning(id);
     selected = id;
     tuning = info.tuning;
-    draft = draftOf(info.tuning);
+    fans = info.fans;
+    draft = draftOf(info.tuning, info.fans);
     stats = info.stats;
     gpuRange = info.gpuOffset;
     memRange = info.memOffset;
@@ -92,7 +94,7 @@
   }
 
   function cancel() {
-    if (tuning) draft = draftOf($state.snapshot(tuning) as Tuning);
+    if (tuning && fans) draft = draftOf($state.snapshot(tuning) as Tuning, $state.snapshot(fans) as FanLimits);
     error = null;
   }
 
@@ -224,17 +226,19 @@
 
     <section class="line tile">
       <Icon name="ventilateur" />
-      <div class="fans">
+      {#if fans?.unavailable}
+        <p class="set"><strong>{t("Ventilateurs", "Fans")}</strong> {t("Automatique", "Automatic")} · {fans.unavailable}</p>
+      {:else if fans}<div class="fans">
         <div class="fans__head">
           <strong>{t("Ventilateurs", "Fans")}</strong>
           <Choices label={t("Ventilateurs", "Fans")} value={card.mode} options={FANS} onchoose={(mode) => (card.mode = mode)} />
         </div>
         {#if card.mode === "fixed"}
-          <Slider label={t("Vitesse", "Speed")} bind:value={card.percent} min={0} max={100} format={percent} />
+          <Slider label={t("Vitesse", "Speed")} bind:value={card.percent} min={fans.minPercent} max={100} format={percent} />
         {:else if card.mode === "curve"}
-          <FanCurve bind:points={card.points} current={temperature} />
+          <FanCurve bind:points={card.points} limits={fans} current={temperature} />
         {/if}
-      </div>
+      </div>{/if}
     </section>
 
     {#if gpuRange || memRange}
@@ -312,8 +316,10 @@
     margin-top: var(--space-2);
   }
 
+  /* a line without a control: its text level with the icon */
   .set {
-    align-self: center;
+    margin-block: var(--space-2);
+    line-height: 1.5rem;
     color: var(--color-text-muted);
   }
 

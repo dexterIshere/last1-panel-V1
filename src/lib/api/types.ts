@@ -176,12 +176,29 @@ export interface Tuning {
   memOffset: number | null;
 }
 
+/** What a card's fans take. The core sticks to it whatever the page sends. */
+export interface FanLimits {
+  /** Why they can't be set: only "auto" is left then. */
+  unavailable: string | null;
+  /** Lowest speed, fixed or in a curve. */
+  minPercent: number;
+  /** Temperatures a curve can use. */
+  minTemperature: number;
+  maxTemperature: number;
+  /** How many points a curve has. */
+  minPoints: number;
+  maxPoints: number;
+  /** A curve this card accepts, to start from. */
+  curve: [number, number][];
+}
+
 export interface GpuTuning {
   tuning: Tuning;
   /** The laptop sets this card's power itself, no limit to choose. */
   powerByLaptop: boolean;
   gpuOffset: OffsetRange | null;
   memOffset: OffsetRange | null;
+  fans: FanLimits;
   stats: GpuStats;
 }
 

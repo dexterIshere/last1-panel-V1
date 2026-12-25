@@ -25,7 +25,7 @@ export function fixWords(kind: PerfFix): Words {
     restart: () => ({ icon: "redemarrer", title: t("C'est prêt pour le prochain démarrage", "Ready for the next start"), button: t("Redémarrer", "Restart") }),
     "vulkan-driver": () => ({ icon: "carte", title: t("Il manque un pilote à la carte graphique", "The graphics card is missing a driver"), button: t("Installer", "Install") }),
     "system-update": () => ({ icon: "maj", button: t("Mettre à jour", "Update") }),
-    "hyprland-lua": () => ({ icon: "bureau", title: t("Votre configuration du bureau attend", "Your desktop configuration is waiting"), button: t("Reprendre", "Restore") }),
+    "hyprland-lua": () => ({ icon: "bureau", title: t("Votre bureau n'utilise plus vos réglages", "Your desktop no longer uses your settings"), button: t("Reprendre", "Restore") }),
     "game-mode": () => ({ icon: "jeux", title: t("Vos jeux ne passent pas en premier", "Your games don't come first"), button: set }),
     "panel-self-refresh": () => ({ icon: "ecran", title: t("L'écran du portable peut se figer", "The laptop screen can freeze"), button: set }),
     "cpu-power-limit": () => ({ icon: "puissance", title: t("Le processeur est bridé", "The processor is held back"), button: t("Libérer", "Unlock") }),

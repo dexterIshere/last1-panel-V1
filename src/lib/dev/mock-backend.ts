@@ -4,6 +4,8 @@
 // URL params:
 //   ?bureau=plasma        KDE Plasma (live colors), Hyprland otherwise
 //   ?carte=amd            AMD card (no vibrance, no DLSS)
+//   ?lecture=1            desktop settings that can only be read
+//   ?ventilateurs=non     fans the card runs by itself
 //   ?lact=arrete          LACT installed but stopped
 //   ?lact=absent          LACT not installed
 //   ?steam=ouvert         Steam running (launch options locked)
@@ -107,6 +109,8 @@ export function installMockBackend(): void {
     },
   ];
 
+  /** Language the core was told (set_language). */
+  let coreLang: string = params.get("lang") ?? "fr";
   /** A screen change waiting for its answer (core/src/screen_trial.rs). */
   let trial: { before: Output[]; timer: ReturnType<typeof setTimeout> } | null = null;
   const TRIAL_SECONDS = 15;
@@ -264,8 +268,8 @@ export function installMockBackend(): void {
   };
 
   const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
-    system_info: () => system,
-    set_language: () => undefined,
+    system_info: () => ({ ...system, features: system.features && { ...system.features, readOnly: params.get("lecture") ? (coreLang === "en" ? "This desktop is set by your administrator." : "Ce bureau est réglé par votre administrateur.") : null } }),
+    set_language: (args) => void (coreLang = args.lang as string),
     outputs: () => outputs,
     try_outputs: async (args) => {
       await wait(500);
@@ -326,11 +330,24 @@ export function installMockBackend(): void {
       powerByLaptop: laptop,
       gpuOffset: amd ? null : { current: tuning.gpuOffset ?? 0, min: -1000, max: 1000 },
       memOffset: amd ? null : { current: tuning.memOffset ?? 0, min: -2000, max: 3000 },
+      // RX 7000: its own five points; GeForce: 30 % at least
+      fans: {
+        unavailable: params.get("ventilateurs") === "non" ? (en ? "This card controls its own fans." : "Cette carte règle ses ventilateurs elle-même.") : null,
+        minPercent: amd ? 35 : 30,
+        minTemperature: amd ? 25 : 0,
+        maxTemperature: 100,
+        minPoints: amd ? 5 : 2,
+        maxPoints: amd ? 5 : 10,
+        curve: [[30, amd ? 35 : 30], [50, 35], [65, 55], [75, 75], [85, 100]],
+      },
       stats: stats(),
     }),
     gpu_try: async (args) => {
       await wait(300);
-      pending = args.tuning as Tuning;
+      pending = structuredClone(args.tuning as Tuning);
+      // the core straightens a curve that slows down as it heats up (lact.rs, FanLimits::fit)
+      if (pending.fans.mode === "fixed") pending.fans.percent = Math.max(amd ? 35 : 30, pending.fans.percent);
+      if (pending.fans.mode === "curve") pending.fans.points.forEach((p, i, all) => (p[1] = Math.max(amd ? 35 : 30, p[1], all[i - 1]?.[1] ?? 0)));
       return 5;
     },
     gpu_confirm: (args) => {
