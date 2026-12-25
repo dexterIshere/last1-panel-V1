@@ -3,9 +3,11 @@
 
 use crate::clips;
 use crate::games::screen::Spot;
+use crate::i18n::t;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -21,13 +23,39 @@ const REFUSED: Duration = Duration::from_secs(10);
 /// It listens to signals by then. Before that, one could kill it.
 const LISTENING: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(2) };
 
+/// Less than this left on the disk of the clips (1 GiB, a few minutes of video): that's why
+/// a video didn't start.
+const LOW_SPACE: u64 = 1 << 30;
+
 /// What F9 did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Video {
     Started,
     Stopped,
-    /// Asked, but no video came (disk full…).
+    /// Asked, but no video came. We don't know why.
     Refused,
+    /// No video came, and the disk of the clips is nearly full.
+    NoRoom,
+}
+
+impl Video {
+    /// What the player is told.
+    pub fn text(self) -> String {
+        match self {
+            Video::Started => t("Enregistrement lancé (F9 pour l'arrêter).", "Recording started (F9 to stop it)."),
+            Video::Stopped => t(
+                "Enregistrement arrêté : la vidéo arrive dans Clips.",
+                "Recording stopped: the video is coming to Clips.",
+            ),
+            Video::Refused => {
+                t("La vidéo n'a pas démarré. Appuyez de nouveau sur F9.", "The video didn't start. Press F9 again.")
+            }
+            Video::NoRoom => t(
+                "La vidéo n'a pas démarré. Libérez de la place sur le disque, puis appuyez de nouveau sur F9.",
+                "The video didn't start. Free up some space on your disk, then press F9 again.",
+            ),
+        }
+    }
 }
 
 struct Recorder {
@@ -63,12 +91,23 @@ pub struct GameClips {
     settled: bool,
     /// The recorder refused the game's screen: whichever it finds, for this game.
     any_screen: bool,
+    /// [`LOW_SPACE`], tests change it.
+    low_space: u64,
 }
 
 impl GameClips {
     pub fn new(folder: PathBuf, script: PathBuf) -> Self {
         let now = Instant::now();
-        Self { folder, script, recorder: None, retry_at: now, look_at: now, settled: false, any_screen: false }
+        Self {
+            folder,
+            script,
+            recorder: None,
+            retry_at: now,
+            look_at: now,
+            settled: false,
+            any_screen: false,
+            low_space: LOW_SPACE,
+        }
     }
 
     /// Called all along a game: starts the recorder, and restarts it if it died or if the
@@ -162,14 +201,32 @@ impl GameClips {
             return Some(Video::Stopped);
         }
         let before = videos(&folder);
+        let new =
+            || videos(&folder).into_iter().filter(|video| !before.contains(video)).map(|video| folder.join(video));
+        let empty = |video: &PathBuf| video.metadata().is_ok_and(|meta| meta.len() == 0);
+        // on a full disk the file shows up too, but nothing gets written to it
+        let full = free_space(&folder).is_some_and(|free| free < self.low_space);
         recorder.signal(libc::SIGRTMIN());
-        if wait_until(Duration::from_secs(3), || videos(&folder).iter().any(|video| !before.contains(video))) {
+        if wait_until(Duration::from_secs(3), || new().any(|video| !full || !empty(&video))) {
             recorder.filming = true;
             return Some(Video::Started);
         }
         self.stop_recorder();
         self.retry_at = Instant::now();
-        Some(Video::Refused)
+        for video in new().filter(empty) {
+            let _ = fs::remove_file(video);
+        }
+        Some(if full { Video::NoRoom } else { Video::Refused })
+    }
+}
+
+/// Bytes left for the player on the disk `dir` is on.
+fn free_space(dir: &Path) -> Option<u64> {
+    let dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs(3) reads a C string and fills the struct we give it
+    unsafe {
+        let mut disk: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(dir.as_ptr(), &mut disk) == 0).then(|| disk.f_bavail.saturating_mul(disk.f_frsize))
     }
 }
 
@@ -195,7 +252,8 @@ mod tests {
     use super::*;
 
     /// Acts like gpu-screen-recorder 6.2 (its sources): screens it knows, F9 (SIGRTMIN)
-    /// ignored without `-ro`, a video in progress finished when it stops.
+    /// ignored without `-ro`, a video in progress finished when it stops, an empty file on a
+    /// full disk.
     const FAKE: &str = r#"#!/bin/bash
 echo "$*" >> DIR/calls
 while [ $# -gt 0 ]; do
@@ -205,7 +263,8 @@ done
 case $screen in screen | DP-1 | DP-2) ;; *) exit 50 ;; esac
 finish() { [ -z "$video" ] || "$script" "$video" regular; video=; }
 trap '"$script" "$folder/Replay_1.mp4" replay' USR1
-trap 'if [ -n "$video" ]; then finish; elif [ -n "$videos" ]; then video=$videos/Video_$SECONDS.mp4; : > "$video"; fi' RTMIN
+start() { video=$videos/Video_$SECONDS.mp4; if [ -e DIR/full ]; then : > "$video"; video=; else echo > "$video"; fi; }
+trap 'if [ -n "$video" ]; then finish; elif [ -n "$videos" ]; then start; fi' RTMIN
 trap 'finish; exit 0' INT
 while :; do sleep 0.02; done
 "#;
@@ -279,11 +338,34 @@ while :; do sleep 0.02; done
         fs::remove_dir_all(pc.dir.path().join("Videos")).unwrap();
         fs::write(pc.dir.path().join("Videos"), "").unwrap();
         assert_eq!(pc.clips.video(), Some(Video::Refused));
-        // and it's ready again as soon as there's room
+        // the recorder started over: F9 works again
         fs::remove_file(pc.dir.path().join("Videos")).unwrap();
         pc.follow(None);
         assert_eq!(pc.clips.video(), Some(Video::Started));
         pc.clips.stop();
+        // we don't know why it didn't start, we don't make up a reason
+        assert_eq!(Video::Refused.text(), "La vidéo n'a pas démarré. Appuyez de nouveau sur F9.");
+    }
+
+    #[test]
+    fn a_full_disk_is_said_and_leaves_no_empty_video() {
+        let mut pc = Pc::new();
+        let folder = pc.dir.path().join("Videos");
+        pc.follow(None);
+        assert!(free_space(&folder).unwrap() > 0);
+        // full: the recorder makes the file and can't write to it
+        pc.clips.low_space = u64::MAX;
+        fs::write(pc.dir.path().join("full"), "").unwrap();
+        assert_eq!(pc.clips.video(), Some(Video::NoRoom));
+        assert!(Video::NoRoom.text().contains("Libérez de la place"), "{}", Video::NoRoom.text());
+        assert_eq!(videos(&folder), Vec::<OsString>::new());
+        assert_eq!(pc.read("saved"), "");
+        // nearly full: the video starts, so it's said to have started
+        fs::remove_file(pc.dir.path().join("full")).unwrap();
+        pc.follow(None);
+        assert_eq!(pc.clips.video(), Some(Video::Started));
+        pc.clips.stop();
+        assert_eq!(pc.read("saved"), "regular\n");
     }
 
     #[test]

@@ -719,7 +719,7 @@ fn bind_clip_keys(keys: &[last1_panel_core::clips::Key]) {
 /// game runs, F8 saves it, F9 starts or stops a recording. Stopped outside
 /// games so nothing from the desktop gets kept.
 fn clips() {
-    use last1_panel_core::clip_recorder::{GameClips, Video};
+    use last1_panel_core::clip_recorder::GameClips;
     use last1_panel_core::clips::{self, Key};
     use last1_panel_core::games::{screen, steam};
     use std::path::Path;
@@ -747,19 +747,7 @@ fn clips() {
             Ok(Key::Clip) => game.save(),
             Ok(Key::Record) => {
                 if let Some(video) = game.video() {
-                    desktop::notify(&match video {
-                        Video::Started => {
-                            t("Enregistrement lancé (F9 pour l'arrêter).", "Recording started (F9 to stop it).")
-                        }
-                        Video::Stopped => t(
-                            "Enregistrement arrêté : la vidéo arrive dans Clips.",
-                            "Recording stopped: the video is coming to Clips.",
-                        ),
-                        Video::Refused => t(
-                            "La vidéo n'a pas démarré. Libérez de la place sur le disque, puis appuyez de nouveau sur F9.",
-                            "The video didn't start. Free up some space on your disk, then press F9 again.",
-                        ),
-                    });
+                    desktop::notify(&video.text());
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
