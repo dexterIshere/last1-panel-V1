@@ -3,6 +3,7 @@
 
 mod commands;
 mod install;
+mod pictures;
 
 use install::{Layout, Outcome};
 use last1_panel_core::exec::{Exec, SystemExec};
@@ -70,6 +71,8 @@ pub fn run() {
             commands::gpu_confirm,
             commands::enable_lact,
             commands::games,
+            pictures::game_cover,
+            pictures::clip_picture,
             commands::save_game_settings,
             commands::set_wrapped,
             commands::color_profiles,
