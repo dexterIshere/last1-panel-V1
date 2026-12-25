@@ -43,8 +43,8 @@ pub struct Gpu {
     pub driver_version: Option<String>,
     /// The card that showed the boot (the main one, the desktop is drawn there).
     pub boot_vga: bool,
-    /// Integrated in the cpu: Intel on the cpu's bus, AMD when its driver (KFD)
-    /// describes it as both cpu and gpu.
+    /// Integrated in the cpu: Intel on the cpu's bus, AMD next to the cpu's own parts
+    /// (amd_integrated).
     pub integrated: bool,
     /// The games gpu (choose_games): where Last1 Panel runs games, and the one it
     /// measures and checks.
@@ -126,12 +126,11 @@ pub fn detect(paths: &SysPaths) -> Vec<Gpu> {
         })
         .collect();
 
-    let apus = amd_apus(&paths.sys);
     for gpu in &mut gpus {
         gpu.integrated = match gpu.vendor {
             // Intel igpu sits on the cpu's bus (00:02.0), an Arc is behind a port on another bus
             Vendor::Intel => gpu.pci_slot.split(':').nth(1) == Some("00"),
-            Vendor::Amd => apus.contains(&gpu.pci_slot),
+            Vendor::Amd => amd_integrated(&paths.sys, &gpu.pci_slot),
             Vendor::Nvidia => false,
             // vm or server card: nothing for games
             Vendor::Other => true,
@@ -207,33 +206,24 @@ pub fn offload(gpus: &[Gpu]) -> Option<&Gpu> {
     (!games.boot_vga && gpus.iter().any(|gpu| gpu.boot_vga)).then_some(games)
 }
 
-/// AMD APUs by PCI slot: the driver (KFD) shows them as a node with both cpu cores
-/// and simd units, a dedicated AMD card only has the simd ones.
-fn amd_apus(sys: &Path) -> Vec<String> {
-    let Ok(nodes) = fs::read_dir(sys.join("class/kfd/kfd/topology/nodes")) else { return Vec::new() };
-    nodes
-        .flatten()
-        .filter_map(|node| {
-            let properties = fs::read_to_string(node.path().join("properties")).ok()?;
-            let value = |key: &str| {
-                properties.lines().find_map(|line| {
-                    let (name, value) = line.split_once(' ')?;
-                    (name == key).then(|| value.trim().parse::<u64>().ok()).flatten()
-                })
-            };
-            // location_id: bus << 8 | (device << 3 | function)
-            let location = value("location_id")?;
-            (value("cpu_cores_count")? > 0 && value("simd_count")? > 0).then(|| {
-                format!(
-                    "{:04x}:{:02x}:{:02x}.{:x}",
-                    value("domain").unwrap_or(0),
-                    location >> 8,
-                    (location & 0xff) >> 3,
-                    location & 7
-                )
-            })
-        })
-        .collect()
+/// Graphics chip of an AMD cpu, same rule as go-to-linux (`gtl_amd_integrated`): on the
+/// cpu's bus (first APUs), else in the same PCI slot as the cpu's own parts, security and
+/// USB, whose vendor is 0x1022. A card shares its slot with 0x1002 parts only (audio, USB-C).
+/// Holds on any kernel, with or without the driver, checked on 183 PCs. The driver (KFD)
+/// can't tell them apart anymore since Linux 6.6.
+fn amd_integrated(sys: &Path, slot: &str) -> bool {
+    const AMD_CPUS: u32 = 0x1022;
+    let Some((place, _)) = slot.rsplit_once('.') else { return false };
+    let neighbour = |entry: &fs::DirEntry| {
+        entry.file_name().to_str().and_then(|slot| slot.rsplit_once('.')).is_some_and(|(other, _)| other == place)
+    };
+    place.split(':').nth(1) == Some("00")
+        || fs::read_dir(sys.join("bus/pci/devices"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(neighbour)
+            .any(|part| read_hex(&part.path().join("vendor")) == Some(AMD_CPUS))
 }
 
 /// The card that owns output `connector` (DP-1...).
@@ -431,19 +421,36 @@ mod tests {
         assert!(detect(&SysPaths { sys: root.path().into(), pci_ids: vec![] }).is_empty());
     }
 
+    /// Everything in a card's PCI slot, by function (`lspci -n`).
+    fn slot(root: &tempfile::TempDir, place: &str, vendors: &[&str]) {
+        for (function, vendor) in vendors.iter().enumerate() {
+            let part = root.path().join("bus/pci/devices").join(format!("{place}.{function}"));
+            fs::create_dir_all(&part).unwrap();
+            fs::write(part.join("vendor"), format!("{vendor}\n")).unwrap();
+        }
+    }
+
     #[test]
-    fn integrated_amd_gpu_is_told_by_its_driver() {
-        // Ryzen laptop: integrated Radeon Vega (laptop panel) + GTX 1650
+    fn integrated_amd_gpu_is_told_by_its_neighbours() {
+        let radeon = |name, slot, boot_vga, connectors| Card {
+            name,
+            slot,
+            vendor: "0x1002",
+            device: "0x744c",
+            driver: "amdgpu",
+            boot_vga,
+            connectors,
+        };
+        let roles = |root: &tempfile::TempDir| -> Vec<(String, bool, bool)> {
+            let gpus = detect(&paths(root));
+            gpus.iter().map(|gpu| (gpu.pci_slot.clone(), gpu.integrated, gpu.games)).collect()
+        };
+        let role = |slot: &str, integrated, games| (slot.to_string(), integrated, games);
+
+        // Ryzen laptop: its Radeon draws the panel, games go to the RTX. What KFD says of
+        // the Radeon on Linux 6.6 and later: no cpu cores, like a card
         let root = fake_sys(&[
-            Card {
-                name: "card0",
-                slot: "0000:05:00.0",
-                vendor: "0x1002",
-                device: "0x15d8",
-                driver: "amdgpu",
-                boot_vga: true,
-                connectors: &[("eDP-1", "connected")],
-            },
+            radeon("card0", "0000:05:00.0", true, &[("eDP-1", "connected")]),
             Card {
                 name: "card1",
                 slot: "0000:01:00.0",
@@ -454,14 +461,29 @@ mod tests {
                 connectors: &[],
             },
         ]);
-        // AMD driver node with cpu cores and simd units, 5 << 8 = 1280
+        slot(&root, "0000:05:00", &["0x1002", "0x1002", "0x1022", "0x1022", "0x1022"]);
+        slot(&root, "0000:01:00", &["0x10de", "0x10de"]);
         let node = root.path().join("class/kfd/kfd/topology/nodes/1");
         fs::create_dir_all(&node).unwrap();
-        fs::write(node.join("properties"), "cpu_cores_count 8\nsimd_count 32\nlocation_id 1280\ndomain 0\n").unwrap();
-        let gpus = detect(&paths(&root));
-        let roles: Vec<(&str, bool, bool)> = gpus.iter().map(|g| (g.card.as_str(), g.integrated, g.games)).collect();
-        assert_eq!(roles, [("card0", true, false), ("card1", false, true)]);
-        assert_eq!(offload(&gpus).map(|g| g.card.as_str()), Some("card1"));
+        fs::write(node.join("properties"), "cpu_cores_count 0\nsimd_count 32\nlocation_id 1280\ndomain 0\n").unwrap();
+        assert_eq!(roles(&root), [role("0000:05:00.0", true, false), role("0000:01:00.0", false, true)]);
+        assert_eq!(offload(&detect(&paths(&root))).map(|gpu| gpu.card.as_str()), Some("card1"));
+
+        // Ryzen desktop with a big Radeon, the screen left on the motherboard: still the card
+        let root = fake_sys(&[
+            radeon("card0", "0000:0f:00.0", true, &[("HDMI-A-1", "connected")]),
+            radeon("card1", "0000:03:00.0", false, &[]),
+        ]);
+        slot(&root, "0000:0f:00", &["0x1002", "0x1002", "0x1022"]);
+        slot(&root, "0000:03:00", &["0x1002", "0x1002", "0x1002", "0x1002"]);
+        // another slot of the cpu on the card's bus number changes nothing
+        slot(&root, "0000:03:01", &["0x1022"]);
+        assert_eq!(roles(&root), [role("0000:0f:00.0", true, false), role("0000:03:00.0", false, true)]);
+
+        // first APUs, on the cpu's bus
+        let root = fake_sys(&[radeon("card0", "0000:00:01.0", true, &[("DP-1", "connected")])]);
+        slot(&root, "0000:00:01", &["0x1002", "0x1002"]);
+        assert_eq!(roles(&root), [role("0000:00:01.0", true, true)]);
     }
 
     /// A card, without going through /sys.
