@@ -19,6 +19,7 @@
   import { differs, draftOf, tuningOf, type FanMode, type GpuDraft } from "$lib/gpu";
   import { num, percent, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { repeat } from "$lib/util/timer";
   import { onMount } from "svelte";
 
@@ -83,9 +84,18 @@
   }
 
   onMount(() => {
-    void load();
+    const still = spoken(async (again) => {
+      if (!again || unavailable || !selected) return load();
+      error = null;
+      // the draft stays
+      fans = (await api.gpuTuning(selected)).fans;
+    });
     // the window left open behind a game: a look now and then is enough
-    return repeat(read, { active: 1_000, behind: 5_000 });
+    const quiet = repeat(read, { active: 1_000, behind: 5_000 });
+    return () => {
+      still();
+      quiet();
+    };
   });
 
   async function pick(id: string) {

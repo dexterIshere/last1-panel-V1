@@ -15,6 +15,7 @@
   import { num, t } from "$lib/i18n.svelte";
   import { differs, draftOf, type MouseDraft } from "$lib/mouse";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { onMount } from "svelte";
 
   let info = $state<MouseState | null>(null);
@@ -86,7 +87,14 @@
     }
   }
 
-  onMount(load);
+  onMount(() =>
+    spoken(async (again) => {
+      if (!again || !info) return load();
+      error = null;
+      // the drafts stay
+      info = await api.mouseState();
+    }),
+  );
 </script>
 
 <PageHead title={t("Votre souris", "Your mouse")} />

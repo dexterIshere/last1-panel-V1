@@ -5,14 +5,17 @@
   import Icon from "$lib/components/ui/Icon.svelte";
   import type { News } from "$lib/api/types";
   import { t } from "$lib/i18n.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { onMount } from "svelte";
 
   let news = $state<News | null>(null);
   let open = $state(false);
 
-  onMount(() => {
-    api.news().then((next) => (news = next), () => undefined);
-  });
+  onMount(() =>
+    spoken(async (again) => {
+      if (!again || news) news = await api.news();
+    }),
+  );
 
   function close() {
     news = null;

@@ -13,6 +13,7 @@
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import { t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { arrows } from "$lib/util/arrows";
   import { confirmed } from "$lib/util/confirm";
   import { repeat } from "$lib/util/timer";
@@ -40,7 +41,18 @@
 
   // a clip saved while the page is open shows up. Nothing behind a game: it's all read
   // again when the window comes back
-  onMount(() => repeat(load, { active: 5_000, behind: 0 }));
+  onMount(() => {
+    const quiet = repeat(load, { active: 5_000, behind: 0 });
+    const still = spoken((again) => {
+      if (!again) return;
+      error = null;
+      return load();
+    });
+    return () => {
+      quiet();
+      still();
+    };
+  });
 
   async function act(work: () => Promise<void>): Promise<boolean> {
     error = null;

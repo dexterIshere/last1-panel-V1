@@ -23,6 +23,7 @@
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import { num, percent, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { arrows } from "$lib/util/arrows";
   import { confirmed } from "$lib/util/confirm";
   import { latest } from "$lib/util/latest";
@@ -121,6 +122,12 @@
     void load();
     void loadProfiles();
     void loadGames();
+    // the reasons only: the sliders stay where the player put them
+    return spoken(async (again) => {
+      if (!again) return;
+      error = notice = null;
+      if (selected) info = await api.colorState(selected);
+    });
   });
 
   const profileOf = (game: Game) => games?.settings.perGame[String(game.appId)]?.colorProfile ?? null;

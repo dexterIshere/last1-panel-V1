@@ -16,6 +16,7 @@
   import { num, percent, t } from "$lib/i18n.svelte";
   import { answer, atSize, changes, rates, sizeKey, sizes } from "$lib/screens";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { onMount } from "svelte";
 
   /** Resolutions shown before "See all". */
@@ -62,7 +63,13 @@
     loading = false;
   }
 
-  onMount(() => void load());
+  onMount(() =>
+    spoken((again) => {
+      error = null;
+      // the draft stays: the screens themselves say nothing
+      return again && outputs.length > 0 ? undefined : load();
+    }),
+  );
 
   const reset = () => {
     draft = current ? structuredClone($state.snapshot(current)) : null;

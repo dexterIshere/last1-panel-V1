@@ -14,6 +14,7 @@
   import { EMPTY, withChange } from "$lib/games";
   import { t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { arrows } from "$lib/util/arrows";
   import { find } from "$lib/util/find";
   import { latest } from "$lib/util/latest";
@@ -48,7 +49,11 @@
 
   onMount(() => {
     api.outputs().then((list) => (screens = list), () => undefined);
-    read().catch((e) => (error = errorMessage(e)));
+    return spoken((again) => {
+      error = notice = null;
+      // the games say nothing: no need to read them again under a change being saved
+      if (!again || !info) return read().catch((e) => (error = errorMessage(e)));
+    });
   });
 
   const saver = latest<GamesSettings>(

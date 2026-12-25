@@ -16,6 +16,7 @@
   import { locale, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
   import { perfFix } from "$lib/state/perfFix.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { arrows } from "$lib/util/arrows";
   import { onMount } from "svelte";
 
@@ -50,7 +51,14 @@
   onMount(() => {
     // came back to the page mid-fix: its result shows up here
     if (perfFix.running) void follow(perfFix.kinds, perfFix.running);
-    void load();
+    return spoken((again) => {
+      // what the last click did was said once, in the other language
+      if (again) {
+        notices = [];
+        failed = [];
+      }
+      return load();
+    });
   });
 
   const fix = (kinds: PerfFix[]) => follow(kinds, perfFix.start(kinds));

@@ -3,6 +3,7 @@
 import { api, errorMessage } from "$lib/api/ipc";
 import type { Gpu, SystemInfo } from "$lib/api/types";
 import { i18n, saveLang, savedLang, t, type Lang } from "$lib/i18n.svelte";
+import { speak, spoken } from "./spoken";
 import { start } from "./start";
 
 export type Section = "colors" | "display" | "mouse" | "gpu" | "games" | "clips" | "perf";
@@ -22,6 +23,10 @@ class App {
       const { system, lang } = await start(savedLang(), api);
       this.system = system;
       i18n.lang = lang;
+      // "read-only settings" and the like are in there
+      spoken(async (again) => {
+        if (again) this.system = await api.systemInfo();
+      });
       api.updateAvailable().then((version) => (this.update = version), () => undefined);
     } catch (error) {
       this.error = errorMessage(error);
@@ -37,7 +42,7 @@ class App {
   async setLanguage(lang: Lang): Promise<void> {
     i18n.lang = lang;
     saveLang(lang);
-    await api.setLanguage(lang).catch(() => undefined);
+    await speak(lang, api.setLanguage);
   }
 
   /** The games GPU, the one settings talk about (Reflex, G-SYNC...) however

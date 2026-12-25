@@ -4,6 +4,7 @@
 // URL params:
 //   ?bureau=plasma        KDE Plasma (live colors), Hyprland otherwise
 //   ?carte=amd            AMD card (no vibrance, no DLSS)
+//   ?reprise=refusee      Hyprland refused the desktop we carried over
 //   ?lecture=1            desktop settings that can only be read
 //   ?ventilateurs=non     fans the card runs by itself
 //   ?lact=arrete          LACT installed but stopped
@@ -115,7 +116,8 @@ export function installMockBackend(): void {
   let trial: { before: Output[]; timer: ReturnType<typeof setTimeout> } | null = null;
   const TRIAL_SECONDS = 15;
   const lateTrial = params.get("essai") === "tard";
-  const en = params.get("lang") === "en";
+  /** A sentence of the core, in the language it was told. */
+  const say = (fr: string, english: string) => (coreLang === "en" ? english : fr);
 
   const neutral = { brightness: 50, contrast: 50, gamma: 1 };
   const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = {
@@ -268,7 +270,7 @@ export function installMockBackend(): void {
   };
 
   const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
-    system_info: () => ({ ...system, features: system.features && { ...system.features, readOnly: params.get("lecture") ? (coreLang === "en" ? "This desktop is set by your administrator." : "Ce bureau est réglé par votre administrateur.") : null } }),
+    system_info: () => ({ ...system, features: system.features && { ...system.features, readOnly: params.get("lecture") ? say("Ce bureau est réglé par votre administrateur.", "This desktop is set by your administrator.") : null } }),
     set_language: (args) => void (coreLang = args.lang as string),
     outputs: () => outputs,
     try_outputs: async (args) => {
@@ -286,7 +288,7 @@ export function installMockBackend(): void {
     confirm_outputs: async (args) => {
       await wait(400);
       if (!trial) {
-        if (args.keep) throw en ? "Too late: the screen went back to its previous setting. Make the change again to keep it." : "Trop tard : l'écran est revenu à son réglage d'avant. Refaites le changement pour le garder.";
+        if (args.keep) throw say("Trop tard : l'écran est revenu à son réglage d'avant. Refaites le changement pour le garder.", "Too late: the screen went back to its previous setting. Make the change again to keep it.");
         return outputs;
       }
       clearTimeout(trial.timer);
@@ -301,9 +303,9 @@ export function installMockBackend(): void {
         output: name,
         adjust: colors[name].adjust,
         vibrance: colors[name].vibrance,
-        vibranceUnavailable: amd ? "Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres." : null,
+        vibranceUnavailable: amd ? say("Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres.", "Vibrance: NVIDIA cards only, Wayland doesn't allow it for others.") : null,
         colorUnavailable: screen?.hdr
-          ? "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran."
+          ? say("Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran.", "Screen in HDR mode: brightness, contrast and gamma only apply in SDR. Turn HDR off on the Screen page.")
           : null,
         replacedProfile: null,
       };
@@ -332,7 +334,7 @@ export function installMockBackend(): void {
       memOffset: amd ? null : { current: tuning.memOffset ?? 0, min: -2000, max: 3000 },
       // RX 7000: its own five points; GeForce: 30 % at least
       fans: {
-        unavailable: params.get("ventilateurs") === "non" ? (en ? "This card controls its own fans." : "Cette carte règle ses ventilateurs elle-même.") : null,
+        unavailable: params.get("ventilateurs") === "non" ? say("Cette carte règle ses ventilateurs elle-même.", "This card controls its own fans.") : null,
         minPercent: amd ? 35 : 30,
         minTemperature: amd ? 25 : 0,
         maxTemperature: 100,
@@ -501,27 +503,40 @@ export function installMockBackend(): void {
       await wait(400);
       const open = (fix: string) => !perfFixed.has(fix);
       const checks = [
+        // ?reprise=refusee: the core's own words (display/hypr_health.rs)
+        ...(params.get("reprise") === "refusee" && open("hyprland-lua")
+          ? [{
+              id: "hyprland-config",
+              level: "problem",
+              title: say("Hyprland n'utilise plus votre configuration", "Hyprland no longer uses your configuration"),
+              detail: say(
+                "Depuis sa version 0.57, Hyprland ne lit plus hyprland.conf : il démarre sur une configuration d'exemple (clavier, raccourcis, barre et applications de démarrage perdus). La vôtre est intacte, Last1 Panel la reprend au nouveau format. Il a déjà essayé, Hyprland a refusé le résultat : hyprland.lua:42: unknown field 'special_scale_factor'",
+                "Since version 0.57, Hyprland no longer reads hyprland.conf: it starts on an example configuration (keyboard, shortcuts, bar and startup apps lost). Yours is intact, Last1 Panel carries it over to the new format. It already tried, Hyprland refused the result: hyprland.lua:42: unknown field 'special_scale_factor'",
+              ),
+              fix: "hyprland-lua",
+            }]
+          : []),
         ...(open("gpu-power-max")
-          ? [{ id: "gpu-limited", level: "warning", title: params.get("lang") === "en" ? "Your graphics card can go faster" : "Votre carte graphique peut aller plus vite", detail: "Elle est bridée à 170 W alors qu'elle peut aller à 180 W. Un clic la libère, pour de bon.", fix: "gpu-power-max" }]
+          ? [{ id: "gpu-limited", level: "warning", title: say("Votre carte graphique peut aller plus vite", "Your graphics card can go faster"), detail: say("Elle est bridée à 170 W alors qu'elle peut aller à 180 W. Un clic la libère, pour de bon.", "It's held at 170 W but can go up to 180 W. One click frees it, for good."), fix: "gpu-power-max" }]
           : [{ id: "gpu-limited", level: "ok", title: "Votre carte graphique donne tout dans les jeux", detail: "Rien ne la retient. Pour encore plus d'images : DLSS en Qualité dans le jeu.", fix: null }]),
         ...(open("x3d-cache")
-          ? [{ id: "x3d", level: "problem", title: "Les jeux tournent sans la 3D V-Cache", detail: "Processeur X3D en mode « frequency » : les jeux partent sur le bloc sans 3D V-Cache, beaucoup d'images en moins quand le processeur limite.", fix: "x3d-cache" }]
+          ? [{ id: "x3d", level: "problem", title: "Les jeux tournent sans la 3D V-Cache", detail: say("Processeur X3D en mode « frequency » : les jeux partent sur le bloc sans 3D V-Cache, beaucoup d'images en moins quand le processeur limite.", "X3D processor in “frequency” mode: games go to the block without 3D V-Cache, far fewer frames when the processor is the limit."), fix: "x3d-cache" }]
           : [{ id: "x3d", level: "ok", title: "Jeux sur la 3D V-Cache", detail: "Mode « cache ».", fix: null }]),
         ...(lowLatencyForced
-          ? [{ id: "low-latency", level: "warning", title: "Mode de faible latence forcé (Last1 Panel)", detail: "Une seule image préparée d'avance : quand le processeur et la carte prennent chacun autant de temps (jeux Unreal Engine 5), ils s'attendent l'un l'autre et les images par seconde chutent.", fix: "low-latency" }]
+          ? [{ id: "low-latency", level: "warning", title: "Mode de faible latence forcé (Last1 Panel)", detail: say("Une seule image préparée d'avance : quand le processeur et la carte prennent chacun autant de temps (jeux Unreal Engine 5), ils s'attendent l'un l'autre et les images par seconde chutent.", "Only one frame prepared ahead: when the processor and the card each take as long (Unreal Engine 5 games), they wait for each other and the frame rate drops."), fix: "low-latency" }]
           : []),
         ...(open("ntsync")
-          ? [{ id: "ntsync", level: "warning", title: "NTSync absent", detail: "Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.", fix: "ntsync" }]
+          ? [{ id: "ntsync", level: "warning", title: "NTSync absent", detail: say("Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.", "Proton then syncs game threads without the kernel's help: more work for the processor."), fix: "ntsync" }]
           : [{ id: "ntsync", level: "ok", title: "NTSync", detail: "Disponible pour Proton.", fix: null }]),
         ...(open("shader-cache")
-          ? [{ id: "shader-cache", level: "warning", title: "Cache des shaders limité à 1 Go", detail: "Les shaders d'un gros jeu (Unreal Engine 5) n'y tiennent pas et se recompilent à chaque partie : saccades, chutes d'images par seconde.", fix: "shader-cache" }]
+          ? [{ id: "shader-cache", level: "warning", title: "Cache des shaders limité à 1 Go", detail: say("Les shaders d'un gros jeu (Unreal Engine 5) n'y tiennent pas et se recompilent à chaque partie : saccades, chutes d'images par seconde.", "The shaders of a big game (Unreal Engine 5) don't fit and get compiled again every time: stutter, frame rate drops."), fix: "shader-cache" }]
           : [{ id: "shader-cache", level: "info", title: "Cache des shaders agrandi à la prochaine connexion", detail: "C'est fait : Steam et ses jeux le prendront après un redémarrage du PC (ou une déconnexion-reconnexion).", fix: "restart" }]),
         ...(open("zram")
-          ? [{ id: "swap", level: "info", title: "Conseil : mémoire bien remplie pendant les parties", detail: "3 Go de programmes en arrière-plan sont sur le disque pour laisser la mémoire au jeu. La mémoire compressée (zram, comme CachyOS) les garderait en mémoire, bien plus vite à reprendre.", fix: "zram" }]
+          ? [{ id: "swap", level: "info", title: "Conseil : mémoire bien remplie pendant les parties", detail: say("3 Go de programmes en arrière-plan sont sur le disque pour laisser la mémoire au jeu. La mémoire compressée (zram, comme CachyOS) les garderait en mémoire, bien plus vite à reprendre.", "3 GB of background programs are on the disk to leave the memory to the game. Compressed memory (zram, like CachyOS) would keep them in memory, much faster to pick up."), fix: "zram" }]
           : []),
-        { id: "rebar", level: "warning", title: "Resizable BAR désactivé", detail: "Le processeur ne voit la mémoire de la carte que par une fenêtre de 256 Mo, ce qui freine les jeux DirectX 12 (VKD3D-Proton). À activer dans le BIOS : Resizable BAR et Above 4G Decoding.", fix: null },
+        { id: "rebar", level: "warning", title: "Resizable BAR désactivé", detail: say("Le processeur ne voit la mémoire de la carte que par une fenêtre de 256 Mo, ce qui freine les jeux DirectX 12 (VKD3D-Proton). À activer dans le BIOS : Resizable BAR et Above 4G Decoding.", "The processor only sees the card's memory through a 256 MB window, which slows DirectX 12 games down (VKD3D-Proton). Turn on in the BIOS: Resizable BAR and Above 4G Decoding."), fix: null },
         ...(open("scheduler")
-          ? [{ id: "scheduler", level: "info", title: "Ordonnanceur lavd actif", detail: "Conçu pour le Steam Deck : aucun gain d'images par seconde prouvé, et des chutes rapportées. go-to-linux garde celui du noyau.", fix: "scheduler" }]
+          ? [{ id: "scheduler", level: "info", title: "Ordonnanceur lavd actif", detail: say("Conçu pour le Steam Deck : aucun gain d'images par seconde prouvé, et des chutes rapportées. go-to-linux garde celui du noyau.", "Made for the Steam Deck: no proven frame rate gain, and drops reported. go-to-linux keeps the kernel's."), fix: "scheduler" }]
           : []),
         { id: "power", level: "ok", title: "Mode performance", detail: "Processeur à pleine vitesse.", fix: null },
         { id: "vulkan", level: "ok", title: "Pilotes Vulkan installés", detail: "En 64 et 32 bits, pour les jeux Proton (nvidia-utils, lib32-nvidia-utils).", fix: null },
@@ -543,8 +558,8 @@ export function installMockBackend(): void {
         { program: "Cyberpunk2077.exe", started: "2026-10-17 20:12", minutes: 75, fpsAverage: 96, fpsOnePercentLow: 71, cpuLoad: 38, gpuLoad: 98, gpuClock: 2745, limit: "gpu", details: [], timeline: [] },
       ];
       const text = ["Last1 Panel — diagnostic des performances", "", ...facts.map(([n, v]) => `${n} : ${v}`), "", ...checks.map((c) => `[${c.level}] ${c.title} — ${c.detail}`)].join("\n");
-      // ?parties=nommees: a core that says which Steam game a program belongs to
-      if (params.get("parties") === "nommees") {
+      // the Steam game behind each program. ?parties=inconnues: a core that doesn't know
+      if (params.get("parties") !== "inconnues") {
         Object.assign(sessions[0], { game: { appId: 1808500, name: "ARC Raiders" } });
         Object.assign(sessions[1], { game: { appId: 1091500, name: "Cyberpunk 2077" } });
       }
