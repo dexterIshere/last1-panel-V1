@@ -49,3 +49,6 @@ export function saveLang(lang: Lang): void {
 export function num(value: number, digits = 0): string {
   return value.toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
+
+/** "45 %" in French, "45%" in English. */
+export const percent = (value: number): string => `${num(value)}${t("\u00a0", "")}%`;

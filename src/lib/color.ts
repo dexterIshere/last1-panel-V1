@@ -81,3 +81,6 @@ export const isNeutral = (c: Channel): boolean => c.brightness === 50 && c.contr
 
 export const sameChannels = (a: ColorAdjust): boolean =>
   JSON.stringify(a.red) === JSON.stringify(a.green) && JSON.stringify(a.red) === JSON.stringify(a.blue);
+
+/** Same curves on screen, give or take slider rounding: nothing to apply. */
+export const sameColors = (a: ColorAdjust, b: ColorAdjust): boolean => CHANNELS.every((c) => sameChannel(a[c], b[c]));

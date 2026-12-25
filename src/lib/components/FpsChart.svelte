@@ -1,7 +1,7 @@
 <!-- One game session: FPS and 1% lows over time, CPU and GPU load on hover. -->
 <script lang="ts">
   import type { Point } from "$lib/api/types";
-  import { num, t } from "$lib/i18n.svelte";
+  import { num, percent, t } from "$lib/i18n.svelte";
 
   let { points }: { points: Point[] } = $props();
 
@@ -89,7 +89,7 @@
           <span><span class="legend__swatch legend__swatch--fps"></span>{t("Images/s", "FPS")} <b class="mono">{num(hovered.fps)}</b></span>
         {/if}
         <span><span class="legend__swatch legend__swatch--low"></span>1 % <b class="mono">{num(hovered.fpsLow)}</b></span>
-        <span class="tip__muted">{t("Processeur", "CPU")} {num(hovered.cpuLoad)} %{#if gpuRead} · {t("Carte", "GPU")} {num(hovered.gpuLoad)} %{/if}</span>
+        <span class="tip__muted">{t("Processeur", "CPU")} {percent(hovered.cpuLoad)}{#if gpuRead} · {t("Carte", "GPU")} {percent(hovered.gpuLoad)}{/if}</span>
       </div>
     {/if}
   </div>

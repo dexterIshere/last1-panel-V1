@@ -8,7 +8,7 @@
   import Progress from "$lib/components/ui/Progress.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import type { Precache } from "$lib/api/types";
-  import { num, t } from "$lib/i18n.svelte";
+  import { num, percent, t } from "$lib/i18n.svelte";
   import { repeat } from "$lib/util/timer";
   import { onMount } from "svelte";
 
@@ -145,7 +145,7 @@
         </strong>
         <span class:warn={stalled} class:muted={!stalled}>{words}</span>
       </div>
-      {#if ratio !== null}<span class="banner__percent">{Math.floor(ratio * 100)} %</span>{/if}
+      {#if ratio !== null}<span class="banner__percent">{percent(Math.floor(ratio * 100))}</span>{/if}
       {#if precache.restartToSpeedUp}
         <button class="btn" onclick={speedUp} disabled={speeding}>
           {#if speeding}<Spinner />{t("Relance de Steam…", "Restarting Steam…")}{:else}{t("Accélérer", "Speed up")}{/if}
@@ -194,7 +194,7 @@
     <Progress {ratio} label={t("Avancement", "Progress")} />
   </section>
 {:else if stopped && stopped.ratio !== null && stopped.ratio < 0.95}
-  <Callout icon="horloge" title={t(`En pause à ${Math.floor(stopped.ratio * 100)} %`, `Paused at ${Math.floor(stopped.ratio * 100)} %`)}>
+  <Callout icon="horloge" title={t(`En pause à ${percent(Math.floor(stopped.ratio * 100))}`, `Paused at ${percent(Math.floor(stopped.ratio * 100))}`)}>
     {t("Steam reprendra plus tard.", "Steam will resume later.")}
   </Callout>
 {:else if stopped}

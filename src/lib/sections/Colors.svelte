@@ -1,48 +1,54 @@
-<!-- Colors: brightness, contrast and gamma per screen (ICC profile), digital vibrance (NVIDIA),
-     color profiles (for the screen, or for a game inside its own window only). -->
+<!-- Colors: what the settings do to a game, before and after; the four sliders; the
+     profiles as pictures (for the screen, or for a game inside its own window only).
+     Channels and curves are folded. -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
   import type { Channel, ColorAdjust, ColorProfile, ColorState, Game, GamesInfo, Output } from "$lib/api/types";
-  import { CHANNELS, type ChannelName, DEFAULT_CHANNEL, neutralAdjust, ownChannels, resolve, sameChannels, sliders } from "$lib/color";
+  import { CHANNELS, type ChannelName, DEFAULT_CHANNEL, neutralAdjust, ownChannels, resolve, sameColors, sliders } from "$lib/color";
   import CurveGraph from "$lib/components/colors/CurveGraph.svelte";
   import GameColorWarning from "$lib/components/colors/GameColorWarning.svelte";
+  import GamesDialog from "$lib/components/colors/GamesDialog.svelte";
   import Preview from "$lib/components/colors/Preview.svelte";
-  import SectionHeader from "$lib/components/layout/SectionHeader.svelte";
+  import ProfileTile from "$lib/components/colors/ProfileTile.svelte";
+  import SaveDialog from "$lib/components/colors/SaveDialog.svelte";
+  import PageHead from "$lib/components/layout/PageHead.svelte";
+  import ApplyBar from "$lib/components/ui/ApplyBar.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
-  import OutputTabs from "$lib/components/ui/OutputTabs.svelte";
-  import Segmented from "$lib/components/ui/Segmented.svelte";
+  import Choices from "$lib/components/ui/Choices.svelte";
+  import Fold from "$lib/components/ui/Fold.svelte";
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import Setting from "$lib/components/ui/Setting.svelte";
   import Slider from "$lib/components/ui/Slider.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
-  import Switch from "$lib/components/ui/Switch.svelte";
-  import { num, t } from "$lib/i18n.svelte";
+  import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
+  import { num, percent, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { arrows } from "$lib/util/arrows";
+  import { confirmed } from "$lib/util/confirm";
   import { latest } from "$lib/util/latest";
-  import { Link2, RotateCcw, Save, Trash2, X } from "@lucide/svelte";
-
-  type ChannelKey = "all" | "red" | "green" | "blue";
+  import { onMount } from "svelte";
 
   let outputs = $state<Output[]>([]);
   let selected = $state("");
   let info = $state<ColorState | null>(null);
   let adjust = $state<ColorAdjust>(neutralAdjust());
   let vibrance = $state(50);
-  let channel = $state<ChannelKey>("all");
+  /** Channel shown in the fine settings. */
+  let channel = $state<ChannelName>("red");
   let loading = $state(true);
   let error = $state<string | null>(null);
-  /** Hyprland: settings not applied to the screen yet. */
-  let dirty = $state(false);
   let applying = $state(false);
   let profiles = $state<ColorProfile[]>([]);
   let tray = $state(true);
-  let profileName = $state("");
   let profileBusy = $state(false);
   let notice = $state<string | null>(null);
-  /** Profile to delete on second click. */
-  let confirmDelete = $state<string | null>(null);
+  /** Profile to delete, once the player says yes. */
+  let deleting = $state<ColorProfile | null>(null);
+  let saving = $state(false);
+  /** Profile whose games are shown (its id: the list changes under it). */
+  let linking = $state<string | null>(null);
   /** Steam games, to link a profile to a game. */
   let games = $state<GamesInfo | null>(null);
-  /** Game picked when saving a new profile. */
-  let profileGame = $state("");
   let steamBusy = $state(false);
   /** Warning open for this game, and the pending answer. */
   let riskPrompt = $state<{ game: string; answer: (accepted: boolean) => void } | null>(null);
@@ -56,17 +62,7 @@
   /** "All" and per-channel sliders, independent. */
   const layers = $derived(sliders(adjust));
   const own = $derived(ownChannels(layers));
-  const editing = $derived<Channel>(channel === "all" ? layers.all : layers.own[channel]);
-  const CHANNEL_NAMES = $derived({
-    red: t("le rouge", "red"),
-    green: t("le vert", "green"),
-    blue: t("le bleu", "blue"),
-  });
-  const names = (list: readonly ChannelName[]) => {
-    const words = list.map((c) => CHANNEL_NAMES[c]);
-    const text = words.length > 1 ? `${words.slice(0, -1).join(", ")} ${t("et", "and")} ${words[words.length - 1]}` : (words[0] ?? "");
-    return text.charAt(0).toUpperCase() + text.slice(1);
-  };
+  const CHANNEL_NAMES = $derived({ red: t("Rouge", "Red"), green: t("Vert", "Green"), blue: t("Bleu", "Blue") });
 
   const colorSender = latest<{ output: string; adjust: ColorAdjust }>(
     (value) => api.setColor(value.output, value.adjust),
@@ -98,8 +94,6 @@
       info = fresh;
       adjust = structuredClone(fresh.adjust);
       vibrance = fresh.vibrance;
-      channel = "all";
-      dirty = false;
     } catch (e) {
       error = errorMessage(e);
     }
@@ -123,10 +117,10 @@
     }
   }
 
-  $effect(() => {
-    load();
-    loadProfiles();
-    loadGames();
+  onMount(() => {
+    void load();
+    void loadProfiles();
+    void loadGames();
   });
 
   const profileOf = (game: Game) => games?.settings.perGame[String(game.appId)]?.colorProfile ?? null;
@@ -134,6 +128,7 @@
   /** Games linked to a profile that still miss the launch option. */
   const unwrapped = $derived(games?.games.filter((g) => !!profileOf(g) && !g.wrapped) ?? []);
   const canLink = $derived(!!games?.colorLayer && (games?.games.length ?? 0) > 0);
+  const linked = $derived(profiles.find((p) => p.id === linking) ?? null);
 
   /** `profile` on every launch of this game, in its own window only (null removes it). */
   async function link(appId: number, profile: ColorProfile | null) {
@@ -148,7 +143,7 @@
       const name = games?.games.find((g) => g.appId === appId)?.name ?? "";
       if (!result.needsSteamClosed) {
         notice = profile
-          ? t(`${name} prendra « ${profile.name} » dès son lancement, dans sa seule fenêtre.`, `${name} will get “${profile.name}” as soon as it starts, in its window only.`)
+          ? t(`${name} prendra « ${profile.name} » dès son lancement, dans sa seule fenêtre.`, `${name} will get “${profile.name}” as soon as it starts, in its window only.`)
           : t(`${name} garde les couleurs de l'écran.`, `${name} keeps the screen's colors.`);
       }
     } catch (e) {
@@ -176,13 +171,12 @@
     loadOutput(selected);
   });
 
-  /** Like the NVIDIA panel: "All" and each channel have their own sliders,
-   * none moves the other. A channel slider at default follows "All",
-   * otherwise it overrides it for that channel. */
-  function update(key: keyof Channel, value: number) {
+  /** Like the NVIDIA panel: the main sliders ("All") and each channel have their own,
+   * none moves the other. A channel slider at default follows "All", otherwise it
+   * overrides it for that channel. */
+  function update(target: ChannelName | "all", key: keyof Channel, value: number) {
     const next = sliders(adjust);
-    if (channel === "all") next.all[key] = value;
-    else next.own[channel][key] = value;
+    (target === "all" ? next.all : next.own[target])[key] = value;
     adjust = resolve(next);
     changed();
   }
@@ -198,31 +192,25 @@
   function changed() {
     error = null;
     if (live) colorSender.push({ output: selected, adjust: $state.snapshot(adjust) });
-    else dirty = true;
   }
 
   async function apply() {
     applying = true;
     error = null;
     try {
-      await api.setColor(selected, $state.snapshot(adjust));
-      dirty = false;
+      const sent = $state.snapshot(adjust);
+      await api.setColor(selected, sent);
       info = await api.colorState(selected);
+      if (sameColors(adjust, sent)) adjust = structuredClone($state.snapshot(info.adjust));
     } catch (e) {
       error = errorMessage(e);
     }
     applying = false;
   }
 
-  async function reset() {
-    adjust = neutralAdjust();
-    channel = "all";
-    if (live) {
-      colorSender.push({ output: selected, adjust: $state.snapshot(adjust) });
-      await colorSender.flush();
-    } else {
-      await apply();
-    }
+  function cancel() {
+    if (info) adjust = structuredClone($state.snapshot(info.adjust));
+    error = null;
   }
 
   function setVibrance(value: number) {
@@ -231,40 +219,31 @@
   }
 
   const near = (a: number, b: number, margin: number) => Math.abs(a - b) < margin;
-  const sameColors = (a: ColorAdjust, b: ColorAdjust) =>
-    CHANNELS.every(
-      (c) => near(a[c].brightness, b[c].brightness, 0.05) && near(a[c].contrast, b[c].contrast, 0.05) && near(a[c].gamma, b[c].gamma, 0.0005),
-    );
   /** Profile the screen already has: live settings on Plasma, applied ones on
    * Hyprland (vibrance too, if it's adjustable here). */
-  const isCurrent = (p: ColorProfile) =>
+  const isCurrent = (p: Pick<ColorProfile, "color" | "vibrance">) =>
     !!info && sameColors(p.color, live ? adjust : info.adjust) && (!!info.vibranceUnavailable || near(p.vibrance, vibrance, 0.5));
+  /** Hyprland: settings not on the screen yet. */
+  const dirty = $derived(!live && !!info && !sameColors(adjust, info.adjust));
 
-  function summary(p: ColorProfile): string {
-    const c = p.color.red;
-    const curves = sameChannels(p.color)
-      ? `${t("Luminosité", "Brightness")} ${num(c.brightness)} %, ${t("contraste", "contrast")} ${num(c.contrast)} %, gamma ${num(c.gamma, 2)}`
-      : t("Réglé canal par canal", "Set channel by channel");
-    return `${curves} · ${t("vibrance", "vibrance")} ${num(p.vibrance)} %`;
-  }
+  const NEUTRAL = { color: neutralAdjust(), vibrance: 50 };
+  const inGames = (p: ColorProfile) => {
+    const names = gamesOf(p.id).map((g) => g.name);
+    return names.length > 1 ? t(`Dans ${names.length} jeux`, `In ${names.length} games`) : names.length === 1 ? t(`Dans ${names[0]}`, `In ${names[0]}`) : "";
+  };
 
   /** Saves the shown settings, as a new profile or over `existing`. */
-  async function saveProfile(existing: ColorProfile | null) {
+  async function saveProfile(existing: ColorProfile | null, name = "", game: Game | null = null) {
+    saving = false;
     profileBusy = true;
     error = null;
     notice = null;
     try {
-      const game = existing ? undefined : games?.games.find((g) => String(g.appId) === profileGame);
-      const name = existing?.name ?? (profileName.trim() || game?.name || "");
-      const saved = await api.saveColorProfile(existing?.id ?? null, name, $state.snapshot(adjust), vibrance);
+      const saved = await api.saveColorProfile(existing?.id ?? null, existing?.name ?? (name || game?.name || ""), $state.snapshot(adjust), vibrance);
       await loadProfiles();
       notice = existing
-        ? t(`« ${saved.name} » a maintenant ces réglages.`, `“${saved.name}” now has these settings.`)
-        : t(`Profil « ${saved.name} » enregistré.`, `Profile “${saved.name}” saved.`);
-      if (!existing) {
-        profileName = "";
-        profileGame = "";
-      }
+        ? t(`« ${saved.name} » a maintenant ces réglages.`, `“${saved.name}” now has these settings.`)
+        : t(`« ${saved.name} » est gardé.`, `“${saved.name}” is kept.`);
       profileBusy = false;
       if (game) await link(game.appId, saved);
     } catch (e) {
@@ -273,14 +252,15 @@
     profileBusy = false;
   }
 
-  async function applyProfile(p: ColorProfile) {
+  /** A profile on the screen (null: the defaults). */
+  async function applyProfile(id: string | null) {
     profileBusy = true;
     error = null;
     notice = null;
     try {
       await colorSender.flush();
       await vibranceSender.flush();
-      await api.applyColorProfile(selected, p.id);
+      await api.applyColorProfile(selected, id);
       await loadOutput(selected);
     } catch (e) {
       error = errorMessage(e);
@@ -289,29 +269,24 @@
   }
 
   async function deleteProfile(p: ColorProfile) {
-    if (confirmDelete !== p.id) {
-      confirmDelete = p.id;
-      setTimeout(() => {
-        if (confirmDelete === p.id) confirmDelete = null;
-      }, 3000);
-      return;
-    }
-    confirmDelete = null;
     profileBusy = true;
     error = null;
     try {
       await api.deleteColorProfile(p.id);
       await loadProfiles();
       await loadGames();
-      notice = t(`« ${p.name} » supprimé : ses jeux reprennent les couleurs de l'écran.`, `“${p.name}” deleted: its games go back to the screen's colors.`);
+      notice = t(`« ${p.name} » est supprimé.`, `“${p.name}” is deleted.`);
     } catch (e) {
       error = errorMessage(e);
     }
     profileBusy = false;
   }
 
+  const deletion = confirmed<ColorProfile>((p) => (deleting = p), deleteProfile);
+
   async function setTray(shown: boolean) {
     error = null;
+    tray = shown;
     try {
       await api.setTray(shown);
     } catch (e) {
@@ -320,261 +295,169 @@
     }
   }
 
-  const percent = (v: number) => `${num(v)} %`;
+  const disabled = $derived(!!info?.colorUnavailable);
 </script>
 
-<SectionHeader
-  pill
-  title={t("Couleurs de l'écran", "Screen colors")}
-  lead={t(
-    app.amd
-      ? "Les couleurs du bureau, comme dans le logiciel AMD (Adrenalin) : luminosité et contraste à 50 %, gamma à 1,00 par défaut."
-      : "Les réglages de « Régler les paramètres de couleur du bureau » du panneau NVIDIA, avec les mêmes valeurs : luminosité et contraste à 50 %, gamma à 1,00.",
-    app.amd
-      ? "Desktop colors, like in the AMD Software (Adrenalin): brightness and contrast at 50%, gamma at 1.00 by default."
-      : "The “Adjust desktop color settings” page of the NVIDIA Control Panel, with the same values: brightness and contrast at 50%, gamma at 1.00.",
-  )}
->
-  {#snippet actions()}
-    {#if outputs.length > 0}
-    <button class="btn" onclick={reset} disabled={!info || !!info.colorUnavailable || applying}>
-      <RotateCcw size={16} />{t("Valeurs par défaut", "Defaults")}
-    </button>
-    {#if !live}
-      <button class="btn btn--primary" onclick={apply} disabled={!dirty || applying || !!info?.colorUnavailable}>
-        {#if applying}<Spinner />{/if}{t("Appliquer", "Apply")}
-      </button>
-    {/if}
-    {/if}
-  {/snippet}
-</SectionHeader>
+<PageHead title={t("Couleurs", "Colors")}>
+  {#if outputs.length > 1}
+    <Choices label={t("Écran", "Screen")} value={selected} options={outputs.map((o) => ({ value: o.name, label: o.label, icon: "ecran" }))} onchoose={(name) => (selected = name)} />
+  {/if}
+</PageHead>
 
 {#if loading}
-  <p class="muted"><Spinner /> {t("Lecture des écrans…", "Reading screens…")}</p>
+  <p class="muted loading"><Spinner />{t("Lecture des écrans…", "Reading screens…")}</p>
 {:else if outputs.length === 0}
   <Callout kind="warning" title={t("Aucun écran à régler", "No screen to set")}>{error ?? ""}</Callout>
 {:else}
-  <OutputTabs {outputs} bind:selected />
+  {#if error && !dirty}<Callout kind="danger" title={t("Ça n'a pas marché", "That didn't work")} onclose={() => (error = null)}>{error}</Callout>{/if}
+  {#if notice && !error}<Callout kind="success" title={notice} onclose={() => (notice = null)} />{/if}
+  {#if info?.colorUnavailable}<Callout kind="warning" title={t("Pas de réglage sur cet écran pour l'instant", "No settings on this screen for now")}>{info.colorUnavailable}</Callout>{/if}
 
-  {#if error}<Callout kind="danger" title={t("Réglage non appliqué", "Setting not applied")}>{error}</Callout>{/if}
-  {#if notice && !error}<Callout kind="success">{notice}</Callout>{/if}
+  <div class="compare">
+    <figure><Preview adjust={NEUTRAL.color} /><figcaption>{t("Avant", "Before")}</figcaption></figure>
+    <figure><Preview {adjust} {vibrance} /><figcaption>{t("Après", "After")}</figcaption></figure>
+  </div>
 
-  <div class="layout">
-    <section class="panel card">
-      <div class="card__head">
-        <h2>{t("Luminosité, contraste, gamma", "Brightness, contrast, gamma")}</h2>
-        <Segmented
-          label={t("Canal", "Channel")}
-          bind:value={channel}
-          disabled={!!info?.colorUnavailable}
-          options={[
-            { value: "all", label: t("Tous", "All") },
-            { value: "red", label: t("Rouge", "Red") },
-            { value: "green", label: t("Vert", "Green") },
-            { value: "blue", label: t("Bleu", "Blue") },
+  <section class="sliders tile" aria-label={t("Réglages", "Settings")}>
+    <Slider label={t("Luminosité", "Brightness")} value={layers.all.brightness} min={0} max={100} defaultValue={50} format={percent} {disabled} oninput={(v) => update("all", "brightness", v)} />
+    <Slider label={t("Contraste", "Contrast")} value={layers.all.contrast} min={0} max={100} defaultValue={50} format={percent} {disabled} oninput={(v) => update("all", "contrast", v)} />
+    <Slider label="Gamma" value={layers.all.gamma} min={0.3} max={2.8} step={0.01} defaultValue={1} format={(v) => num(v, 2)} {disabled} oninput={(v) => update("all", "gamma", v)} />
+    <Slider
+      label={t("Vibrance", "Vibrance")}
+      bind:value={vibrance}
+      min={0}
+      max={100}
+      defaultValue={50}
+      format={percent}
+      disabled={!!info?.vibranceUnavailable}
+      hint={info?.vibranceUnavailable}
+      oninput={setVibrance}
+    />
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">{t("Profils", "Profiles")}</h2>
+    {#if unwrapped.length > 0}
+      <Callout kind="warning" title={t("Encore une étape", "One more step")}>
+        {t(
+          `Steam doit être fermé un instant pour ${unwrapped.map((g) => g.name).join(", ")}.`,
+          `Steam must be closed for a moment for ${unwrapped.map((g) => g.name).join(", ")}.`,
+        )}
+        {#snippet actions()}
+          <button class="btn" onclick={wrapPending} disabled={steamBusy}>
+            {#if steamBusy}<Spinner />{/if}{games?.steamRunning ? t("Le faire et rouvrir Steam", "Do it and reopen Steam") : t("Terminer", "Finish")}
+          </button>
+        {/snippet}
+      </Callout>
+    {/if}
+    <ul class="profiles" use:arrows>
+      <ProfileTile
+        name={t("Par défaut", "Default")}
+        adjust={NEUTRAL.color}
+        vibrance={NEUTRAL.vibrance}
+        current={isCurrent(NEUTRAL)}
+        disabled={profileBusy || disabled}
+        onapply={() => applyProfile(null)}
+      />
+      {#each profiles as profile (profile.id)}
+        <ProfileTile
+          name={profile.name}
+          words={inGames(profile)}
+          adjust={profile.color}
+          vibrance={profile.vibrance}
+          current={isCurrent(profile)}
+          disabled={profileBusy || disabled}
+          onapply={() => applyProfile(profile.id)}
+          actions={[
+            { label: t("Mettre sur l'écran", "Put on the screen"), icon: "ecran", disabled: profileBusy || disabled, run: () => applyProfile(profile.id) },
+            { label: t("Choisir ses jeux", "Choose its games"), icon: "jeux", run: () => (linking = profile.id) },
+            { label: t("Y mettre ces réglages", "Give it these settings"), icon: "reglages", disabled: profileBusy, run: () => saveProfile(profile) },
+            { label: t("Supprimer", "Delete"), icon: "poubelle", danger: true, disabled: profileBusy, run: () => deletion.ask(profile) },
           ]}
         />
-      </div>
-      {#if info?.colorUnavailable}
-        <Callout kind="warning">{info.colorUnavailable}</Callout>
-      {/if}
-      {#if channel === "all" && own.length > 0}
-        <div class="linked">
-          <p class="field__hint">
-            {t(
-              `${names(own)} ${own.length > 1 ? "ont aussi leurs" : "a aussi ses"} propres réglages (onglet${own.length > 1 ? "s" : ""} ${own.map((c) => names([c]).replace(/^Le /, "")).join(", ")}) : ils remplacent « Tous » pour ${own.length > 1 ? "ces canaux" : "ce canal"}.`,
-              `${names(own)} also ${own.length > 1 ? "have their" : "has its"} own settings (${own.map((c) => names([c])).join(", ")} tab${own.length > 1 ? "s" : ""}): they replace “All” for ${own.length > 1 ? "these channels" : "this channel"}.`,
-            )}
+      {/each}
+      <li>
+        <button class="tile keep" data-tile disabled={profileBusy || !info} onclick={() => (saving = true)}>
+          <Icon name="plus" size={32} />{t("Garder ces réglages", "Keep these settings")}
+        </button>
+      </li>
+    </ul>
+  </section>
+
+  <div class="folds">
+    <Fold
+      icon="reglages"
+      title={t("Couleur par couleur", "Color by color")}
+      words={own.length > 0 ? own.map((c) => CHANNEL_NAMES[c]).join(", ") : t("Rouge, vert et bleu ensemble", "Red, green and blue together")}
+    >
+      <div class="fine">
+        <div class="fine__sliders on-raised">
+          <Choices
+            label={t("Couleur", "Color")}
+            value={channel}
+            {disabled}
+            options={CHANNELS.map((c) => ({ value: c, label: CHANNEL_NAMES[c], mark: own.includes(c) ? "•" : undefined }))}
+            onchoose={(c) => (channel = c)}
+          />
+          <Slider label={t("Luminosité", "Brightness")} value={layers.own[channel].brightness} min={0} max={100} defaultValue={50} format={percent} {disabled} oninput={(v) => update(channel, "brightness", v)} />
+          <Slider label={t("Contraste", "Contrast")} value={layers.own[channel].contrast} min={0} max={100} defaultValue={50} format={percent} {disabled} oninput={(v) => update(channel, "contrast", v)} />
+          <Slider label="Gamma" value={layers.own[channel].gamma} min={0.3} max={2.8} step={0.01} defaultValue={1} format={(v) => num(v, 2)} {disabled} oninput={(v) => update(channel, "gamma", v)} />
+          <p>
+            {t("Un curseur laissé au milieu suit le réglage général.", "A slider left in the middle follows the main setting.")}
+            {app.amd
+              ? t("Mêmes valeurs que le logiciel AMD (Adrenalin).", "Same values as the AMD Software (Adrenalin).")
+              : t("Mêmes valeurs que le panneau NVIDIA.", "Same values as the NVIDIA Control Panel.")}
           </p>
-          <button class="btn btn--ghost" onclick={() => follow(own)} disabled={!!info?.colorUnavailable}>
-            <Link2 size={16} />{t("Tout remettre sur « Tous »", "Put all back on “All”")}
-          </button>
-        </div>
-      {:else if channel !== "all"}
-        <div class="linked">
-          <p class="field__hint">
-            {t(
-              `Réglages du ${CHANNEL_NAMES[channel].replace(/^le /, "")} seul, en plus de « Tous » : un curseur laissé à 50 % (gamma 1,00) suit « Tous ».`,
-              `${names([channel])} only, on top of “All”: a slider left at 50% (gamma 1.00) follows “All”.`,
-            )}
-          </p>
-          {#if own.includes(channel)}
-            <button class="btn btn--ghost" onclick={() => follow([channel as ChannelName])} disabled={!!info?.colorUnavailable}>
-              <Link2 size={16} />{t("Suivre « Tous »", "Follow “All”")}
-            </button>
+          {#if own.length > 0}
+            <button class="btn" onclick={() => follow(own)} {disabled}><Icon name="retour" size={18} />{t("Tout remettre ensemble", "Put all back together")}</button>
           {/if}
         </div>
-      {/if}
-      <Slider label={t("Luminosité", "Brightness")} value={editing.brightness} min={0} max={100} defaultValue={50} format={percent} disabled={!!info?.colorUnavailable} oninput={(v) => update("brightness", v)} />
-      <Slider label={t("Contraste", "Contrast")} value={editing.contrast} min={0} max={100} defaultValue={50} format={percent} disabled={!!info?.colorUnavailable} oninput={(v) => update("contrast", v)} />
-      <Slider label="Gamma" value={editing.gamma} min={0.3} max={2.8} step={0.01} defaultValue={1} format={(v) => num(v, 2)} disabled={!!info?.colorUnavailable} oninput={(v) => update("gamma", v)} />
-      {#if !live}
-        <p class="field__hint">
-          {t(
-            "Sous Hyprland, la courbe est chargée dans la carte graphique au clic sur « Appliquer » : l'écran peut clignoter un instant.",
-            "On Hyprland, the curve is loaded into the graphics card when you click “Apply”: the screen may flicker briefly.",
-          )}
-        </p>
-      {/if}
-      {#if info?.replacedProfile}
-        <Callout kind="info" title={t("Votre profil de couleur est mis de côté", "Your color profile is set aside")}>
-          {t(
-            `${info.replacedProfile} est remplacé par ces réglages ; il revient avec « Valeurs par défaut ».`,
-            `${info.replacedProfile} is replaced by these settings; it comes back with “Defaults”.`,
-          )}
-        </Callout>
-      {/if}
-    </section>
-
-    <section class="panel card">
-      <h2>{t("Vibrance numérique", "Digital vibrance")}</h2>
-      {#if info?.vibranceUnavailable}
-        <Callout kind="info">{info.vibranceUnavailable}</Callout>
-      {/if}
-      <Slider
-        label={t("Vibrance", "Vibrance")}
-        bind:value={vibrance}
-        min={0}
-        max={100}
-        defaultValue={50}
-        format={percent}
-        disabled={!!info?.vibranceUnavailable}
-        hint={t("Couleurs plus vives sur tout l'écran, jeux compris, sans coût en performances.", "More vivid colors on the whole screen, games included, at no performance cost.")}
-        oninput={setVibrance}
-      />
-    </section>
-
-    <section class="panel card">
-      <div>
-        <h2>{t("Profils de couleurs", "Color profiles")}</h2>
-        <p class="field__hint">
-          {t(
-            "Ces réglages gardés sous un nom : pour les remettre sur l'écran, ou pour un jeu, dans sa seule fenêtre.",
-            "These settings kept under a name: to put them back on the screen, or for a game, in its window only.",
-          )}
-        </p>
+        <div class="fine__graph"><CurveGraph {adjust} /></div>
       </div>
-      <form
-        class="save"
-        onsubmit={(e) => {
-          e.preventDefault();
-          saveProfile(null);
-        }}
-      >
-        <input type="text" maxlength="60" placeholder={t("Nom (ex. Arc Raiders)", "Name (e.g. Arc Raiders)")} aria-label={t("Nom du profil", "Profile name")} bind:value={profileName} />
-        {#if canLink}
-          <select class="save__game" bind:value={profileGame} aria-label={t("Jeu du profil", "Profile's game")}>
-            <option value="">{t("Pour l'écran seulement", "For the screen only")}</option>
-            {#each games?.games ?? [] as game (game.appId)}<option value={String(game.appId)}>{t(`Pour ${game.name}`, `For ${game.name}`)}</option>{/each}
-          </select>
-        {/if}
-        <button class="btn" type="submit" disabled={profileBusy || !info}>
-          <Save size={16} />{t("Enregistrer ces réglages", "Save these settings")}
-        </button>
-      </form>
-      {#if profiles.length > 0}
-        <ul class="profiles">
-          {#each profiles as profile (profile.id)}
-            {@const current = isCurrent(profile)}
-            <li class="profile" class:profile--current={current}>
-              <div class="profile__text">
-                <span class="profile__name">{profile.name}</span>
-                <span class="field__hint">{summary(profile)}</span>
-                {#if canLink}
-                  <div class="profile__games">
-                    {#each gamesOf(profile.id) as game (game.appId)}
-                      <span class="chip" class:chip--warning={!game.wrapped} title={game.wrapped ? t("S'active dès le lancement du jeu", "Turns on as soon as the game starts") : t("Option de lancement à mettre (Steam ouvert)", "Launch option still to set (Steam open)")}>
-                        {game.name}
-                        <button class="chip__remove" onclick={() => link(game.appId, null)} disabled={profileBusy} aria-label={t(`Délier ${game.name}`, `Unlink ${game.name}`)}><X size={12} /></button>
-                      </span>
-                    {/each}
-                    <select
-                      class="chip-select"
-                      value=""
-                      disabled={profileBusy}
-                      aria-label={t(`Lier ${profile.name} à un jeu`, `Link ${profile.name} to a game`)}
-                      onchange={(e) => {
-                        const appId = Number(e.currentTarget.value);
-                        e.currentTarget.value = "";
-                        if (appId) link(appId, profile);
-                      }}
-                    >
-                      <option value="">{t("+ Lier à un jeu", "+ Link to a game")}</option>
-                      {#each games?.games.filter((g) => profileOf(g) !== profile.id) ?? [] as game (game.appId)}
-                        <option value={String(game.appId)}>{game.name}{profileOf(game) ? ` (${profiles.find((p) => p.id === profileOf(game))?.name ?? ""})` : ""}</option>
-                      {/each}
-                    </select>
-                  </div>
-                {/if}
-              </div>
-              {#if current}<span class="badge badge--success">{t("Sur l'écran", "On screen")}</span>{/if}
-              <div class="profile__actions">
-                <button class="btn" onclick={() => applyProfile(profile)} disabled={profileBusy || !!info?.colorUnavailable}>
-                  {t("Appliquer", "Apply")}
-                </button>
-                <button
-                  class="btn btn--ghost"
-                  onclick={() => saveProfile(profile)}
-                  disabled={profileBusy}
-                  title={t("Remplacer par les réglages affichés", "Replace with the settings shown")}
-                  aria-label={t(`Remplacer ${profile.name} par les réglages affichés`, `Replace ${profile.name} with the settings shown`)}
-                >
-                  <Save size={16} />
-                </button>
-                <button
-                  class="btn btn--ghost"
-                  class:btn--danger={confirmDelete === profile.id}
-                  onclick={() => deleteProfile(profile)}
-                  disabled={profileBusy}
-                  title={t("Supprimer", "Delete")}
-                  aria-label={t(`Supprimer ${profile.name}`, `Delete ${profile.name}`)}
-                >
-                  <Trash2 size={16} />{#if confirmDelete === profile.id}{t("Confirmer", "Confirm")}{/if}
-                </button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#if unwrapped.length > 0}
-        <Callout kind="warning" title={t("Encore une étape pour ces jeux", "One more step for these games")}>
-          <p>
-            {t(
-              `${unwrapped.map((g) => g.name).join(", ")} : l'option de lancement de Last1 Panel doit être mise dans Steam pour que le profil s'active au lancement, et Steam la remplacerait s'il restait ouvert.`,
-              `${unwrapped.map((g) => g.name).join(", ")}: Last1 Panel's launch option must be set in Steam for the profile to turn on at launch, and Steam would overwrite it if left open.`,
-            )}
-          </p>
-          <button class="btn" onclick={wrapPending} disabled={steamBusy}>
-            {#if steamBusy}<Spinner />{/if}{games?.steamRunning ? t("Fermer Steam, mettre l'option et le rouvrir", "Close Steam, set the option and reopen it") : t("Mettre l'option de lancement", "Set the launch option")}
-          </button>
-        </Callout>
-      {/if}
-      {#if games && !games.colorLayer}
-        <p class="field__hint">{t("Couche Vulkan vkBasalt de Last1 Panel absente : les profils ne peuvent pas aller dans les jeux (réinstallez Last1 Panel).", "Last1 Panel's vkBasalt Vulkan layer is missing: profiles cannot go into games (reinstall Last1 Panel).")}</p>
-      {:else if games && games.games.length === 0}
-        <p class="field__hint">{t("Aucun jeu Steam installé : les profils se lient aux jeux Steam.", "No Steam game installed: profiles link to Steam games.")}</p>
-      {:else}
-        <p class="field__hint">
-          {t("Lié à un jeu, un profil s'active dès son lancement, dans sa seule fenêtre (jeux Proton et Vulkan). Touche Arrêt défil : profil coupé ou remis.", "Linked to a game, a profile turns on as soon as it starts, in its window only (Proton and Vulkan games). Scroll Lock key: profile off or back on.")}
-          <strong class="risk">{t("Jeux en ligne : filtres d'image parfois interdits par leurs règles, à vos risques.", "Online games: image filters are sometimes forbidden by their rules, at your own risk.")}</strong>
+      {#if info?.replacedProfile}
+        <p class="muted">
+          {t(
+            `Votre profil de couleur (${info.replacedProfile}) est mis de côté ; « Par défaut » le remet.`,
+            `Your color profile (${info.replacedProfile}) is set aside; “Default” puts it back.`,
+          )}
         </p>
       {/if}
-      <Switch
-        label={t("Profils dans l'icône près de l'horloge", "Profiles in the icon near the clock")}
-        bind:checked={tray}
-        hint={t(
-          "Clic droit sur l'icône Last1 Panel : un profil sur l'écran en un clic. Clic gauche : cette fenêtre.",
-          "Right-click the Last1 Panel icon: a profile on the screen in one click. Left-click: this window.",
-        )}
-        onchange={setTray}
-      />
-    </section>
-
-    <aside class="panel card card--side">
-      <CurveGraph {adjust} />
-      <Preview {adjust} {vibrance} />
-    </aside>
+    </Fold>
+    <Setting
+      icon="horloge"
+      label={t("Profils près de l'horloge", "Profiles near the clock")}
+      hint={t("Clic droit sur l'icône Last1 Panel : un profil sur l'écran en un clic. Clic gauche : cette fenêtre.", "Right-click the Last1 Panel icon: a profile on the screen in one click. Left-click: this window.")}
+    >
+      <button class="switch" role="switch" aria-checked={tray} aria-label={t("Profils près de l'horloge", "Profiles near the clock")} onclick={() => setTray(!tray)}></button>
+    </Setting>
   </div>
+
+  <ApplyBar shown={dirty} busy={applying} message={t("L'écran peut clignoter un instant.", "The screen may flicker briefly.")} {error} oncancel={cancel} onapply={apply} />
+{/if}
+
+{#if saving}
+  <SaveDialog games={canLink ? (games?.games ?? []) : []} onclose={() => (saving = false)} onsave={(name, game) => saveProfile(null, name, game)} />
+{/if}
+
+{#if linked}
+  {@const profile = linked}
+  <GamesDialog
+    title={t(`Jeux de « ${profile.name} »`, `Games of “${profile.name}”`)}
+    info={games}
+    busy={profileBusy}
+    {error}
+    linked={(game) => profileOf(game) === profile.id}
+    other={(game) => profiles.find((p) => p.id === profileOf(game))?.name ?? null}
+    onlink={(game, on) => link(game.appId, on ? profile : null)}
+    onclose={() => (linking = null)}
+  />
+{/if}
+
+{#if deleting}
+  <WarningDialog icon="poubelle" title={t("Supprimer ce profil ?", "Delete this profile?")} confirmLabel={t("Supprimer", "Delete")} oncancel={deletion.no} onconfirm={deletion.yes}>
+    <p><strong>{deleting.name}</strong></p>
+    {#if gamesOf(deleting.id).length > 0}<p>{t("Ses jeux reprennent les couleurs de l'écran.", "Its games go back to the screen's colors.")}</p>{/if}
+  </WarningDialog>
 {/if}
 
 {#if riskPrompt}
@@ -582,152 +465,95 @@
 {/if}
 
 <style>
-  .layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 18rem;
-    grid-template-rows: auto auto 1fr;
-    gap: var(--space-4);
-  }
-
-  .card {
-    display: grid;
-    align-content: start;
-    gap: var(--space-5);
-    padding: var(--space-5);
-  }
-
-  .card--side {
-    grid-column: 2;
-    grid-row: 1 / span 3;
-  }
-
-  .card__head {
+  .loading {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
     gap: var(--space-3);
   }
 
-  h2 {
-    font-size: var(--text-lg);
+  .compare {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
   }
 
-  .save {
-    display: flex;
-    flex-wrap: wrap;
+  figure {
+    position: relative;
+    height: clamp(11rem, 30vh, 20rem);
+    margin: 0;
+  }
+
+  figcaption {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    padding: 0.375rem 0.75rem;
+    background: var(--color-bg);
+    color: var(--color-heading);
+    font-weight: 600;
+  }
+
+  .sliders {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: var(--space-2) var(--space-5);
+    padding: var(--space-3) 1.125rem;
+  }
+
+  @media (max-width: 1100px) {
+    .sliders {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  .block,
+  .folds {
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  .folds {
     gap: var(--space-2);
-  }
-
-  .save input {
-    flex: 1;
-    min-width: 12rem;
   }
 
   .profiles {
     display: grid;
-    gap: var(--space-2);
+    grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr));
+    gap: var(--space-3);
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .profile {
+  .keep {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     align-items: center;
+    justify-content: center;
     gap: var(--space-3);
-    padding: var(--space-3);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
+    width: 100%;
+    height: 100%;
+    min-height: 8rem;
+    color: var(--color-heading);
+    font-weight: 600;
   }
 
-  .profile--current {
-    border-color: var(--color-heading);
-    background: var(--color-surface-raised);
-  }
-
-  .profile__text {
+  .fine {
     display: grid;
-    flex: 1;
-    gap: 2px;
-    min-width: 12rem;
+    grid-template-columns: minmax(0, 1fr) 14rem;
+    gap: var(--space-6);
   }
 
-  .profile__name {
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
-
-  .risk {
-    display: block;
-    color: var(--color-warning);
-    font-weight: 600;
-  }
-
-  .save__game {
-    flex: 0 1 16rem;
-    min-width: 10rem;
-  }
-
-  .linked {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
+  .fine__sliders {
+    display: grid;
+    align-content: start;
+    justify-items: stretch;
     gap: var(--space-2);
+    color: var(--color-text-muted);
   }
 
-  .profile__games {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-1);
-    margin-top: var(--space-1);
-  }
-
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px 4px 2px var(--space-2);
-    border: 1px solid var(--color-border-input);
-    border-radius: var(--radius-pill);
-    background: var(--color-surface-raised);
-    font-size: var(--text-sm);
-  }
-
-  .chip--warning {
-    border-color: var(--color-warning-line);
-    background: var(--color-warning-soft);
-  }
-
-  .chip__remove {
-    display: inline-grid;
-    place-items: center;
-    width: 1.25rem;
-    height: 1.25rem;
-    padding: 0;
-    border: 0;
-    border-radius: var(--radius-pill);
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-  }
-
-  .chip__remove:hover:not(:disabled) {
-    background: var(--color-surface-raised);
-  }
-
-  .chip-select {
-    width: auto;
-    min-width: 0;
-    padding-block: 2px;
-    font-size: var(--text-sm);
-  }
-
-  .profile__actions {
-    display: flex;
-    gap: var(--space-1);
+  .fine__sliders .btn {
+    justify-self: start;
+    margin-top: var(--space-2);
   }
 </style>

@@ -5,7 +5,7 @@
   import { nameOf, playedAt } from "$lib/components/perf/session";
   import { limitWords } from "$lib/components/perf/words";
   import Dialog from "$lib/components/ui/Dialog.svelte";
-  import { t } from "$lib/i18n.svelte";
+  import { percent, t } from "$lib/i18n.svelte";
 
   let { session, onclose }: { session: GameSession; onclose: () => void } = $props();
 
@@ -13,8 +13,8 @@
     // our frame generation sits above the measure: the average isn't known
     { name: t("images/s", "FPS"), value: session.generatedFrames ? "?" : String(session.fpsAverage) },
     { name: t("aux pires moments", "at the worst moments"), value: String(session.fpsOnePercentLow) },
-    { name: t("processeur", "processor"), value: `${session.cpuLoad} %` },
-    { name: t("carte graphique", "graphics card"), value: `${session.gpuLoad} %` },
+    { name: t("processeur", "processor"), value: percent(session.cpuLoad) },
+    { name: t("carte graphique", "graphics card"), value: percent(session.gpuLoad) },
   ]);
 </script>
 
