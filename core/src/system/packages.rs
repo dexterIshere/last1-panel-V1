@@ -69,17 +69,24 @@ pub fn is_sensitive(name: &str) -> bool {
         || (name.starts_with("linux") && !name.starts_with("linux-firmware") && !name.starts_with("linux-api"))
 }
 
+/// First NVIDIA chip the current driver runs (Turing, TU102); below it, the 580 branch or older.
+const FIRST_TURING: u32 = 0x1e00;
+
 /// Vulkan drivers games need (DXVK, VKD3D-Proton), 64 and 32 bit (Steam, 32-bit games),
 /// for the cards actually in use. An igpu with no screen next to a dedicated card serves
 /// neither desktop nor games (Ryzen 7000 Radeon that comes back on when CSM is off):
 /// its driver wouldn't help and would just give games one more card to pick.
+///
+/// NVIDIA: only for a card the current driver runs (GTX 16, RTX 20 and later). Older ones
+/// get theirs from CachyOS (the 580 branch, or the free driver): on them `nvidia-utils`
+/// drives nothing, and keeps the free driver from loading, so no picture at the next start.
 pub fn vulkan_packages(gpus: &[Gpu]) -> Vec<&'static str> {
     let dedicated = gpus.iter().any(|g| !g.integrated);
     let used: Vec<&Gpu> =
         gpus.iter().filter(|g| !dedicated || !g.integrated || g.connectors.iter().any(|c| c.connected)).collect();
 
     let mut packages = Vec::new();
-    if used.iter().any(|g| g.vendor == Vendor::Nvidia) {
+    if used.iter().any(|g| g.vendor == Vendor::Nvidia && g.device_id >= FIRST_TURING) {
         packages.extend(["nvidia-utils", "lib32-nvidia-utils"]);
     }
     if used.iter().any(|g| g.vendor == Vendor::Amd) {
@@ -118,7 +125,7 @@ mod tests {
             pci_slot: "0000:01:00.0".into(),
             vendor,
             vendor_id: 0,
-            device_id: 0,
+            device_id: if vendor == Vendor::Nvidia { 0x2684 } else { 0 },
             name: None,
             driver: None,
             driver_version: None,
@@ -143,6 +150,23 @@ mod tests {
         assert_eq!(vulkan_packages(&[card(Vendor::Amd, true, false)]), ["vulkan-radeon", "lib32-vulkan-radeon"]);
         // dedicated Radeon with no screen (compute, second screen unplugged): kept
         assert_eq!(vulkan_packages(&[card(Vendor::Amd, false, false), card(Vendor::Nvidia, false, true)]).len(), 4);
+    }
+
+    #[test]
+    fn no_current_nvidia_driver_for_an_older_card() {
+        let nvidia = |device_id| Gpu { device_id, ..card(Vendor::Nvidia, false, true) };
+        // GTX 680, GTX 1080 Ti: the current driver would leave them without a picture
+        for older in [0x1180, 0x1b06] {
+            assert!(vulkan_packages(&[nvidia(older)]).is_empty(), "{older:#x}");
+            assert_eq!(
+                vulkan_packages(&[card(Vendor::Amd, true, true), nvidia(older)]),
+                ["vulkan-radeon", "lib32-vulkan-radeon"]
+            );
+        }
+        // GTX 1650, RTX 2080 Ti, RTX 5090, and an old card next to a recent one
+        for recent in [0x1f82, 0x1e04, 0x2b85] {
+            assert_eq!(vulkan_packages(&[nvidia(0x1b06), nvidia(recent)]).len(), 2, "{recent:#x}");
+        }
     }
 
     #[test]
