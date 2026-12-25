@@ -80,6 +80,32 @@ for _, line in ipairs(lines("last1-panel-couleurs.txt")) do
     if name then rule_of(name).icc = icc end
 end
 
+-- Écran coupé ici, et l'autre débranché, en panne ou sur une nouvelle carte (les
+-- noms changent) : plus aucune image. Ceux qui restent branchés sont rallumés.
+local function blind()
+    local off = {}
+    for _, rule in ipairs(rules) do if rule.disabled then off[rule.output] = true end end
+    if next(off) == nil then return false end
+    local sys = os.getenv("LAST1_PANEL_SYS") or "/sys"
+    local answer = io.popen("grep -lx connected '" .. sys .. "'/class/drm/card*-*/status 2>/dev/null")
+    if not answer then return false end
+    local some, all = false, true
+    for path in answer:lines() do
+        some, all = true, all and off[path:match("/card%d+%-([^/]+)/status$") or ""] == true
+    end
+    answer:close()
+    return some and all
+end
+
+if blind() then
+    for _, rule in ipairs(rules) do
+        if rule.disabled then
+            rule.disabled = false
+            rule.mode, rule.position, rule.scale = rule.mode or "preferred", rule.position or "auto", rule.scale or "auto"
+        end
+    end
+end
+
 for _, rule in ipairs(rules) do
     -- un profil ferait perdre le HDR ; effacé, il ferait une erreur à l'écran
     local file = rule.icc and rule.cm ~= "hdr" and rule.cm ~= "hdredid" and io.open(rule.icc, "r")

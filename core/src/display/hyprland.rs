@@ -978,9 +978,9 @@ mod tests {
         let test = dir.path().join("test.lua");
         fs::write(&test, format!("{stub}\ndofile({})\n", super::super::hypr_lua::string(&script.to_string_lossy())))
             .unwrap();
-        let run = ["lua", "lua5.4", "lua5.5"]
-            .iter()
-            .find_map(|lua| std::process::Command::new(lua).arg(&test).output().ok())?;
+        let run = ["lua", "lua5.4", "lua5.5"].iter().find_map(|lua| {
+            std::process::Command::new(lua).env("LAST1_PANEL_SYS", dir.path().join("sys")).arg(&test).output().ok()
+        })?;
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         Some(String::from_utf8(run.stdout).unwrap().lines().map(str::to_string).collect())
     }
@@ -1188,6 +1188,39 @@ mod tests {
         assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1.25\n");
         assert!(!dir.path().join(TRY).exists());
         assert!(fs::read_to_string(dir.path().join("hyprland.lua")).unwrap().contains(SCRIPT));
+    }
+
+    #[test]
+    fn a_screen_off_comes_back_when_no_other_is_plugged_in() {
+        let (dir, _fake, hypr) =
+            setup_lua(Some("monitor = DP-1, 2560x1440@165, 0x0, 1\nmonitor = HDMI-A-1, disable\n"));
+        fs::write(dir.path().join(SCRIPT), "").unwrap();
+        hypr.repair().unwrap();
+        let plugged = |name: &str, status: &str| {
+            let output = dir.path().join("sys/class/drm").join(format!("card1-{name}"));
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join("status"), format!("{status}\n")).unwrap();
+        };
+        let main = "disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1";
+        let off = "disabled=true output=HDMI-A-1";
+        let back = "disabled=false mode=preferred output=HDMI-A-1 position=auto scale=auto";
+
+        // both there: off stays off
+        plugged("DP-1", "connected");
+        plugged("HDMI-A-1", "connected");
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(loaded, [main, off]);
+        }
+        // the main one unplugged, broken, or gone with the old graphics card
+        plugged("DP-1", "disconnected");
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(loaded, [main, back]);
+        }
+        // a screen never set shows a picture: nothing to bring back
+        plugged("DP-2", "connected");
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(loaded, [main, off]);
+        }
     }
 
     #[test]
