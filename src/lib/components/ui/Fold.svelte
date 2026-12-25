@@ -11,8 +11,17 @@
     words = "",
     icon,
     open = $bindable(false),
+    rows = false,
     children,
-  }: { title: string; words?: string; icon: IconName; open?: boolean; children: Snippet } = $props();
+  }: {
+    title: string;
+    words?: string;
+    icon: IconName;
+    open?: boolean;
+    /** Only settings inside (Setting): lined up with the title. */
+    rows?: boolean;
+    children: Snippet;
+  } = $props();
 
   const id = $props.id();
 </script>
@@ -25,7 +34,7 @@
     <span class="fold__more">{open ? t("Fermer", "Close") : t("Détails", "Details")}</span>
     <Icon name="chevron" size={18} turned={open} />
   </button>
-  {#if open}<div class="fold__body" id="{id}-body">{@render children()}</div>{/if}
+  {#if open}<div class="fold__body" class:fold__body--rows={rows} id="{id}-body">{@render children()}</div>{/if}
 </section>
 
 <style>
@@ -66,5 +75,10 @@
     display: grid;
     gap: var(--space-4);
     padding: var(--space-2) 1.125rem 1.25rem;
+  }
+
+  .fold__body--rows {
+    gap: 0;
+    padding: 0 0 var(--space-2);
   }
 </style>

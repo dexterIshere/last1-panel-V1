@@ -3,6 +3,7 @@
 declare module "bun:test" {
   export function test(name: string, run: () => unknown): void;
   interface Expectation {
+    toBeNull(): void;
     toBe(value: unknown): void;
     toEqual(value: unknown): void;
     toBeLessThanOrEqual(value: number): void;

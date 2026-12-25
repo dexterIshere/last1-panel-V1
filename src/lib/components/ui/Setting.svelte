@@ -12,6 +12,7 @@
     tag,
     hint,
     warning,
+    under = false,
     children,
   }: {
     icon: IconName;
@@ -19,6 +20,8 @@
     tag?: string;
     hint?: string;
     warning?: Snippet;
+    /** Many choices: always under the name. */
+    under?: boolean;
     children: Snippet;
   } = $props();
 
@@ -26,7 +29,7 @@
   let open = $state(false);
 </script>
 
-<div class="setting tile">
+<div class="setting tile" class:setting--under={under}>
   <div class="setting__line">
     <span class="setting__name"><Icon name={icon} />{label}{#if tag}<span class="badge">{tag}</span>{/if}</span>
     <div class="setting__choice">{@render children()}</div>
@@ -64,6 +67,22 @@
   }
 
   /* no room: the choices go under the name */
+  .setting--under .setting__line {
+    grid-template-columns: 1fr 2.5rem;
+    padding-top: var(--space-2);
+  }
+
+  .setting--under .setting__name {
+    min-height: 2.5rem;
+  }
+
+  .setting--under .setting__choice {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    padding-bottom: var(--space-2);
+    padding-left: 2.375rem;
+  }
+
   @container (max-width: 37rem) {
     .setting__line {
       grid-template-columns: 1fr 2.5rem;
