@@ -31,6 +31,7 @@ use last1_panel_core::settings::Settings;
 use last1_panel_core::system::desktop;
 use last1_panel_core::system::gpu::{self, SysPaths};
 use last1_panel_core::update;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
@@ -39,6 +40,9 @@ use std::time::Duration;
 
 fn main() -> ExitCode {
     i18n::init_from_env();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "run") {
+        start_anyway(std::env::args_os().skip(2).collect());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
@@ -194,6 +198,32 @@ fn hypr_convert(args: &[String]) -> ExitCode {
     if config.problems.is_empty() && conversion.skipped.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
+/// From now on the game starts, whatever happens while we get it ready: if we crash (the
+/// hook runs before the abort) or something doesn't answer (disk, tool, graphics card
+/// waking up), it starts the way Steam asked, without our settings.
+fn start_anyway(command: Vec<OsString>) {
+    let game = move || {
+        if let Some((program, args)) = command.split_first() {
+            let error = Command::new(program).args(args).exec();
+            eprintln!("last1-panel-cli: {}: {error}", program.display());
+        }
+    };
+    let late = game.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(READY_WITHIN);
+        eprintln!("last1-panel-cli: still not ready, starting the game without our settings");
+        late();
+    });
+    let message = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        message(panic);
+        game();
+    }));
+}
+
+/// Getting a game ready takes well under a second.
+const READY_WITHIN: Duration = Duration::from_secs(10);
+
 /// Starts the game with our settings. The game always starts, if the
 /// settings can't be read it just runs as is.
 fn run(command: &[String]) -> ExitCode {
@@ -209,11 +239,10 @@ fn run(command: &[String]) -> ExitCode {
     };
     let gpus = gpu::detect(&SysPaths::default());
     let proton = launch::is_proton(command);
-    let tools: Vec<String> = ["powerprofilesctl", "systemd-inhibit", "gamemoderun", "dlss-swapper", "mangohud"]
-        .iter()
-        .filter(|tool| last1_panel_core::exec::which(tool).is_some())
-        .map(|tool| tool.to_string())
-        .collect();
+    let tools = launch::working_aids(
+        &SystemExec { timeout: Duration::from_secs(5), ..SystemExec::default() },
+        last1_panel_core::system::game_context::on_battery(std::path::Path::new("/sys")),
+    );
 
     // smooth motion only where it actually works (games/smooth_motion.rs)
     let smooth = smooth_motion_decision(command, proton, &profile, &gpus, &tools);
