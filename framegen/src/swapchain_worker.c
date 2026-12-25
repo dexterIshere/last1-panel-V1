@@ -98,15 +98,6 @@ VkResult afmf_sc_frame_generate(struct afmf_device *dev, struct afmf_swapchain *
     memcpy(job->companion_images, js, sizeof js);
     job->done = slot->fence;
 
-    /* Debug dumps block on the submission; only while AFMF_DUMP_DIR asks for frames. */
-    if (sc->fg != NULL)
-        afmf_framegen_dump_arm(sc->fg);
-    if (generate && sc->fg != NULL && afmf_framegen_dump_recorded(sc->fg)) {
-        (void)f->wait_for_fences(dev->handle, 1, &slot->fence, VK_TRUE, UINT64_MAX);
-        afmf_framegen_dump_write(dev, sc->fg);
-        (void)clock_gettime(CLOCK_MONOTONIC, &job->arrival); /* the pacing and the governor start after the stall */
-    }
-
     if (generate && threaded && afmf_config_get()->pacing) {
         pthread_mutex_lock(&sc->job_lock);
         /* The frame's time shared out between the images shown for it: half each with one

@@ -33,7 +33,6 @@ struct afmf_config {
     enum afmf_search_mode search_mode; /* AFMF_SEARCH_MODE: auto | standard | high */
     enum afmf_fast_motion_response fast_motion; /* AFMF_FAST_MOTION_RESPONSE: repeat | blend */
     enum afmf_performance_mode performance;     /* AFMF_PERFORMANCE_MODE: auto | quality | performance */
-    const char *dump_dir;        /* AFMF_DUMP_DIR: where the first generated frames are written as PPM */
     bool profile;                /* AFMF_PROFILE=1 (or AFMF_LOG=3): GPU time per pass, logged periodically */
     bool async;                  /* AFMF_ASYNC=0 keeps the work on the application's queue */
     bool pacing;                 /* AFMF_PACING=0 presents the real frame right behind the generated one */

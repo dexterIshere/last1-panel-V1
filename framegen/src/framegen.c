@@ -67,12 +67,6 @@ void afmf_framegen_destroy(struct afmf_device *dev, struct afmf_framegen *fg)
     }
     free(fg->query_count);
     free(fg->query_stage);
-    if (fg->dump_mapped != NULL)
-        dev->fns.unmap_memory(dev->handle, fg->dump_memory);
-    if (fg->dump_buffer != VK_NULL_HANDLE)
-        dev->fns.destroy_buffer(dev->handle, fg->dump_buffer, NULL);
-    if (fg->dump_memory != VK_NULL_HANDLE)
-        dev->fns.free_memory(dev->handle, fg->dump_memory, NULL);
     if (fg->cb_mapped != NULL)
         dev->fns.unmap_memory(dev->handle, fg->cb_memory);
     if (fg->cb != VK_NULL_HANDLE)
@@ -144,7 +138,6 @@ struct afmf_framegen *afmf_framegen_create(struct afmf_device *dev, VkFormat swa
     fg->extent = extent;
     fg->slots = slots;
     fg->swapchain_format = swapchain_format;
-    fg->dump_from = AFMF_DUMP_FIRST;
     bool have_images = images != NULL && image_count > 0 && image_count <= AFMF_MAX_IMAGES;
     fg->direct_variant = afmf_framegen_direct_variant_for(dev, swapchain_format);
     fg->direct = have_images && direct_output && fg->direct_variant != VARIANT_COUNT;
@@ -201,10 +194,8 @@ struct afmf_framegen *afmf_framegen_create(struct afmf_device *dev, VkFormat swa
             res = afmf_framegen_descriptor_sets_create(dev, fg);
         if (res != VK_SUCCESS)
             blocker = "resource creation failed";
-        else {
-            afmf_framegen_dump_buffer_create(dev, fg);
+        else
             afmf_framegen_profiler_create(dev, fg);
-        }
     }
     if (blocker != NULL) {
         AFMF_WARN("interpolation unavailable for this swapchain: %s (VkResult %d); repeating frames",

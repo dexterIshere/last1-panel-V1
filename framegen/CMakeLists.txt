@@ -129,7 +129,6 @@ add_library(afmf-linux SHARED
     src/config.c
     src/framegen.c
     src/framegen_descriptors.c
-    src/framegen_dump.c
     src/framegen_format.c
     src/framegen_passes.c
     src/framegen_pipelines.c
