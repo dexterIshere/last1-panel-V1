@@ -17,7 +17,7 @@ use last1_panel_core::system::desktop::Desktop;
 use last1_panel_core::system::diagnostic::{Fix, Report};
 use last1_panel_core::system::gpu::{Gpu, Vendor};
 use last1_panel_core::system::repair;
-use last1_panel_core::tuning::lact::{self, ClockRanges, Device, Lact, OffsetRange, Stats, Tuning};
+use last1_panel_core::tuning::lact::{self, ClockRanges, Device, FanLimits, Lact, OffsetRange, Stats, Tuning};
 use last1_panel_core::update;
 use serde::Serialize;
 use std::path::Path;
@@ -191,6 +191,8 @@ pub struct GpuTuning {
     power_by_laptop: bool,
     gpu_offset: Option<OffsetRange>,
     mem_offset: Option<OffsetRange>,
+    /// What the fans take, `gpu_try` sticks to it anyway.
+    fans: FanLimits,
     stats: Stats,
 }
 
@@ -215,6 +217,7 @@ pub async fn gpu_tuning(panel: State<'_, Arc<Panel>>, id: String) -> Result<GpuT
             power_by_laptop: lact_gpu(&panel.gpus(), &id).is_some_and(power_by_laptop),
             gpu_offset,
             mem_offset,
+            fans: lact.fan_limits(&id)?,
             stats: lact.stats(&id)?,
         })
     })
@@ -231,7 +234,8 @@ pub async fn gpu_try(panel: State<'_, Arc<Panel>>, id: String, tuning: Tuning) -
         // a limit the driver refuses would take the other settings down with it
         let power_cap = tuning.power_cap.filter(|_| !gpu.is_some_and(power_by_laptop));
         let nvidia = gpu.is_some_and(|gpu| gpu.vendor == Vendor::Nvidia);
-        let config = lact::apply_tuning(&lact.config(&id)?, &Tuning { power_cap, ..tuning }, nvidia);
+        let fans = lact.fan_limits(&id)?.accept(&tuning.fans)?;
+        let config = lact::apply_tuning(&lact.config(&id)?, &Tuning { power_cap, fans, ..tuning }, nvidia);
         lact.try_config(&id, &config)
     })
     .await

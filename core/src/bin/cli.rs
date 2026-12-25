@@ -707,6 +707,7 @@ fn watch() -> ExitCode {
         ));
     }
     std::thread::spawn(keep_hyprland_config);
+    std::thread::spawn(restart_fans);
     drop_shadowing_cli();
     std::thread::spawn(forget_shared_reports);
     std::thread::spawn(watch_updates);
@@ -940,6 +941,23 @@ fn clip_saved(args: &[String]) -> ExitCode {
 fn wait_for_no_game() {
     while in_game() {
         std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// Fans an older version of ours let the player stop for good, handed back to
+/// the card. LACT can start after us.
+fn restart_fans() {
+    use last1_panel_core::tuning::lact::Lact;
+    for _ in 0..10 {
+        match Lact::connect().and_then(|lact| lact.restart_fans()) {
+            Ok(cards) => {
+                for card in cards {
+                    eprintln!("last1-panel-cli: {card}: fans were stopped, back to automatic");
+                }
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(30)),
+        }
     }
 }
 
