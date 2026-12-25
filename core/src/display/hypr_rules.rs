@@ -81,6 +81,11 @@ fn truthy(value: &str) -> bool {
     v == "1" || v.starts_with("true") || v.starts_with("yes") || v.starts_with("on")
 }
 
+/// A whole number used as on/off, which also takes the words.
+fn int_bool(value: &str) -> bool {
+    truthy(value) || value.trim().parse::<i64>().is_ok_and(|n| n != 0)
+}
+
 fn typed(t: T, value: &str) -> Option<String> {
     let v = value.trim();
     match t {
@@ -304,7 +309,7 @@ pub fn layer_rule(value: &str) -> Option<String> {
 /// `windowrule { ... }` or `layerrule { ... }` block (0.53-0.56).
 pub fn rule_block(kind: &str, fields: &[(String, String)]) -> Option<String> {
     let name = fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v.as_str());
-    let enabled = fields.iter().find(|(k, _)| k == "enable").map(|(_, v)| v.trim() != "0");
+    let enabled = fields.iter().find(|(k, _)| k == "enable").map(|(_, v)| int_bool(v));
     let rest: Vec<(String, String)> = fields.iter().filter(|(k, _)| k != "name" && k != "enable").cloned().collect();
     match kind {
         "windowrule" => modern("hl.window_rule", window_effect, &rest, name, enabled),
@@ -319,7 +324,6 @@ pub fn workspace_rule(value: &str) -> Option<String> {
     let id = parts.next().filter(|i| !i.is_empty())?;
     let mut fields = vec![format!("workspace = {}", s(id))];
     let mut on_empty = None;
-    let int_bool = |v: &str| truthy(v) || v.trim().parse::<i64>().is_ok_and(|n| n != 0);
 
     for part in parts.filter(|p| !p.is_empty()) {
         let (k, v) = part.split_once(':')?;
@@ -469,6 +473,18 @@ mod tests {
             rule_block("windowrule", &block).unwrap(),
             r#"hl.window_rule({ name = "steam", match = { class = "^(steam)$" }, workspace = "5 silent", immediate = true })"#
         );
+        // a block the player turned off stays off, however they wrote it
+        for (word, enabled) in
+            [("0", false), ("false", false), ("no", false), ("off", false), ("1", true), ("on", true)]
+        {
+            let block = [
+                ("enable".to_string(), word.to_string()),
+                ("match:class".to_string(), "^(steam)$".to_string()),
+                ("float".to_string(), "on".to_string()),
+            ];
+            let rule = rule_block("windowrule", &block).unwrap();
+            assert!(rule.contains(&format!("enabled = {enabled}")), "{word}: {rule}");
+        }
         assert_eq!(
             layer_rule("blur, waybar").unwrap(),
             r#"hl.layer_rule({ match = { namespace = "waybar" }, blur = true })"#
