@@ -137,6 +137,13 @@ pub fn vice_in_use() -> bool {
     })
 }
 
+/// Does Vice read its key from the keyboards itself? Its package allows it, go-to-linux
+/// takes that away (every program could then read what's typed) and hands it F9 through us.
+pub fn vice_reads_keys(root: &Path) -> bool {
+    const RULE: &str = "udev/rules.d/70-vice-input.rules";
+    root.join("usr/lib").join(RULE).exists() && !root.join("etc").join(RULE).exists()
+}
+
 /// Desktops where F8 and F9 get bound (clip_keys.rs).
 pub fn hotkeys_on(desktop: Desktop) -> bool {
     matches!(desktop, Desktop::Hyprland | Desktop::Plasma)
@@ -226,13 +233,16 @@ pub fn listen(socket: &Path, keys: Sender<Key>) -> std::io::Result<()> {
     }
 }
 
-/// gpu-screen-recorder command: whole screen (direct capture, no prompt), 60 fps,
-/// last minute in memory, desktop audio, no cursor. `script` gets called with each saved video.
-pub fn command(dir: &Path, script: &Path) -> Vec<String> {
+/// gpu-screen-recorder command: whole screen (direct capture, no prompt), 60 fps, last
+/// minute in memory, desktop audio, no cursor. `screen`: the monitor to film, else the first
+/// one it finds. `script` gets called with each saved video. F9 does nothing at all without
+/// `-ro`, the folder of the videos recorded next to the last minute.
+pub fn command(dir: &Path, script: &Path, screen: Option<&str>) -> Vec<String> {
+    let dir = dir.to_string_lossy();
     [
         "gpu-screen-recorder",
         "-w",
-        "screen",
+        screen.unwrap_or("screen"),
         "-f",
         "60",
         "-r",
@@ -246,7 +256,9 @@ pub fn command(dir: &Path, script: &Path) -> Vec<String> {
         "-sc",
         &script.to_string_lossy(),
         "-o",
-        &dir.to_string_lossy(),
+        &dir,
+        "-ro",
+        &dir,
     ]
     .iter()
     .map(|arg| arg.to_string())
@@ -339,6 +351,20 @@ mod tests {
         assert_eq!(Key::from_word("save"), Some(Key::Clip));
         assert_eq!(Key::from_word("toggle\n"), Some(Key::Record));
         assert_eq!(Key::from_word("F8"), None);
+    }
+
+    #[test]
+    fn vice_gets_its_key_from_us_only_when_it_cannot_read_it() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!vice_reads_keys(root.path()));
+        for dir in ["usr/lib/udev/rules.d", "etc/udev/rules.d"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        fs::write(root.path().join("usr/lib/udev/rules.d/70-vice-input.rules"), "TAG+=\"uaccess\"\n").unwrap();
+        assert!(vice_reads_keys(root.path()));
+        // go-to-linux's empty rule of the same name
+        fs::write(root.path().join("etc/udev/rules.d/70-vice-input.rules"), "#\n").unwrap();
+        assert!(!vice_reads_keys(root.path()));
     }
 
     #[test]
@@ -453,10 +479,12 @@ mod tests {
     }
 
     #[test]
-    fn recorder_keeps_the_last_minute_of_the_screen() {
-        let args = command(Path::new("/home/j/Vidéos/Last1 Panel"), Path::new("/tmp/clip-saved.sh"));
-        let joined = args.join(" ");
+    fn recorder_keeps_the_last_minute_of_the_games_screen() {
+        let (dir, script) = (Path::new("/home/j/Vidéos/Last1 Panel"), Path::new("/tmp/clip-saved.sh"));
+        let joined = command(dir, script, None).join(" ");
         assert!(joined.starts_with("gpu-screen-recorder -w screen -f 60 -r 60"), "{joined}");
-        assert!(joined.ends_with("-sc /tmp/clip-saved.sh -o /home/j/Vidéos/Last1 Panel"), "{joined}");
+        let folders = "-o /home/j/Vidéos/Last1 Panel -ro /home/j/Vidéos/Last1 Panel";
+        assert!(joined.ends_with(&format!("-sc /tmp/clip-saved.sh {folders}")), "{joined}");
+        assert_eq!(command(dir, script, Some("DP-2"))[..3], ["gpu-screen-recorder", "-w", "DP-2"]);
     }
 }

@@ -11,12 +11,13 @@ use last1_panel_core::games::profile::GameProfile;
 use last1_panel_core::games::steam::{self, Game};
 use last1_panel_core::i18n::{self, t};
 use last1_panel_core::panel::{ColorState, Panel};
+use last1_panel_core::screen_trial::{self, Owner};
 use last1_panel_core::settings::{ColorProfile, GamesSettings, Settings};
 use last1_panel_core::system::desktop::Desktop;
 use last1_panel_core::system::diagnostic::{Fix, Report};
 use last1_panel_core::system::gpu::{Gpu, Vendor};
-use last1_panel_core::system::repair;
-use last1_panel_core::tuning::lact::{self, ClockRanges, Device, Lact, OffsetRange, Stats, Tuning};
+use last1_panel_core::system::{repair, sessions};
+use last1_panel_core::tuning::lact::{self, ClockRanges, Device, FanLimits, Lact, OffsetRange, Stats, Tuning};
 use last1_panel_core::update;
 use serde::Serialize;
 use std::path::Path;
@@ -99,16 +100,59 @@ pub async fn outputs(panel: State<'_, Arc<Panel>>) -> Result<Vec<Output>> {
     blocking(move || panel.outputs()).await
 }
 
+/// A screen change shown, not kept yet.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputsTrial {
+    /// Screens as they are now.
+    outputs: Vec<Output>,
+    /// Seconds left to say `confirm_outputs`, else the screens go back by
+    /// themselves, window open or not. 0: nothing changed, nothing to ask.
+    seconds: u64,
+}
+
+/// Shows these changes, to answer with `confirm_outputs`.
+#[tauri::command]
+pub async fn try_outputs(panel: State<'_, Arc<Panel>>, changes: Vec<OutputChange>) -> Result<OutputsTrial> {
+    let panel = panel.inner().clone();
+    blocking(move || {
+        let changed = panel.try_outputs(&changes, Owner::this_process())?;
+        if changed {
+            screen_trial::guard(&panel, &last1_panel_core::paths::cli());
+        }
+        Ok(OutputsTrial { outputs: settled_outputs(&panel)?, seconds: if changed { screen_trial::SECONDS } else { 0 } })
+    })
+    .await
+}
+
+/// The player's answer to `try_outputs`: keep the change, or go back.
+#[tauri::command]
+pub async fn confirm_outputs(panel: State<'_, Arc<Panel>>, keep: bool) -> Result<Vec<Output>> {
+    let panel = panel.inner().clone();
+    blocking(move || {
+        panel.answer_outputs(keep)?;
+        settled_outputs(&panel)
+    })
+    .await
+}
+
+/// Same as `try_outputs` for a page that only speaks up to go back.
 #[tauri::command]
 pub async fn apply_outputs(panel: State<'_, Arc<Panel>>, changes: Vec<OutputChange>) -> Result<Vec<Output>> {
     let panel = panel.inner().clone();
     blocking(move || {
-        panel.apply_outputs(&changes)?;
-        // the compositor applies outputs right after it replies
-        std::thread::sleep(Duration::from_millis(400));
-        panel.outputs()
+        if panel.apply_outputs_unanswered(&changes, Owner::this_process())? {
+            screen_trial::guard(&panel, &last1_panel_core::paths::cli());
+        }
+        settled_outputs(&panel)
     })
     .await
+}
+
+/// The compositor applies outputs right after it replies.
+fn settled_outputs(panel: &Panel) -> std::result::Result<Vec<Output>, CoreError> {
+    std::thread::sleep(Duration::from_millis(400));
+    panel.outputs()
 }
 
 #[tauri::command]
@@ -143,20 +187,37 @@ pub async fn gpu_stats(id: String) -> Result<Stats> {
 #[serde(rename_all = "camelCase")]
 pub struct GpuTuning {
     tuning: Tuning,
+    /// The laptop sets this card's power itself, no limit to choose.
+    power_by_laptop: bool,
     gpu_offset: Option<OffsetRange>,
     mem_offset: Option<OffsetRange>,
+    /// What the fans take, `gpu_try` sticks to it anyway.
+    fans: FanLimits,
     stats: Stats,
 }
 
+/// The card behind a LACT id, which ends with its PCI address.
+fn lact_gpu<'a>(gpus: &'a [Gpu], id: &str) -> Option<&'a Gpu> {
+    let slot = id.rsplit('-').next()?;
+    gpus.iter().find(|gpu| gpu.pci_slot.eq_ignore_ascii_case(slot))
+}
+
+fn power_by_laptop(gpu: &Gpu) -> bool {
+    gpu.power_set_by_laptop(last1_panel_core::system::gpu::laptop(Path::new("/sys")))
+}
+
 #[tauri::command]
-pub async fn gpu_tuning(id: String) -> Result<GpuTuning> {
+pub async fn gpu_tuning(panel: State<'_, Arc<Panel>>, id: String) -> Result<GpuTuning> {
+    let panel = panel.inner().clone();
     blocking(move || {
         let lact = Lact::connect()?;
         let ClockRanges { gpu_offset, mem_offset } = lact.clock_ranges(&id).unwrap_or_default();
         Ok(GpuTuning {
             tuning: lact::tuning_from_config(&lact.config(&id)?),
+            power_by_laptop: lact_gpu(&panel.gpus(), &id).is_some_and(power_by_laptop),
             gpu_offset,
             mem_offset,
+            fans: lact.fan_limits(&id)?,
             stats: lact.stats(&id)?,
         })
     })
@@ -168,9 +229,13 @@ pub async fn gpu_try(panel: State<'_, Arc<Panel>>, id: String, tuning: Tuning) -
     let panel = panel.inner().clone();
     blocking(move || {
         let lact = Lact::connect()?;
-        let slot = id.rsplit('-').next().unwrap_or_default().to_string();
-        let nvidia = panel.gpus().iter().any(|g| g.pci_slot.eq_ignore_ascii_case(&slot) && g.vendor == Vendor::Nvidia);
-        let config = lact::apply_tuning(&lact.config(&id)?, &tuning, nvidia);
+        let gpus = panel.gpus();
+        let gpu = lact_gpu(&gpus, &id);
+        // a limit the driver refuses would take the other settings down with it
+        let power_cap = tuning.power_cap.filter(|_| !gpu.is_some_and(power_by_laptop));
+        let nvidia = gpu.is_some_and(|gpu| gpu.vendor == Vendor::Nvidia);
+        let fans = lact.fan_limits(&id)?.accept(&tuning.fans)?;
+        let config = lact::apply_tuning(&lact.config(&id)?, &Tuning { power_cap, fans, ..tuning }, nvidia);
         lact.try_config(&id, &config)
     })
     .await
@@ -217,12 +282,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<()> {
         };
 
         // new window once this one is closed (only one at a time)
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "sleep 1; exec \"$0\""]).arg(program);
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.stdin(std::process::Stdio::null()).spawn()?;
-        Ok(())
+        let wait = "i=0; while [ -e /proc/$1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; exec \"$0\"";
+        let me = std::process::id().to_string();
+        launch("/bin/sh", &["-c", wait, &program.to_string_lossy(), &me])
     })
     .await?;
     app.exit(0);
@@ -252,21 +314,22 @@ pub async fn quit(app: tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// Installs LACT if missing (pacman, with a full upgrade if the package list is
-/// too old), then enables and starts its service. pkexec asks for the password.
-const INSTALL_LACT: &str = "pacman -S --needed --noconfirm lact || pacman -Syu --needed --noconfirm lact";
+/// Runs what repair.rs prepared as root (one password).
+fn as_root(script: &str) -> last1_panel_core::error::CoreResult<()> {
+    repair::as_root(&SystemExec { timeout: repair::ROOT_TIMEOUT, ..SystemExec::default() }, script)
+}
 
+/// Installs LACT if missing, then enables and starts its service.
 #[tauri::command]
 pub async fn enable_lact() -> Result<()> {
     blocking(|| {
         let enable = "systemctl enable --now lactd.service";
-        let script =
-            if which("lact").is_some() { enable.to_string() } else { format!("{{ {INSTALL_LACT}; }} && {enable}") };
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        exec.run_ok(
-            "pkexec",
-            &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(&script)],
-        )?;
+        let script = if which("lact").is_some() {
+            enable.to_string()
+        } else {
+            format!("{}\n{enable}", repair::install_script("lact"))
+        };
+        as_root(&script)?;
 
         // the socket shows up a moment after the service starts
         for _ in 0..30 {
@@ -340,34 +403,26 @@ pub async fn install_clips() -> Result<()> {
         }
 
         // the install last: its result is the script's
-        let script = format!(
-            "{}\ncommand -v gpu-screen-recorder >/dev/null || pacman -S --needed --noconfirm gpu-screen-recorder || pacman -Syu --needed --noconfirm gpu-screen-recorder",
-            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev")
-        );
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        exec.run_ok("pkexec", &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(&script)])?;
+        as_root(&format!(
+            "{}\n{}",
+            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev"),
+            repair::install_script("gpu-screen-recorder")
+        ))?;
         Ok(())
     })
     .await
 }
 
-/// Opens Vice, detached from the window and without the AppImage env.
+/// Starts a program that stays when this window closes, without the AppImage env.
+fn launch(program: &str, args: &[&str]) -> last1_panel_core::error::CoreResult<()> {
+    last1_panel_core::system::desktop::launch(program, args, &Default::default())
+}
+
+/// Opens Vice.
 #[tauri::command]
 pub async fn open_vice() -> Result<()> {
-    blocking(|| {
-        let mut command = if which("vice-app").is_some() {
-            std::process::Command::new("vice-app")
-        } else {
-            let mut launch = std::process::Command::new("gtk-launch");
-            launch.arg("vice");
-            launch
-        };
-        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        command.spawn().map(|_| ()).map_err(|e| CoreError::message(e.to_string()))
-    })
-    .await
+    blocking(|| if which("vice-app").is_some() { launch("vice-app", &[]) } else { launch("gtk-launch", &["vice"]) })
+        .await
 }
 
 /// Opens a video or the clips folder with the desktop's default app.
@@ -380,10 +435,7 @@ pub async fn open_clip(path: String) -> Result<()> {
         let Some(path) = last1_panel_core::clips::inside(&folder, Path::new(&path)) else {
             return Err(CoreError::message(t("Fichier hors du dossier des clips.", "File outside the clips folder.")));
         };
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(&path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        command.spawn().map(|_| ()).map_err(|e| CoreError::message(e.to_string()))
+        launch("xdg-open", &[&path.to_string_lossy()])
     })
     .await
 }
@@ -438,12 +490,7 @@ pub async fn install_ratbag() -> Result<()> {
             )));
         }
 
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        let script = "pacman -S --needed --noconfirm libratbag || pacman -Syu --needed --noconfirm libratbag";
-        exec.run_ok(
-            "pkexec",
-            &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(script)],
-        )?;
+        as_root(&repair::install_script("libratbag"))?;
         Ok(())
     })
     .await
@@ -474,15 +521,18 @@ pub struct FrameGenInfo {
     installed: bool,
     /// lsfg-vk (Lossless Scaling) installed, so ours doesn't apply.
     lsfg: bool,
+    /// Images a second the screen shows, when that's too few for it.
+    slow_screen: Option<u32>,
     last_games: Vec<last1_panel_core::games::framegen::LastGame>,
 }
 
-fn frame_gen_info() -> Option<FrameGenInfo> {
+fn frame_gen_info(panel: &Panel) -> Option<FrameGenInfo> {
     use last1_panel_core::games::framegen;
     let data = last1_panel_core::paths::data_home();
     framegen::tester(Path::new("/var/lib/gtl")).then(|| FrameGenInfo {
         installed: framegen::installed(&data),
         lsfg: framegen::lsfg_installed(&data),
+        slow_screen: framegen::slow_screens(&panel.outputs().unwrap_or_default()),
         last_games: framegen::last_games(&framegen::log_dir(&data)),
     })
 }
@@ -496,8 +546,9 @@ fn smooth_motion_possible() -> bool {
 }
 
 #[tauri::command]
-pub async fn games() -> Result<GamesInfo> {
-    blocking(|| {
+pub async fn games(panel: State<'_, Arc<Panel>>) -> Result<GamesInfo> {
+    let panel = panel.inner().clone();
+    blocking(move || {
         let root = steam::find_root(&last1_panel_core::paths::home_dir());
         let settings = Settings::load();
         Ok(GamesInfo {
@@ -508,7 +559,7 @@ pub async fn games() -> Result<GamesInfo> {
             launch_option: format!("{} %command%", steam::wrapper()),
             color_profiles: settings.color_profiles,
             color_layer: last1_panel_core::paths::color_layer_installed(),
-            frame_gen: frame_gen_info(),
+            frame_gen: frame_gen_info(&panel),
             smooth_motion: smooth_motion_possible(),
         })
     })
@@ -563,15 +614,37 @@ pub async fn apply_color_profile(panel: State<'_, Arc<Panel>>, output: String, i
 #[tauri::command]
 pub async fn performance_report(panel: State<'_, Arc<Panel>>) -> Result<Report> {
     let panel = panel.inner().clone();
-    blocking(move || Ok(panel.performance_report())).await
+    blocking(move || {
+        let mut report = panel.performance_report();
+        if let Some(root) = steam::find_root(&last1_panel_core::paths::home_dir()) {
+            sessions::name_games(&mut report.sessions, &steam::installed_games(&root));
+        }
+        Ok(report)
+    })
+    .await
+}
+
+/// What the fixes did.
+#[derive(Serialize)]
+pub struct Fixed {
+    /// What changed that can't be seen yet, or is left for the player to do (log back in...).
+    notices: Vec<String>,
+    /// Those that didn't work. The others did.
+    failed: Vec<NotFixed>,
+}
+
+#[derive(Serialize)]
+pub struct NotFixed {
+    fix: Fix,
+    reason: String,
 }
 
 /// Fixes from the diagnostic, one or all of them ("Fix everything"). System ones
 /// go through a single root script (password asked once), then Last1 Panel
-/// settings, then games (Steam closed while writing). Returns what's left for
-/// the player to do (log back in, etc).
+/// settings, then games (Steam closed while writing). One that fails doesn't stop
+/// the others. Err: nothing changed.
 #[tauri::command]
-pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> Result<Vec<String>> {
+pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> Result<Fixed> {
     use std::sync::atomic::{AtomicBool, Ordering};
     /// One fix at a time: a system update takes a while and the window can get
     /// reloaded meanwhile.
@@ -597,157 +670,162 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
         use last1_panel_core::display::hypr_migrate;
         use last1_panel_core::system::update_check::{self, Verdict};
         let home = last1_panel_core::paths::home_dir();
-        let unsure = |reasons: Vec<String>| {
-            CoreError::message(t(
-                &format!("Rien n'a changé : {}", reasons.iter().take(5).cloned().collect::<Vec<_>>().join(" ; ")),
-                &format!("Nothing changed: {}", reasons.iter().take(5).cloned().collect::<Vec<_>>().join("; ")),
-            ))
+        let exec = SystemExec { timeout: Duration::from_secs(600), ..SystemExec::default() };
+        // two checks can offer the same fix
+        let mut fixes = fixes;
+        let mut seen = Vec::new();
+        fixes.retain(|fix| !seen.contains(fix) && { seen.push(*fix); true });
+        let mut failed: Vec<(Fix, String)> = Vec::new();
+        let first = |reasons: Vec<String>, separator: &str| {
+            reasons.into_iter().take(5).collect::<Vec<_>>().join(separator)
         };
 
         // system update: dry run on this PC first (desktop packages, player's
         // config). Config moves to Lua first if the next Hyprland only reads that
+        let held = |why: String| t(
+            &format!("Last1 Panel l'a essayée sur ce PC et la retient : {why}"),
+            &format!("Last1 Panel tried it on this PC and holds it back: {why}"),
+        );
         let mut converted = None;
+        // a package can need it too: not while it's held back
+        let mut full_update = update_check::latest(&exec).is_none_or(|last| !last.holds_back());
         if fixes.contains(&Fix::SystemUpdate) {
-            let exec = SystemExec { timeout: Duration::from_secs(600), ..SystemExec::default() };
-            let check = update_check::check_now(&exec);
-            match check.verdict {
-                Verdict::Blocked { reasons } => return Err(unsure(reasons)),
+            let not_now = match update_check::check_now(&exec).verdict {
+                Verdict::Blocked { reasons } => Some(held(update_check::why(&reasons))),
+                Verdict::Untried { reason } => {
+                    let why = update_check::why(&[reason]);
+                    Some(t(
+                        &format!("Last1 Panel n'a pas pu l'essayer sur ce PC ({why}) : rien n'a changé, il réessaiera tout seul."),
+                        &format!("Last1 Panel could not try it on this PC ({why}): nothing changed, it will try again by itself."),
+                    ))
+                }
                 Verdict::NeedsConversion if hypr_migrate::needed(&home.join(".config/hypr")) => {
                     let root = update_check::work_dir().join("root");
-                    converted = Some(hypr_migrate::migrate(&exec, &home, Some(&root)).map_err(unsure)?);
+                    match hypr_migrate::migrate(&exec, &home, Some(&root)) {
+                        Ok(done) => {
+                            converted = Some(done);
+                            None
+                        }
+                        Err(reasons) => Some(held(first(reasons, &t(" ; ", "; ")))),
+                    }
                 }
-                _ => {}
+                _ => None,
+            };
+            full_update = not_now.is_none();
+            failed.extend(not_now.map(|why| (Fix::SystemUpdate, why)));
+        }
+
+        // the desktop's configuration before anything that asks for a password: without it,
+        // Hyprland may have no window to ask in
+        if fixes.contains(&Fix::HyprlandLua) {
+            match hypr_migrate::migrate(&exec, &home, None) {
+                Ok(_) => {
+                    // reload Hyprland's config (it does it by itself if it watches the file)
+                    let _ = exec.run("hyprctl", &["reload".into()]);
+                }
+                Err(reasons) => failed.push((Fix::HyprlandLua, first(reasons, "\n"))),
             }
         }
 
-        // update didn't happen: undo the conversion only the next Hyprland reads
-        let undo = |converted: &Option<hypr_migrate::Done>| {
-            if let Some(done) = converted.as_ref().filter(|d| !d.read_by_installed) {
-                hypr_migrate::rollback(done);
+        let vulkan = last1_panel_core::system::packages::vulkan_packages(&panel.gpus());
+        let pc = repair::Target {
+            etc: Path::new("/etc"),
+            power_profiles: last1_panel_core::games::launch::performance_profile(&exec),
+            pacman: which("pacman").is_some(),
+            full_update,
+            vulkan: &vulkan,
+        };
+        let left: Vec<Fix> = fixes.iter().copied().filter(|fix| !failed.iter().any(|(f, _)| f == fix)).collect();
+        let root = SystemExec { timeout: repair::ROOT_TIMEOUT, ..SystemExec::default() };
+        // no password given: that's a no for the rest too
+        let refused = match repair::apply(&root, &left, &pc) {
+            Ok(more) => {
+                failed.extend(more);
+                None
+            }
+            Err(error) => {
+                failed.extend(left.iter().filter(|fix| **fix != Fix::HyprlandLua).map(|fix| (*fix, error.to_string())));
+                Some(error)
             }
         };
-
-        if fixes.contains(&Fix::HyprlandLua) {
-            let exec = SystemExec { timeout: Duration::from_secs(120), ..SystemExec::default() };
-            hypr_migrate::migrate(&exec, &home, None).map_err(unsure)?;
-            // reload Hyprland's config (it does it by itself if it watches the file)
-            let _ = exec.run("hyprctl", &["reload".into()]);
+        // update didn't happen: undo the conversion only the next Hyprland reads
+        if failed.iter().any(|(fix, _)| *fix == Fix::SystemUpdate)
+            && let Some(done) = converted.as_ref().filter(|done| !done.read_by_installed)
+        {
+            hypr_migrate::rollback(done);
+        }
+        if let Some(error) = refused.filter(|_| failed.len() == fixes.len()) {
+            return Err(error);
         }
 
-        let power_profiles = which("powerprofilesctl").is_some();
-        let vulkan = last1_panel_core::system::packages::vulkan_packages(&panel.gpus());
-        let script =
-            repair::root_script(&fixes, Path::new("/etc"), power_profiles, which("pacman").is_some(), &vulkan)?;
-        if let Some(script) = script {
-            // a system update can take a long time
-            let exec = SystemExec { timeout: Duration::from_secs(3 * 3600), ..SystemExec::default() };
-            let output = exec.run("pkexec", &["/bin/sh".into(), "-c".into(), script]);
-            if output.as_ref().map_or(true, |o| repair::refused(o.status) || !o.success()) {
-                undo(&converted);
+        let mut set = |fix: Fix, work: &dyn Fn() -> last1_panel_core::error::CoreResult<()>| {
+            if fixes.contains(&fix)
+                && !failed.iter().any(|(f, _)| *f == fix)
+                && let Err(error) = work()
+            {
+                failed.push((fix, error.to_string()));
             }
-            let output = output?;
-            if repair::refused(output.status) {
-                return Err(CoreError::message(if output.stderr.contains("authentication agent") {
-                    t(
-                        "Ce bureau n'a pas de fenêtre de mot de passe (agent polkit, hyprpolkitagent sous Hyprland) : rien n'a changé.",
-                        "This desktop has no password window (polkit agent, hyprpolkitagent on Hyprland): nothing changed.",
-                    )
-                } else {
-                    t("Mot de passe non donné : rien n'a changé.", "No password given: nothing changed.")
-                }));
-            }
-            if !output.success() && output.stderr.contains("unable to lock database") {
-                return Err(CoreError::message(t(
-                    "Une autre installation de paquets n'a pas fini : rien n'a changé. Réessayez dans quelques minutes.",
-                    "Another package install hasn't finished: nothing changed. Try again in a few minutes.",
-                )));
-            }
-            if !output.success() {
-                return Err(CoreError::ToolFailed {
-                    program: "pkexec".into(),
-                    detail: output.stderr.trim().to_string(),
-                });
-            }
+        };
+        set(Fix::GpuPowerMax, &|| gpu_power_max(&panel));
+        if pc.power_profiles {
+            set(Fix::Performance, &|| {
+                exec.run_ok("powerprofilesctl", &["set".into(), "performance".into()]).map(|_| ())
+            });
         }
-
-        if fixes.contains(&Fix::GpuPowerMax) {
-            gpu_power_max(&panel)?;
-        }
-        if fixes.contains(&Fix::Performance) && power_profiles {
-            SystemExec::default().run_ok("powerprofilesctl", &["set".into(), "performance".into()])?;
-        }
-        if fixes.contains(&Fix::GameTextures) {
-            panel.lower_game_textures()?;
-        }
-        if fixes.contains(&Fix::LowLatency) {
-            panel.reset_low_latency()?;
-        }
-        if fixes.contains(&Fix::WrapGames) {
-            let root = steam::find_root(&last1_panel_core::paths::home_dir())
+        set(Fix::GameTextures, &|| panel.lower_game_textures().map(|_| ()));
+        set(Fix::LowLatency, &|| panel.reset_low_latency().map(|_| ()));
+        set(Fix::WrapGames, &|| {
+            let root = steam::find_root(&home)
                 .ok_or_else(|| CoreError::message(t("Steam n'est pas installé.", "Steam is not installed.")))?;
             let ids: Vec<u32> = steam::installed_games(&root).iter().map(|game| game.app_id).collect();
-            set_wrapped_closing_steam(&ids, true)?;
-        }
-
+            set_wrapped_closing_steam(&ids, true).map(|_| ())
+        });
         // last: logind reboots the PC for the active session, no password
-        if fixes.contains(&Fix::Restart) {
-            SystemExec::default().run_ok("systemctl", &["reboot".into()])?;
-        }
+        set(Fix::Restart, &|| exec.run_ok("systemctl", &["reboot".into()]).map(|_| ()));
 
-        let mut notices = Vec::new();
-        if fixes.contains(&Fix::SystemUpdate) || fixes.contains(&Fix::VulkanDriver) {
+        let done = |fix: Fix| fixes.contains(&fix) && !failed.iter().any(|(f, _)| *f == fix);
+        if done(Fix::SystemUpdate) || done(Fix::VulkanDriver) {
             // package lists changed, make the diagnostic read pacman again
             let _ = std::fs::remove_file(last1_panel_core::paths::cache_dir().join("updates.txt"));
         }
-        if fixes.contains(&Fix::HyprlandLua) {
-            notices.push(t(
+        let notices = [
+            (Fix::HyprlandLua, t(
                 "Configuration reprise en Lua : raccourcis, clavier, barre et applications de démarrage reviennent. L'ancienne est gardée à côté (hyprland.conf, *.last1-panel.bak).",
                 "Configuration carried over to Lua: shortcuts, keyboard, bar and startup apps are back. The old one is kept alongside (hyprland.conf, *.last1-panel.bak).",
-            ));
-        }
-        if fixes.contains(&Fix::SystemUpdate) {
-            notices.push(t(
+            )),
+            (Fix::SystemUpdate, t(
                 "Système à jour : un redémarrage met en service le nouveau pilote et le nouveau noyau.",
                 "System up to date: a restart puts the new driver and kernel into service.",
-            ));
-        }
-        if fixes.contains(&Fix::Zram) {
-            notices.push(t(
+            )),
+            (Fix::Zram, t(
                 "Mémoire compressée activée : les programmes en arrière-plan restent en mémoire, même après un redémarrage.",
                 "Compressed memory on: background programs stay in memory, even after a restart.",
-            ));
-        }
-        if fixes.contains(&Fix::RazerCooling) {
-            notices.push(t(
+            )),
+            (Fix::RazerCooling, t(
                 "Ventilateurs du Razer à fond pendant les jeux, dès la prochaine partie, chargeur branché.",
                 "Razer fans at full speed during games, from the next game, charger plugged in.",
-            ));
-        }
-        if fixes.contains(&Fix::GpuPowerMax) {
-            notices.push(t(
+            )),
+            (Fix::GpuPowerMax, t(
                 "Carte graphique à sa puissance maximale, gardée à chaque démarrage (page Carte graphique pour la changer).",
                 "Graphics card at its maximum power, kept at every boot (Graphics card page to change it).",
-            ));
-        }
-        if fixes.contains(&Fix::CpuPowerLimit) {
-            notices.push(t(
+            )),
+            (Fix::CpuPowerLimit, t(
                 "Puissance du processeur libérée pour les jeux : elle vaut dès la prochaine partie, chargeur branché.",
                 "CPU power freed for games: it applies from the next game, with the charger plugged in.",
-            ));
-        }
-        if fixes.contains(&Fix::PanelSelfRefresh) {
-            notices.push(t(
+            )),
+            (Fix::PanelSelfRefresh, t(
                 "Panel Self Refresh coupé : il vaut après un redémarrage du PC.",
                 "Panel Self Refresh off: it applies after restarting the PC.",
-            ));
-        }
-        if fixes.contains(&Fix::ShaderCache) {
-            notices.push(t(
+            )),
+            (Fix::ShaderCache, t(
                 "Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage).",
                 "Shader cache enlarged: it applies after logging out and back in (or a restart).",
-            ));
-        }
-        Ok(notices)
+            )),
+        ];
+        Ok(Fixed {
+            notices: notices.into_iter().filter(|(fix, _)| done(*fix)).map(|(_, notice)| notice).collect(),
+            failed: failed.into_iter().map(|(fix, reason)| NotFixed { fix, reason }).collect(),
+        })
     })
     .await
 }
@@ -844,14 +922,14 @@ fn with_steam_closed<T>(
     let proc_dir = Path::new("/proc");
     let was_running = steam::is_running(proc_dir);
     if was_running {
-        if steam::game_running(proc_dir) {
+        if last1_panel_core::games::running::in_steam(proc_dir) {
             return Err(CoreError::message(t(
                 "Un jeu est lancé : quittez-le, puis réessayez (fermer Steam le fermerait aussi).",
                 "A game is running: quit it, then try again (closing Steam would close it too).",
             )));
         }
 
-        let _ = steam_command(&["-shutdown"]).spawn().map(|mut child| std::thread::spawn(move || child.wait()));
+        let _ = launch("steam", &["-shutdown"]);
         if !steam::wait_closed(proc_dir, Duration::from_secs(60)) {
             return Err(CoreError::message(t(
                 "Steam ne s'est pas fermé : quittez-le (menu Steam > Quitter), puis réessayez.",
@@ -861,8 +939,8 @@ fn with_steam_closed<T>(
     }
 
     let result = work();
-    if was_running && let Ok(mut child) = steam_command(&[]).spawn() {
-        std::thread::spawn(move || child.wait());
+    if was_running {
+        let _ = launch("steam", &[]);
     }
     result
 }
@@ -880,20 +958,6 @@ pub async fn speed_up_shaders() -> Result<()> {
         })
     })
     .await
-}
-
-/// Steam detached from the window (own process group) and without the AppImage env.
-fn steam_command(args: &[&str]) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new("steam");
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    last1_panel_core::exec::without_appimage_env(&mut command);
-    command
 }
 
 /// Shows or hides the tray icon (the session service rereads the setting).

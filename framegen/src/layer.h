@@ -66,7 +66,6 @@ struct afmf_device_fns {
     PFN_vkCmdDispatch cmd_dispatch;
     PFN_vkCmdPushConstants cmd_push_constants;
     PFN_vkCmdClearColorImage cmd_clear_color_image;
-    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer;
     PFN_vkCmdExecuteCommands cmd_execute_commands;
     PFN_vkCreateQueryPool create_query_pool;
     PFN_vkDestroyQueryPool destroy_query_pool;

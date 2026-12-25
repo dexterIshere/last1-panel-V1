@@ -1,7 +1,6 @@
-# Tests on every push. On main both get published on last1.fun, same as
-# SoundFence: the AppImage (downloaded from the page, installs itself on first
-# launch) and the Arch package (go-to-linux installs it and keeps it updated
-# on CachyOS).
+# Tests on every push. On main both get published on last1.fun: the AppImage
+# (downloaded from the page, installs itself on first launch) and the Arch
+# package (go-to-linux installs it and keeps it updated on CachyOS).
 name: CI
 
 on:
@@ -71,8 +70,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Vulkan layer
         run: |
-          cmake -S framegen -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S framegen -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLAST1_FG_TESTS=ON
           ninja -C build
+          ctest --test-dir build --output-on-failure
           lib=build/layer/libVkLayer_last1_framegen.so
           exported=$(nm -D --defined-only "$lib" | awk '$2 ~ /^[TW]$/ {print $3}')
           [ "$exported" = vkNegotiateLoaderLayerInterfaceVersion ] || { echo "::error::exported symbols: $exported"; exit 1; }
@@ -85,7 +85,7 @@ jobs:
           path: framegen-dist/
           if-no-files-found: error
 
-  # AppImage built on Debian 12 (packaging/appimage) like SoundFence's, so it
+  # AppImage built on Debian 12 (packaging/appimage), so it
   # runs on anything newer
   appimage:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

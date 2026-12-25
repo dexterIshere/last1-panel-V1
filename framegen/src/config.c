@@ -172,10 +172,6 @@ static void init(void)
     g_config.search_mode = (enum afmf_search_mode)search_mode;
     g_config.fast_motion = (enum afmf_fast_motion_response)fast_motion;
     g_config.performance = (enum afmf_performance_mode)performance;
-    /* Copied: the pointer getenv returns lives in the environment block, which a later setenv
-     * (Wine does them) may move. Kept for the life of the process. */
-    /* Last1 Panel: no frame dumps to disk (debug feature removed). */
-    g_config.dump_dir = NULL;
     g_config.profile = profile != 0 || log_level >= AFMF_LOG_DEBUG;
     g_config.async = async != 0;
     g_config.pacing = pacing != 0;

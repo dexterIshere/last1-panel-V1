@@ -20,9 +20,10 @@
     }
   }
 
+  /* the desktop refuses animations: three quarters of a circle, still */
   @media (prefers-reduced-motion: reduce) {
     .spinner {
-      animation-duration: 2.4s;
+      animation: none;
     }
   }
 </style>

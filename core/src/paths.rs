@@ -37,24 +37,15 @@ pub fn cache_dir() -> PathBuf {
     xdg("XDG_CACHE_HOME", ".cache").join("last1-panel")
 }
 
-/// CPU power limits from before the game (power_limit.rs).
-pub fn power_limit_file() -> PathBuf {
-    cache_dir().join("power-limit.txt")
-}
-
-/// Background apps' CPU weight from before the game (system/background_cpu.rs).
-pub fn background_cpu_file() -> PathBuf {
-    cache_dir().join("background-cpu.txt")
-}
-
-/// Razer controller mode from before the game (system/razer.rs).
-pub fn razer_mode_file() -> PathBuf {
-    cache_dir().join("razer-mode.txt")
-}
-
 /// PCIe link seen during the last game (cli.rs, watch_pcie_link): "slot width" per card.
 pub fn pcie_in_game_file() -> PathBuf {
     cache_dir().join("pcie-in-game.txt")
+}
+
+/// Why Hyprland refused the player's config when the session service carried it
+/// over to Lua by itself (cli.rs, keep_hyprland_config).
+pub fn hypr_restore_failed_file() -> PathBuf {
+    cache_dir().join("hypr-restore-failed.txt")
 }
 
 /// Last game we launched (cli.rs, log_launch): its SteamAppId, env and command.

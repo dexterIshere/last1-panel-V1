@@ -6,6 +6,8 @@ pub mod launch;
 pub mod measure;
 pub mod player_setup;
 pub mod profile;
+pub mod running;
+pub mod screen;
 pub mod shader_runs;
 pub mod shaders;
 pub mod smooth_motion;

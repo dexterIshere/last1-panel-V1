@@ -10,9 +10,7 @@ use crate::settings::Settings;
 use crate::system::desktop;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -151,7 +149,7 @@ impl ksni::Tray for Icon {
                         .unwrap_or_default(),
                     Active::Custom => t("réglage personnel", "custom setting"),
                 };
-                format!("{} : {colors}", screen.label)
+                format!("{}{}{colors}", screen.label, crate::i18n::colon())
             })
             .collect();
         ksni::ToolTip { title: "Last1 Panel".into(), description: lines.join("\n"), ..Default::default() }
@@ -313,33 +311,6 @@ fn panel_app() -> Option<PathBuf> {
     [PathBuf::from(crate::paths::SYSTEM_APP), crate::paths::user_appimage()].into_iter().find(|path| path.is_file())
 }
 
-/// Opens the window outside the service (systemd-run) so it stays open when
-/// the service restarts after an update.
-fn open_panel() {
-    let Some(app) = panel_app() else { return };
-    let started = Command::new("systemd-run")
-        .args(["--user", "--collect", "--quiet", "--"])
-        .arg(&app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-
-    if !started {
-        let child = Command::new(&app)
-            .envs(desktop::session_env())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
-        if let Ok(mut child) = child {
-            std::thread::spawn(move || child.wait());
-        }
-    }
-}
-
 /// Puts a profile's colors on these screens, failures get a notification.
 fn apply(screens: &[String], profile: Option<&str>) {
     let settings = Settings::load();
@@ -403,7 +374,11 @@ fn serve(sender: Sender<Request>, requests: Receiver<Request>) {
     loop {
         let mut fresh = false;
         match requests.recv_timeout(Duration::from_secs(2)) {
-            Ok(Request::Open) => open_panel(),
+            Ok(Request::Open) => {
+                if let Some(app) = panel_app() {
+                    desktop::open_window(&app);
+                }
+            }
             Ok(Request::Apply { screens, profile }) => {
                 apply(&screens, profile.as_deref());
                 fresh = true;

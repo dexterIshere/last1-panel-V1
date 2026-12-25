@@ -127,6 +127,14 @@ export interface OutputChange {
   bitDepth?: number;
 }
 
+/** A screen change shown, not kept yet. */
+export interface OutputsTrial {
+  /** Screens as they are now. */
+  outputs: Output[];
+  /** Seconds left to answer, else the screens go back by themselves. 0: nothing changed. */
+  seconds: number;
+}
+
 // GPU (LACT)
 
 export interface GpuDevice {
@@ -168,10 +176,29 @@ export interface Tuning {
   memOffset: number | null;
 }
 
+/** What a card's fans take. The core sticks to it whatever the page sends. */
+export interface FanLimits {
+  /** Why they can't be set: only "auto" is left then. */
+  unavailable: string | null;
+  /** Lowest speed, fixed or in a curve. */
+  minPercent: number;
+  /** Temperatures a curve can use. */
+  minTemperature: number;
+  maxTemperature: number;
+  /** How many points a curve has. */
+  minPoints: number;
+  maxPoints: number;
+  /** A curve this card accepts, to start from. */
+  curve: [number, number][];
+}
+
 export interface GpuTuning {
   tuning: Tuning;
+  /** The laptop sets this card's power itself, no limit to choose. */
+  powerByLaptop: boolean;
   gpuOffset: OffsetRange | null;
   memOffset: OffsetRange | null;
+  fans: FanLimits;
   stats: GpuStats;
 }
 
@@ -228,6 +255,19 @@ export type PerfFix =
   | "razer-cooling"
   | "game-textures";
 
+/** What a click on a fix did, or on "Fix everything" (performance_fix). */
+export interface PerfFixed {
+  /** What changed that can't be seen yet, or is left for the player to do (log back in...). */
+  notices: string[];
+  /** Fixes that didn't work, and why. The others did. */
+  failed: PerfNotFixed[];
+}
+
+export interface PerfNotFixed {
+  fix: PerfFix;
+  reason: string;
+}
+
 export interface PerfCheck {
   id: string;
   level: PerfLevel;
@@ -240,6 +280,8 @@ export interface PerfCheck {
 /** Game session measured by MangoHud (core/src/system/sessions.rs). */
 export interface GameSession {
   program: string;
+  /** The Steam game this program belongs to. Missing: not Steam's, uninstalled, or not known. */
+  game?: { appId: number; name: string } | null;
   started: string;
   minutes: number;
   /** Frame gen sits above the measurement, so the average is unknown (0). */
@@ -345,6 +387,8 @@ export interface FrameGenInfo {
   installed: boolean;
   /** lsfg-vk (Lossless Scaling) installed, so ours doesn't apply. */
   lsfg: boolean;
+  /** Images a second the screen shows, when that's too few for it. */
+  slowScreen: number | null;
   /** Last session of each game. */
   lastGames: FrameGenGame[];
 }

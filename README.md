@@ -34,27 +34,29 @@ YCbCr, full vs limited range, overscan.
 
 go-to-linux installs it on CachyOS and keeps it up to date. Otherwise, grab the
 AppImage from [last1.fun/last1-panel](https://last1.fun/last1-panel) (free, no
-account) and open it, same as SoundFence. It installs itself in your home:
+account) and open it. It installs itself in your home:
 `~/.local/bin/last1-panel`, app menu entry, the game tool, nvibrant and vkBasalt
 in `~/.local/lib/last1-panel`, and a session service that puts your settings
 back at each login and holds the tray icon.
 
-Updates are offered, never installed behind your back: once a day the service
-checks last1.fun's signed list and, if there's something newer, a notification
-offers "Update". You can also hit "Update" at the bottom of the sidebar, or run
-`~/.local/bin/last1-panel-cli update`. For the graphics card, a button installs
+Where go-to-linux set up the PC, it installs Last1 Panel's updates by itself,
+outside games. Elsewhere, the service hears about a new version as soon as it's
+on last1.fun's signed list and a notification offers "Update"; a critical fix
+(a desktop or games that don't start) installs without waiting for the click,
+never during a game. You can also hit "Update" at the bottom of the sidebar, or
+run `~/.local/bin/last1-panel-cli update`. For the graphics card, a button installs
 LACT (system service, asks your password). If the Arch package is installed
 (`/usr/bin/last1-panel`), the AppImage steps aside.
 
 ## Per-game 3D settings
 
 Every Steam game set up in Last1 Panel launches through
-`$(command -v last1-panel-cli && echo run) %command%` (launch option written by
-Last1 Panel, Steam closed). Steam hands it to `/bin/sh`, so if Last1 Panel gets
-uninstalled only `%command%` is left and the game starts as usual. On
-go-to-linux, `last1-panel-cli fix wrap-games` puts it on every installed game,
-Steam closed (exit code 3 if Steam's running: nothing gets written). The exact
-variables are listed in
+`$(last1-panel-cli run) %command%` (launch option written by Last1 Panel, Steam
+closed). Steam hands it to `/bin/sh`, so if Last1 Panel gets uninstalled, or
+broken by an update cut halfway, only `%command%` is left and the game starts as
+usual. On go-to-linux, `last1-panel-cli fix wrap-games` puts it on every
+installed game, Steam closed (exit code 3 if Steam's running: nothing gets
+written). The exact variables are listed in
 [docs/DESIGN.md](docs/DESIGN.md#3d-settings-what-the-launcher-sets).
 
 "DLSS: latest version" makes the game use another DLSS than its own. Some online
@@ -93,7 +95,8 @@ CPU in power-saving mode, Ryzen X3D not using its 3D V-Cache, GPU in the wrong
 slot (x4 instead of x16), Resizable BAR off, old driver, no NTSync, shader cache
 too small, forced low latency, RAM full, Steam compiling shaders mid-game.
 Everything software can fix has its own button, and "Fix everything" does them
-all with one password: performance mode, NTSync, 12 GB shader cache (then
+all with one password (one that fails doesn't stop the others, and you're told
+which one and why): performance mode, NTSync, 12 GB shader cache (then
 "Restart the PC"), split locks, 3D V-Cache, kernel scheduler, compressed memory
 (zram) when background apps get swapped to disk. Those are the same tweaks
 go-to-linux applies when it installs CachyOS; Last1 Panel writes them in its own
@@ -101,10 +104,12 @@ files (`/etc/…/last1-panel…`). The rest (BIOS, which slot the card is in) is
 explained. "Copy the report" gives you all of it as text, same as
 `last1-panel-cli diagnostic`.
 
-Every game launched through Last1 Panel is measured by MangoHud, hidden: FPS
-(average and 1% lows), CPU and GPU load, and what's holding the game back. The
-last 30 sessions stay in `~/.local/share/last1-panel/parties` and the page sums
-up the latest ones. If MangoHud is missing, or some games don't go through
+Games launched through Last1 Panel are measured by MangoHud, hidden: FPS
+(average and 1% lows), CPU and GPU load, and what's holding the game back. One
+in five where measuring would slow the game (NVIDIA, MangoHud before 0.8.5).
+The page shows the latest ones and what to change. It all stays on the PC, in
+`~/.local/share/last1-panel/parties`: a summary per game, the last 30. The log
+of every frame is emptied once summed up (testers' PCs keep it). If MangoHud is missing, or some games don't go through
 Last1 Panel, the page offers to fix it in one click.
 
 ## Nothing leaves your PC
@@ -138,9 +143,8 @@ Arch package: `packaging/arch/build.sh <version> <dir>` (PKGBUILD in
 `packaging/arch/`). AppImage: Debian 12 container in `packaging/appimage/`
 (commands at the top of its `build.sh`). On every commit to `main`, CI builds
 both and publishes them together on last1.fun (`tools/publish-release.sh`,
-GitHub OIDC token, no secret), like SoundFence. As long as the site doesn't
-know about Last1 Panel, that step is skipped with a warning: rerun CI by hand
-then (*Actions → CI → Run workflow*).
+with a publish token limited to Last1 Panel; last1.fun signs the version).
+Without the token, that step fails and nothing is published.
 
 The core (`core/`) doesn't depend on GTK or WebKit, so `cargo test -p
 last1-panel-core` is enough when working on the settings.

@@ -71,29 +71,87 @@ uint64_t afmf_sc_update_cadence(struct afmf_device *dev, struct afmf_swapchain *
     return ordinal;
 }
 
+/* Images per real frame the screen has room for, when its refresh rate is known: one more only
+ * once they all fit in a real frame's time, and one less when they no longer do. More than the
+ * screen shows is work for nothing, and with vertical sync it slows the game down. The
+ * frame time counted is the one the game would have without waiting on the screen: held back
+ * by vertical sync at three images, it must still come back to two when it could render faster
+ * than a third of the refresh rate. A change needs a second's worth of frames asking for it.
+ *
+ * Last1 Panel: down to one, the game's own. Vertical sync shows every image and holds the game
+ * at half the refresh rate: two are still worth it when they don't fit, until the game nearly
+ * fills the screen by itself (four fifths of it, and two again under two thirds). */
+static uint32_t images_per_frame(struct afmf_swapchain *sc, bool vsync)
+{
+    const struct afmf_config *cfg = afmf_config_get();
+    uint32_t most = sc->companions + 1u;
+    if (cfg->refresh_hz == 0)
+        return sc->shown = most;
+    if (sc->shown == 0u)
+        sc->shown = 2u;
+    if (sc->frame_ms_ema <= 0.0)
+        return sc->shown;
+    double free_ms = sc->frame_ms_ema - sc->blocked_ms_ema;
+    if (free_ms < 0.5 * sc->frame_ms_ema)
+        free_ms = 0.5 * sc->frame_ms_ema;
+    double refreshes = (double)cfg->refresh_hz * free_ms / 1e3; /* per real frame */
+    uint32_t wanted = sc->shown;
+    while (wanted < most && refreshes >= (vsync && wanted == 1u ? 1.5 : 0.97 * (double)(wanted + 1u)))
+        wanted++;
+    while (wanted > 1u && refreshes < (vsync && wanted == 2u ? 1.25 : 0.85 * (double)wanted))
+        wanted--;
+    if (wanted == sc->shown) {
+        sc->shown_votes = 0;
+        return sc->shown;
+    }
+    if (wanted != sc->shown_wanted) {
+        sc->shown_wanted = wanted;
+        sc->shown_votes = 0;
+    }
+    if (++sc->shown_votes >= AFMF_MULTIPLIER_FRAMES) {
+        AFMF_INFO("swapchain %p: x%u -> x%u (the screen shows %u images a second, the game makes %.0f)",
+                  (void *)sc->handle, sc->shown, wanted, cfg->refresh_hz, 1e3 / free_ms);
+        sc->shown = wanted;
+        sc->shown_votes = 0;
+    }
+    return sc->shown;
+}
+
 /* Whether this present gets a companion, after the governor has looked at how late the last
- * generated frame was ready and at the real frame rate. Called with job_lock held. */
-bool afmf_sc_governor_allows(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal)
+ * generated frame was ready and at the real frame rate. */
+static bool governor_allows(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal, bool vsync)
 {
     const struct afmf_config *cfg = afmf_config_get();
     double frame_ms = sc->frame_ms_ema;
+    uint32_t images = images_per_frame(sc, vsync);
     if (cfg->min_fps > 0 && frame_ms > 0.0) {
         /* Two thresholds, or a game sitting on the floor turns generation on and off with every
          * frame: doubling lightens the GPU, the rate rises, the floor clears, the companions
          * come back and it drops again. Generation returns once the rate is a tenth above the
-         * floor, and the governor's streaks restart: what they counted is from before it. */
+         * floor, and the governor's streaks restart: what they counted is from before it.
+         *
+         * Last1 Panel: a game that drops right after the companions came back drops because of
+         * them (vertical sync on a screen slower than we were told, a GPU with nothing to spare).
+         * They stay away longer each time, instead of coming and going the whole game. */
         double floor_ms = 1e3 / cfg->min_fps;
-        if (!sc->under_floor && frame_ms > floor_ms)
+        if (!sc->under_floor && frame_ms > floor_ms) {
             sc->under_floor = true;
-        else if (sc->under_floor && frame_ms < 0.9 * floor_ms) {
+            if (ordinal - sc->floor_change > AFMF_FLOOR_FRAMES)
+                sc->floor_rest = 0;
+            else
+                sc->floor_rest = sc->floor_rest == 0 ? AFMF_FLOOR_FRAMES : 4u * sc->floor_rest;
+            sc->floor_change = ordinal;
+        } else if (sc->under_floor && frame_ms < 0.9 * floor_ms &&
+                   ordinal - sc->floor_change >= sc->floor_rest) {
             sc->under_floor = false;
+            sc->floor_change = ordinal;
             sc->late_streak = sc->early_streak = 0;
         }
-        if (sc->under_floor) {
-            sc->reduced_frames++;
+        if (sc->under_floor)
             return false;
-        }
     }
+    if (images < 2u)
+        return false; /* the game fills the screen by itself */
     if (!cfg->governor || frame_ms <= 0.0)
         return true;
 
@@ -127,62 +185,21 @@ bool afmf_sc_governor_allows(struct afmf_swapchain *sc, double last_delay_ms, ui
      * frame's own ordinal decides, not the present counter, which the application's thread has
      * moved on by the frames still queued. */
     uint64_t every = sc->governor_step >= 2 ? sc->governor_step : 1;
-    if (ordinal % every != 0) {
-        sc->reduced_frames++;
-        return false;
-    }
-    return true;
+    return ordinal % every == 0;
 }
 
-/* Images per real frame the screen has room for, when its refresh rate is known: a third image
- * only once three fit in a real frame's time, and back to two when they no longer do. More than
- * the screen shows is work for nothing, and with vertical sync it slows the game down. The
- * frame time counted is the one the game would have without waiting on the screen: held back
- * by vertical sync at three images, it must still come back to two when it could render faster
- * than a third of the refresh rate. A change needs a second's worth of frames asking for it. */
-static uint32_t images_per_frame(struct afmf_swapchain *sc)
-{
-    const struct afmf_config *cfg = afmf_config_get();
-    uint32_t most = sc->companions + 1u;
-    if (cfg->refresh_hz == 0)
-        return most;
-    if (sc->shown < 2u)
-        sc->shown = 2u;
-    if (sc->frame_ms_ema <= 0.0)
-        return sc->shown;
-    double free_ms = sc->frame_ms_ema - sc->blocked_ms_ema;
-    if (free_ms < 0.5 * sc->frame_ms_ema)
-        free_ms = 0.5 * sc->frame_ms_ema;
-    double refreshes = (double)cfg->refresh_hz * free_ms / 1e3; /* per real frame */
-    uint32_t wanted = sc->shown;
-    while (wanted < most && refreshes >= 0.97 * (double)(wanted + 1u))
-        wanted++;
-    while (wanted > 2u && refreshes < 0.85 * (double)wanted)
-        wanted--;
-    if (wanted == sc->shown) {
-        sc->shown_votes = 0;
-        return sc->shown;
-    }
-    if (wanted != sc->shown_wanted) {
-        sc->shown_wanted = wanted;
-        sc->shown_votes = 0;
-    }
-    if (++sc->shown_votes >= AFMF_MULTIPLIER_FRAMES) {
-        AFMF_INFO("swapchain %p: x%u -> x%u (the screen shows %u images a second, the game makes %.0f)",
-                  (void *)sc->handle, sc->shown, wanted, cfg->refresh_hz, 1e3 / free_ms);
-        sc->shown = wanted;
-        sc->shown_votes = 0;
-    }
-    return sc->shown;
-}
-
-/* Generated frames this present asks for: what the screen has room for, or one from the
+/* Generated frames this present gets: what the screen has room for, or one from the
  * governor's first step on (two or three interpolations and their presents are what an
- * overloaded GPU can shed first). Called with job_lock held, after afmf_sc_governor_allows. */
-uint32_t afmf_sc_governor_companions(struct afmf_swapchain *sc)
+ * overloaded GPU can shed first), or none. `vsync`: every image waits its turn on the screen.
+ * Called with job_lock held. */
+uint32_t afmf_sc_companions_for(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal,
+                                bool vsync)
 {
-    uint32_t shown = images_per_frame(sc);
-    return sc->governor_step >= 1 ? 1u : shown - 1u;
+    if (!governor_allows(sc, last_delay_ms, ordinal, vsync)) {
+        sc->reduced_frames++;
+        return 0;
+    }
+    return sc->governor_step >= 1 ? 1u : sc->shown - 1u;
 }
 
 /* Acquires the spares that are missing, waiting at most `timeout` for the first of them (0 from

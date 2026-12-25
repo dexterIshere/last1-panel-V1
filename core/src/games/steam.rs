@@ -1,10 +1,9 @@
 //! Steam: installed games and launch options.
 //!
-//! Our settings go through the launch option
-//! `$(command -v last1-panel-cli && echo run) %command%` (full path to the tool
-//! when it comes from the AppImage, since it's not in PATH then), written in
-//! localconfig.vdf for every Steam account on the PC. Steam rewrites that file
-//! when it quits, so we only touch it with Steam closed.
+//! Our settings go through the launch option `$(last1-panel-cli run) %command%`
+//! (full path to the tool when it comes from the AppImage, since it's not in PATH
+//! then), written in localconfig.vdf for every Steam account on the PC. Steam
+//! rewrites that file when it quits, so we only touch it with Steam closed.
 
 use super::vdf;
 use crate::error::{CoreError, CoreResult};
@@ -20,22 +19,24 @@ const CLI: &str = "last1-panel-cli";
 const COMMAND: &str = "%command%";
 
 /// What our launch option puts in front of the game command. Steam hands it to
-/// /bin/sh, so `$(command -v last1-panel-cli && echo run)` turns into
-/// `/usr/bin/last1-panel-cli run`, or nothing at all if the tool is gone
-/// (Last1 Panel uninstalled) and the game just starts as is.
-/// Full tool path when the AppImage installed it.
+/// /bin/sh, so `$(last1-panel-cli run)` turns into what the tool answers
+/// ([`answer`]), `last1-panel-cli run`, or nothing at all if it can't answer
+/// (uninstalled, or broken by an update cut halfway) and the game just starts
+/// as is. Full tool path when the AppImage installed it.
 pub fn wrapper() -> String {
     wrapper_for(&paths::cli())
 }
 
-const GUARD: (&str, &str) = ("$(command -v ", " && echo run)");
+const GUARD: (&str, &str) = ("$(", " run)");
+/// Before, only checked the tool was there: a broken one kept every game from starting.
+const OLD_GUARD: (&str, &str) = ("$(command -v ", " && echo run)");
 
 fn wrapper_for(cli: &Path) -> String {
     if cli == Path::new(paths::SYSTEM_CLI) {
         return format!("{}{CLI}{}", GUARD.0, GUARD.1);
     }
     let text = cli.to_string_lossy();
-    if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) {
+    if plain(&text) {
         format!("{}{text}{}", GUARD.0, GUARD.1)
     } else {
         // the shell would split a path with a space coming out of $(...), so
@@ -44,23 +45,36 @@ fn wrapper_for(cli: &Path) -> String {
     }
 }
 
+/// Nothing the shell would split or expand.
+fn plain(path: &str) -> bool {
+    path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+}
+
+/// What `last1-panel-cli run` answers to the launch option: itself, the way the
+/// option called it.
+pub fn answer(called_as: &str) -> Option<String> {
+    plain(called_as).then(|| format!("{called_as} run"))
+}
+
 /// Where our tool sits in the options (start and end, "run" included),
-/// whatever its path: `$(command -v last1-panel-cli && echo run)`,
-/// `$(command -v /path/last1-panel-cli && echo run)`, and the older forms
+/// whatever its path: `$(last1-panel-cli run)`, `$(/path/last1-panel-cli run)`,
+/// and the older forms `$(command -v last1-panel-cli && echo run)`,
 /// `last1-panel-cli run`, `/path/last1-panel-cli run` or
 /// `'/path with space/last1-panel-cli' run`.
 fn wrapper_span(options: &str) -> Option<(usize, usize)> {
     let ends_word = |tail: &str| tail.is_empty() || tail.starts_with(char::is_whitespace);
-    for (start, _) in options.match_indices(GUARD.0) {
-        let after = &options[start + GUARD.0.len()..];
-        let Some(length) = after.find(GUARD.1) else { continue };
-        let tool = &after[..length];
-        let end = start + GUARD.0.len() + length + GUARD.1.len();
-        if (tool == CLI || tool.ends_with(&format!("/{CLI}")))
-            && !tool.contains(char::is_whitespace)
-            && ends_word(&options[end..])
-        {
-            return Some((start, end));
+    for guard in [GUARD, OLD_GUARD] {
+        for (start, _) in options.match_indices(guard.0) {
+            let after = &options[start + guard.0.len()..];
+            let Some(length) = after.find(guard.1) else { continue };
+            let tool = &after[..length];
+            let end = start + guard.0.len() + length + guard.1.len();
+            if (tool == CLI || tool.ends_with(&format!("/{CLI}")))
+                && !tool.contains(char::is_whitespace)
+                && ends_word(&options[end..])
+            {
+                return Some((start, end));
+            }
         }
     }
 
@@ -204,18 +218,26 @@ pub fn local_configs(root: &Path) -> Vec<PathBuf> {
 
 const APPS_PATH: [&str; 5] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"];
 
-/// Launch options of each game, per account (same order as [`local_configs`],
+/// Every account's settings. One whose file is damaged (power cut) is left out, the others
+/// don't have to wait for it.
+fn accounts(root: &Path) -> Vec<(PathBuf, vdf::Block)> {
+    let read = |path: PathBuf| {
+        let file = vdf::parse(&fs::read_to_string(&path).ok()?).ok()?;
+        Some((path, file))
+    };
+    local_configs(root).into_iter().filter_map(read).collect()
+}
+
+/// Launch options of each game, per account (same order as [`accounts`],
 /// empty if the account has none).
 fn launch_options(root: &Path) -> BTreeMap<u32, Vec<String>> {
     let mut found: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let configs = local_configs(root);
-    for (index, path) in configs.iter().enumerate() {
-        let Ok(text) = fs::read_to_string(path) else { continue };
-        let Ok(file) = vdf::parse(&text) else { continue };
+    let accounts = accounts(root);
+    for (index, (_, file)) in accounts.iter().enumerate() {
         let Some(apps) = file.path(&APPS_PATH) else { continue };
         for (key, value) in &apps.entries {
             let (Ok(app_id), vdf::Value::Block(app)) = (key.parse::<u32>(), value) else { continue };
-            let slot = found.entry(app_id).or_insert_with(|| vec![String::new(); configs.len()]);
+            let slot = found.entry(app_id).or_insert_with(|| vec![String::new(); accounts.len()]);
             slot[index] = app.text("LaunchOptions").unwrap_or_default().to_string();
         }
     }
@@ -275,17 +297,6 @@ pub fn is_running(proc_dir: &Path) -> bool {
     entries.flatten().any(|entry| {
         entry.file_name().to_str().is_some_and(|name| name.chars().all(|c| c.is_ascii_digit()))
             && fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim() == "steam")
-    })
-}
-
-/// Is a Steam game running? (its "reaper SteamLaunch"). Closing Steam would
-/// kill it too.
-pub fn game_running(proc_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(proc_dir) else { return false };
-    entries.flatten().any(|entry| {
-        entry.file_name().to_str().is_some_and(|name| name.chars().all(|c| c.is_ascii_digit()))
-            && fs::read(entry.path().join("cmdline"))
-                .is_ok_and(|cmdline| cmdline.split(|&b| b == 0).any(|arg| arg == b"SteamLaunch"))
     })
 }
 
@@ -398,8 +409,7 @@ fn unreal_config(root: &Path, program: &str) -> Option<PathBuf> {
 /// account on the PC). Never played: left out.
 pub fn recently_played(root: &Path) -> Vec<Game> {
     let mut last: BTreeMap<u32, u64> = BTreeMap::new();
-    for path in local_configs(root) {
-        let Some(file) = fs::read_to_string(&path).ok().and_then(|text| vdf::parse(&text).ok()) else { continue };
+    for (_, file) in accounts(root) {
         let Some(apps) = file.path(&APPS_PATH) else { continue };
         for (key, value) in &apps.entries {
             let (Ok(app_id), vdf::Value::Block(app)) = (key.parse::<u32>(), value) else { continue };
@@ -440,14 +450,19 @@ pub fn set_wrapped(root: &Path, proc_dir: &Path, app_ids: &[u32], wrapped: bool)
         )));
     }
 
-    let configs = local_configs(root);
-    let mut changed = 0;
-    for path in configs {
-        let text = fs::read_to_string(&path)?;
-        let mut file =
-            vdf::parse(&text).map_err(|error| CoreError::Unreadable("localconfig.vdf".into(), error.to_string()))?;
+    let accounts = accounts(root);
+    if accounts.is_empty() {
+        return Err(CoreError::message(t(
+            "Les réglages de Steam sont illisibles : ouvrez Steam, connectez-vous, quittez-le (menu Steam > Quitter), puis réessayez.",
+            "Steam's settings can't be read: open Steam, sign in, quit it (Steam menu > Exit), then try again.",
+        )));
+    }
+
+    let mut total = 0;
+    let mut failed = None;
+    for (path, mut file) in accounts {
         let apps = file.path_mut(&APPS_PATH);
-        let before = changed;
+        let mut changed = 0;
         for app_id in app_ids {
             let app = apps.block_mut(&app_id.to_string());
             let current = app.text("LaunchOptions").unwrap_or_default().to_string();
@@ -458,11 +473,18 @@ pub fn set_wrapped(root: &Path, proc_dir: &Path, app_ids: &[u32], wrapped: bool)
             }
         }
         // nothing changed for this account: leave the file alone
-        if changed > before {
-            write_atomic(&path, &vdf::serialize(&file))?;
+        if changed == 0 {
+            continue;
+        }
+        match write_atomic(&path, &vdf::serialize(&file)) {
+            Ok(()) => total += changed,
+            Err(error) => failed = Some(error),
         }
     }
-    Ok(changed)
+    match failed {
+        Some(error) if total == 0 => Err(error),
+        _ => Ok(total),
+    }
 }
 
 /// Writes next to it then renames, so never a half written file, even on a
@@ -588,9 +610,9 @@ mod tests {
     #[test]
     fn wrap_keeps_existing_options() {
         let package = wrapper_for(Path::new(paths::SYSTEM_CLI));
-        assert_eq!(package, "$(command -v last1-panel-cli && echo run)");
+        assert_eq!(package, "$(last1-panel-cli run)");
         let wrap = |options: &str| wrap_with(options, &package);
-        let tool = "$(command -v last1-panel-cli && echo run) %command%";
+        let tool = "$(last1-panel-cli run) %command%";
         assert_eq!(wrap(""), tool);
         assert_eq!(wrap("PROTON_LOG=1 %command% -dx12"), format!("PROTON_LOG=1 {tool} -dx12"));
         assert_eq!(wrap("-novid -high"), format!("{tool} -novid -high"));
@@ -603,16 +625,20 @@ mod tests {
         assert_eq!(unwrap(&wrap(r#"%command% -name "a  b""#)), r#"%command% -name "a  b""#);
         // another tool with the same ending isn't ours
         assert!(!is_wrapped("my-last1-panel-cli run %command%"));
+        assert!(!is_wrapped("$(my-last1-panel-cli run) %command%"));
         assert!(!is_wrapped("$(command -v my-last1-panel-cli && echo run) %command%"));
-        // old form (no fallback): recognized and replaced
-        assert!(is_wrapped("PROTON_LOG=1 last1-panel-cli run %command% -dx12"));
-        assert_eq!(wrap("PROTON_LOG=1 last1-panel-cli run %command% -dx12"), format!("PROTON_LOG=1 {tool} -dx12"));
+        // older forms (no fallback, or none for a broken tool): recognized and replaced
+        for old in ["last1-panel-cli run", "$(command -v last1-panel-cli && echo run)"] {
+            let options = format!("PROTON_LOG=1 {old} %command% -dx12");
+            assert!(is_wrapped(&options), "{old}");
+            assert_eq!(wrap(&options), format!("PROTON_LOG=1 {tool} -dx12"));
+        }
     }
 
     #[test]
     fn appimage_tool_is_called_by_its_full_path() {
         let appimage = wrapper_for(Path::new("/home/player/.local/lib/last1-panel/last1-panel-cli"));
-        assert_eq!(appimage, "$(command -v /home/player/.local/lib/last1-panel/last1-panel-cli && echo run)");
+        assert_eq!(appimage, "$(/home/player/.local/lib/last1-panel/last1-panel-cli run)");
         let options = wrap_with("PROTON_LOG=1 %command% -dx12", &appimage);
         assert_eq!(options, format!("PROTON_LOG=1 {appimage} %command% -dx12"));
         assert!(is_wrapped(&options));
@@ -633,20 +659,31 @@ mod tests {
 
     #[test]
     fn game_starts_even_without_the_tool() {
-        // what /bin/sh does with Steam's option, tool there then gone
+        // what /bin/sh does with Steam's option, whatever state the tool is in
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let options = format!("FOO=1 {} echo jeu -dx12", wrapper_for(&bin.join(CLI)));
-        let shell = |options: &str| {
-            let output = std::process::Command::new("/bin/sh").args(["-c", options]).output().unwrap();
+        let shell = || {
+            let output = std::process::Command::new("/bin/sh").args(["-c", &options]).output().unwrap();
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
-        assert_eq!(shell(&options), "jeu -dx12");
-        let tool = bin.join(CLI);
-        fs::write(&tool, "#!/bin/sh\necho \"outil $* FOO=$FOO\"\n").unwrap();
-        fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert_eq!(shell(&options), "outil run echo jeu -dx12 FOO=1");
+        let tool = |content: &[u8]| {
+            fs::write(bin.join(CLI), content).unwrap();
+            fs::set_permissions(bin.join(CLI), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        assert_eq!(shell(), "jeu -dx12");
+        // update cut halfway (empty file, half a program), library missing
+        for broken in [&b""[..], b"\x7fELF\x02\x01\x01", b"#!/bin/sh\necho 'cannot open shared object' >&2; exit 127\n"]
+        {
+            tool(broken);
+            assert_eq!(shell(), "jeu -dx12");
+        }
+        let answer = answer(&bin.join(CLI).to_string_lossy()).unwrap();
+        tool(format!("#!/bin/sh\n[ $# = 1 ] && echo '{answer}' || echo \"outil $* FOO=$FOO\"\n").as_bytes());
+        assert_eq!(shell(), "outil run echo jeu -dx12 FOO=1");
+        // a path the shell would split: no answer, the game starts as is
+        assert_eq!(super::answer("/home/N l/last1-panel-cli"), None);
     }
 
     #[test]
@@ -695,6 +732,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_account_does_not_hold_back_the_others() {
+        let home = steam();
+        let root = find_root(home.path()).unwrap();
+        let proc_dir = proc_without_steam();
+        let [first, second] =
+            ["12345678", "87654321"].map(|id| root.join(format!("userdata/{id}/config/localconfig.vdf")));
+        // left by a power cut: half a file, the next account is fine
+        fs::write(&first, "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Val").unwrap();
+        assert_eq!(set_wrapped(&root, proc_dir.path(), &[1091500, 570], true).unwrap(), 2);
+        assert!(installed_games(&root).iter().find(|game| game.app_id == 570).unwrap().wrapped);
+        assert!(fs::read_to_string(&first).unwrap().ends_with("Val"), "Steam's own file, left alone");
+
+        fs::write(&second, [0; 64]).unwrap();
+        let error = set_wrapped(&root, proc_dir.path(), &[570], true).unwrap_err().to_string();
+        assert!(error.contains("ouvrez Steam"), "{error}");
+    }
+
+    #[test]
     fn reads_the_default_proton() {
         let home = steam();
         let root = find_root(home.path()).unwrap();
@@ -722,15 +777,6 @@ mod tests {
         assert!(is_running(proc_dir.path()));
         assert!(set_wrapped(&root, proc_dir.path(), &[570], true).is_err());
         assert!(!wait_closed(proc_dir.path(), Duration::ZERO));
-        // Steam open, no game: fine to close it
-        assert!(!game_running(proc_dir.path()));
-        fs::create_dir_all(proc_dir.path().join("4300")).unwrap();
-        fs::write(
-            proc_dir.path().join("4300/cmdline"),
-            b"/home/j/.local/share/Steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=570\0--\0dota2\0",
-        )
-        .unwrap();
-        assert!(game_running(proc_dir.path()));
         fs::remove_dir_all(proc_dir.path().join("4242")).unwrap();
         assert!(wait_closed(proc_dir.path(), Duration::ZERO));
         assert!(!installed_games(&root).iter().any(|game| game.wrapped));

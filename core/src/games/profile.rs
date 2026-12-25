@@ -20,7 +20,8 @@ pub struct GameProfile {
     /// Our own frame generation (testers, layer installed).
     /// None: off. Never stacked with another frame generator.
     pub frame_generation: Option<bool>,
-    /// HDR in game (screen in HDR mode).
+    /// HDR in game: on, else automatic (when the screen is in HDR). `false`: automatic for
+    /// one game, over "On" for all of them.
     pub hdr: Option<bool>,
     /// Performance overlay (MangoHud).
     pub overlay: Option<bool>,

@@ -10,12 +10,26 @@
   import GpuTuning from "$lib/sections/Gpu.svelte";
   import Performance from "$lib/sections/Performance.svelte";
   import ShaderBanner from "$lib/components/ShaderBanner.svelte";
-  import { t } from "$lib/i18n.svelte";
+  import { i18n, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
   import { isTauri } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
 
+  const PAGES = { games: Games, perf: Performance, clips: Clips, colors: Colors, display: Display, mouse: Mouse, gpu: GpuTuning };
+
   let ready = $state(false);
+  let main: HTMLElement;
+  const Page = $derived(PAGES[app.section]);
+
+  $effect(() => {
+    document.documentElement.lang = i18n.lang;
+  });
+
+  // another page starts from its top
+  $effect(() => {
+    void app.section;
+    main.scrollTop = 0;
+  });
 
   onMount(async () => {
     // outside Tauri, `vite dev` runs on a fake PC so the UI can be worked on
@@ -31,40 +45,25 @@
 
 <div class="app">
   <Sidebar />
-  <main class="main">
-    {#if app.error}
-      <Callout kind="danger" title={t("Last1 Panel n'a pas pu lire ce PC", "Last1 Panel couldn't read this PC")}>{app.error}</Callout>
-    {/if}
-    {#if ready}
-      <NewsBanner />
-      <ShaderBanner />
-    {/if}
-    <svelte:boundary>
-      {#if ready}
-        {#if app.section === "colors"}
-          <Colors />
-        {:else if app.section === "display"}
-          <Display />
-        {:else if app.section === "mouse"}
-          <Mouse />
-        {:else if app.section === "gpu"}
-          <GpuTuning />
-        {:else if app.section === "clips"}
-          <Clips />
-        {:else if app.section === "perf"}
-          <Performance />
-        {:else}
-          <Games />
-        {/if}
+  <main bind:this={main}>
+    <div class="page">
+      {#if app.error}
+        <Callout kind="danger" title={t("Last1 Panel n'a pas pu lire ce PC", "Last1 Panel couldn't read this PC")}>{app.error}</Callout>
       {/if}
-      {#snippet failed(error, reset)}
-        <section class="crash" role="alert">
-          <h2>{t("Cette page n'a pas pu s'afficher", "This page couldn't be displayed")}</h2>
-          <p class="muted">{error instanceof Error ? error.message : String(error)}</p>
-          <button class="btn btn--primary" onclick={reset}>{t("Réessayer", "Try again")}</button>
-        </section>
-      {/snippet}
-    </svelte:boundary>
+      {#if ready}
+        <NewsBanner />
+        <ShaderBanner />
+        <svelte:boundary>
+          {#key app.section}<Page />{/key}
+          {#snippet failed(error, reset)}
+            <Callout kind="danger" title={t("Cette page n'a pas pu s'afficher", "This page couldn't be displayed")}>
+              {error instanceof Error ? error.message : String(error)}
+              {#snippet actions()}<button class="btn btn--primary" onclick={reset}>{t("Réessayer", "Try again")}</button>{/snippet}
+            </Callout>
+          {/snippet}
+        </svelte:boundary>
+      {/if}
+    </div>
   </main>
 </div>
 
@@ -74,19 +73,21 @@
     height: 100vh;
   }
 
-  .main {
-    display: grid;
+  main {
     flex: 1;
-    align-content: start;
-    gap: var(--space-5);
     min-width: 0;
-    padding: var(--space-6) var(--space-6) var(--space-7);
-    overflow-y: auto;
+    /* always its room, or the page jumps sideways when it starts to scroll */
+    overflow-y: scroll;
   }
 
-  .crash {
-    display: grid;
-    justify-items: start;
-    gap: var(--space-3);
+  /* same margins and width as the go-to-linux window (go-to-linux.qml, Page) */
+  .page {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+    max-width: 75rem;
+    min-height: 100%;
+    margin: 0 auto;
+    padding: 2.5rem calc(2.5rem - var(--scrollbar)) 1.5rem 2.5rem;
   }
 </style>

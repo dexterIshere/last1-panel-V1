@@ -3,10 +3,12 @@
 //! fps (average, 1% low), cpu and gpu load, and what's holding the game back. That's how
 //! we see why a game drops frames on players' PCs.
 
+use crate::games::steam::Game;
 use crate::system::game_context::{self, GameContext};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +65,37 @@ pub struct GameSession {
     /// in the graph too), 1% low from real frames only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated_frames: bool,
+    /// Steam game it was (`name_games`), for the window only: neither in the saved summary nor
+    /// in what a tester's PC sends.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub game: Option<PlayedGame>,
+}
+
+/// Game behind a program: MangoHud says `PioneerGame.exe`, the player knows ARC Raiders.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayedGame {
+    pub app_id: u32,
+    pub name: String,
+}
+
+/// Names each match's game, from the Steam id the service read in the game itself. A match it
+/// didn't see gets the id its program always had. Unknown or uninstalled: left alone, the
+/// program's name is all there is.
+pub fn name_games(sessions: &mut [GameSession], installed: &[Game]) {
+    let id = |s: &GameSession| s.context.as_ref().and_then(|c| c.steam_app_id);
+    let mut ids: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for session in sessions.iter() {
+        ids.entry(session.program.clone()).or_default().extend(id(session));
+    }
+    for session in sessions {
+        // "Game.exe" of two different games says nothing
+        let usual = ids.get(&session.program).filter(|ids| ids.len() == 1).and_then(|ids| ids.first().copied());
+        session.game = id(session)
+            .or(usual)
+            .and_then(|id| installed.iter().find(|game| game.app_id == id))
+            .map(|game| PlayedGame { app_id: game.app_id, name: game.name.clone() });
+    }
 }
 
 /// One moment of the match, averaged over a slice of the log.
@@ -204,10 +237,11 @@ fn add_swap_in(timeline: &mut [Point], minutes: f64, counter: &[(f64, u64)]) {
     }
 }
 
-/// The last `count` matches of at least a minute, newest first.
-pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<_> = entries
+/// MangoHud's logs, one per match, newest first.
+fn logs(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
@@ -218,6 +252,11 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
     // names end with the date, so sorting on that is enough
     files.sort_by_key(|path| std::cmp::Reverse(date_of(path).unwrap_or_default()));
     files
+}
+
+/// The last `count` matches of at least a minute, newest first.
+pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
+    logs(dir)
         .iter()
         .filter_map(|path| {
             let mut session = summary(path)?;
@@ -251,28 +290,61 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
 /// every frame, about 100 MB per hour at 250 fps, not something to reread every time the
 /// panel opens. A log newer than its summary (match in progress) gets reread.
 fn summary(path: &Path) -> Option<GameSession> {
-    let cache = path.with_extension("session.json");
-    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let (Some(log), Some(saved)) = (modified(path), modified(&cache))
-        && saved >= log
-        && let Some(saved) =
-            fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        && let Some(limit) = saved.get("limit").and_then(|l| l.as_str()).map(limit_of)
-        && let Ok(mut session) = serde_json::from_value::<GameSession>(saved)
-    {
-        session.limit = limit;
+    if let Some(session) = saved(path) {
         return Some(session);
     }
-
     let name = path.file_stem()?.to_string_lossy().into_owned();
     let session = summarize(&name, &fs::read_to_string(path).ok()?)?;
-
-    // match over for a minute (log stopped moving): keep the summary
-    let idle = modified(path).and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60);
-    if idle && let Ok(text) = serde_json::to_string(&session) {
-        let _ = fs::write(&cache, text);
+    if over(path) {
+        save(path, &session);
     }
     Some(session)
+}
+
+fn saved(log: &Path) -> Option<GameSession> {
+    let cache = log.with_extension("session.json");
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if modified(&cache)? < modified(log)? {
+        return None;
+    }
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cache).ok()?).ok()?;
+    let limit = limit_of(saved.get("limit")?.as_str()?);
+    Some(GameSession { limit, ..serde_json::from_value(saved).ok()? })
+}
+
+fn save(log: &Path, session: &GameSession) {
+    if let Ok(text) = serde_json::to_string(session) {
+        let _ = fs::write(log.with_extension("session.json"), text);
+    }
+}
+
+/// Match over for a minute: its log stopped moving.
+fn over(log: &Path) -> bool {
+    fs::metadata(log)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age.as_secs() >= 60)
+}
+
+/// Sums up one finished match and empties its log: every frame of it, 2 GB for all of them,
+/// and nothing reads it afterwards. The empty file keeps its date, the match goes by it.
+/// `false` when there's nothing left to do, or the disk won't have it. Not on testers' PCs,
+/// which keep the logs to look into.
+pub fn empty_one_log(dir: &Path) -> bool {
+    let full = |log: &&PathBuf| over(log) && fs::metadata(log).is_ok_and(|m| m.len() > 0);
+    let logs = logs(dir);
+    let Some(log) = logs.iter().find(full) else { return false };
+    let session = summary(log);
+    let emptied = fs::metadata(log).and_then(|m| m.modified()).and_then(|at| {
+        let file = fs::File::options().write(true).truncate(true).open(log)?;
+        file.set_modified(at)
+    });
+    // disk full before, room now
+    if let Some(session) = session.filter(|_| saved(log).is_none()) {
+        save(log, &session);
+    }
+    emptied.is_ok()
 }
 
 fn limit_of(limit: &str) -> &'static str {
@@ -291,19 +363,8 @@ const LOGS_BUDGET: u64 = 2 << 30;
 /// Keeps the last `keep` logs (and their summaries) within budget. MangoHud writes one per
 /// match, one frame per line.
 pub fn prune(dir: &Path, keep: usize) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut logs: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "csv")
-                && !path.file_name().is_some_and(|n| n.to_string_lossy().ends_with("_summary.csv"))
-        })
-        .collect();
-    logs.sort_by_key(|path| std::cmp::Reverse(date_of(path).unwrap_or_default()));
-
     let mut used = 0u64;
-    for (i, old) in logs.iter().enumerate() {
+    for (i, old) in logs(dir).iter().enumerate() {
         used += fs::metadata(old).map(|m| m.len()).unwrap_or(0);
         if i == 0 || (i < keep && used <= LOGS_BUDGET) {
             continue;
@@ -563,6 +624,7 @@ pub fn summarize(name: &str, text: &str) -> Option<GameSession> {
         cpu_mhz: mean(&cpu_mhz).round(),
         cpu_power: round(mean(&used.iter().filter_map(|row| row.cpu_power).collect::<Vec<f64>>())),
         context: None,
+        game: None,
         details: Vec::new(),
         timeline: timeline(
             &rows,
@@ -597,6 +659,33 @@ mod tests {
             ));
         }
         text
+    }
+
+    #[test]
+    fn a_finished_match_is_kept_without_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (0..200).map(|i| (100.0, 10.0, 45.0, 98.0, (i + 1) * 1_200_000_000)).collect();
+        let write = |day: u32, age: u64| {
+            let path = dir.path().join(format!("ARC.exe_2026-12-{day}_21-04-33.csv"));
+            fs::write(&path, log(&rows)).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            (path, at)
+        };
+        let (old, _) = write(23, 90_000);
+        let (finished, at) = write(24, 3_600);
+        let (playing, _) = write(25, 5);
+        let before = recent(dir.path(), 10);
+        assert_eq!(before.len(), 3);
+
+        assert!(empty_one_log(dir.path()) && empty_one_log(dir.path()));
+        assert!(!empty_one_log(dir.path()), "the match in progress keeps its log");
+        let size = |path: &Path| fs::metadata(path).unwrap().len();
+        assert_eq!((size(&old), size(&finished)), (0, 0));
+        assert!(size(&playing) > 0);
+        assert_eq!(recent(dir.path(), 10), before, "the page shows the same matches");
+        // dates still say when the last match was
+        assert_eq!(fs::metadata(&finished).unwrap().modified().unwrap(), at);
     }
 
     #[test]
@@ -916,5 +1005,41 @@ mod tests {
         fs::write(&path, log(&rows)).unwrap();
         assert_eq!(recent(dir.path(), 5).len(), 1);
         assert!(!path.with_extension("session.json").exists());
+    }
+
+    #[test]
+    fn matches_get_the_name_of_their_game() {
+        let game = |app_id, name: &str| Game {
+            app_id,
+            name: name.into(),
+            install_dir: PathBuf::new(),
+            launch_options: String::new(),
+            wrapped: true,
+        };
+        let installed = [game(1808500, "ARC Raiders"), game(7, "Sept"), game(8, "Huit")];
+        let played = |program: &str, steam_app_id: Option<u32>| GameSession {
+            program: program.into(),
+            context: Some(GameContext { steam_app_id, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut sessions = [
+            played("PioneerGame.exe", Some(1808500)),
+            // the service wasn't there: same program, same game
+            GameSession { program: "PioneerGame.exe".into(), ..Default::default() },
+            // two games whose program has the same name
+            played("Game.exe", Some(7)),
+            played("Game.exe", Some(8)),
+            played("Game.exe", None),
+            // uninstalled, and one that isn't Steam's
+            played("Parti.exe", Some(99)),
+            played("Launcher.exe", None),
+        ];
+        name_games(&mut sessions, &installed);
+        let names: Vec<_> = sessions.iter().map(|s| s.game.as_ref().map(|g| g.name.as_str())).collect();
+        assert_eq!(names, [Some("ARC Raiders"), Some("ARC Raiders"), Some("Sept"), Some("Huit"), None, None, None]);
+        // the window reads `game: { appId, name }`; without a name nothing is added to what's sent
+        let json = |s: &GameSession| serde_json::to_string(s).unwrap();
+        assert!(json(&sessions[0]).contains(r#""game":{"appId":1808500,"name":"ARC Raiders"}"#));
+        assert!(!json(&sessions[6]).contains("\"game\""));
     }
 }

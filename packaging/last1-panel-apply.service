@@ -7,6 +7,9 @@ Description=Last1 Panel: screen vibrance and colors
 [Service]
 Type=simple
 ExecStart=/usr/bin/last1-panel-cli watch
+# Stopped in the middle of a game ("Quit", logout, crash): cpu limit, fans and
+# apps' cpu share back to what they were
+ExecStopPost=-/usr/bin/last1-panel-cli give-back
 Restart=on-failure
 RestartSec=10
 

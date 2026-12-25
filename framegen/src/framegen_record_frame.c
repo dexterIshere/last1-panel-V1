@@ -1,7 +1,7 @@
 /* Frame generation: one frame into the primary command buffer. The fixed part (the flow) is
  * recorded once into a secondary command buffer per (slot, parity, companion)
  * and executed from here, which keeps only what changes per frame: the copies from and to the
- * swapchain images, and the dump. */
+ * swapchain images. */
 
 #include "framegen_internal.h"
 
@@ -48,56 +48,6 @@ static void execute_flow(struct afmf_device *dev, struct afmf_framegen *fg, VkCo
         fg->query_count[slot] = before + sec->stage_count;
     }
     dev->fns.cmd_execute_commands(cmd, 1, &sec->cmd);
-}
-
-/* The generated frame, the flow and the luma into the readback buffer, in the order
- * afmf_framegen_dump_write reads them back. */
-static void record_dump(struct afmf_device *dev, struct afmf_framegen *fg, VkCommandBuffer cmd,
-                        uint32_t p, VkImage target)
-{
-    uint32_t out_w = fg->extent.width, out_h = fg->extent.height;
-    VkBufferImageCopy regions[2] = {
-        {
-            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .imageExtent = {out_w, out_h, 1},
-        },
-        {
-            .bufferOffset = (VkDeviceSize)out_w * out_h * 4u,
-            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .imageExtent = {fg->flow_size[0].width, fg->flow_size[0].height, 1},
-        },
-    };
-    VkDeviceSize flow_bytes = (VkDeviceSize)fg->flow_size[0].width * fg->flow_size[0].height * 4u;
-    VkBufferImageCopy raw_region = regions[1];
-    raw_region.bufferOffset += flow_bytes;
-    VkBufferImageCopy scd_region = {
-        .bufferOffset = (VkDeviceSize)out_w * out_h * 4u + 2u * flow_bytes,
-        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageExtent = {AFMF_SCD_SLOTS, 1, 1},
-    };
-    VkBufferImageCopy luma_region = {
-        .bufferOffset = scd_region.bufferOffset + AFMF_SCD_SLOTS * 4u,
-        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageExtent = {fg->luma_size[0].width, fg->luma_size[0].height, 1},
-    };
-    VkBufferImageCopy luma_prev_region = luma_region;
-    luma_prev_region.bufferOffset += (VkDeviceSize)fg->luma_size[0].width * fg->luma_size[0].height;
-    if (fg->direct)
-        afmf_sync(dev, cmd); /* the copy reads what the dispatch just wrote */
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->direct ? target : fg->output.image,
-                                      VK_IMAGE_LAYOUT_GENERAL, fg->dump_buffer, 1, &regions[0]);
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->flow_out.image, VK_IMAGE_LAYOUT_GENERAL,
-                                      fg->dump_buffer, 1, &regions[1]);
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->flow[afmf_flow_parity_a(p, 0)][0].image,
-                                      VK_IMAGE_LAYOUT_GENERAL, fg->dump_buffer, 1, &raw_region);
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->scd_output.image, VK_IMAGE_LAYOUT_GENERAL,
-                                      fg->dump_buffer, 1, &scd_region);
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->luma[p][0].image, VK_IMAGE_LAYOUT_GENERAL,
-                                      fg->dump_buffer, 1, &luma_region);
-    dev->fns.cmd_copy_image_to_buffer(cmd, fg->luma[1u - p][0].image, VK_IMAGE_LAYOUT_GENERAL,
-                                      fg->dump_buffer, 1, &luma_prev_region);
-    fg->dump_recorded = true;
-    fg->dump_frame = fg->frame_index;
 }
 
 void afmf_framegen_record(struct afmf_device *dev, struct afmf_framegen *fg, VkCommandBuffer cmd,
@@ -191,8 +141,6 @@ void afmf_framegen_record(struct afmf_device *dev, struct afmf_framegen *fg, VkC
             if (k + 1u < target_count)
                 afmf_sync(dev, cmd); /* the next frame overwrites what the copy reads */
         }
-        if (k == 0 && afmf_framegen_dump_pending(fg))
-            record_dump(dev, fg, cmd, p, targets[0]);
     }
 
     fg->frame_index++;

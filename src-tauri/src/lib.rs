@@ -3,12 +3,14 @@
 
 mod commands;
 mod install;
+mod pictures;
 
 use install::{Layout, Outcome};
 use last1_panel_core::exec::{Exec, SystemExec};
 use last1_panel_core::i18n::t;
 use last1_panel_core::panel::Panel;
 use last1_panel_core::system::gpu::{self, SysPaths, Vendor};
+use last1_panel_core::update::RELEASE;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,6 +26,12 @@ pub fn run() {
     }
     if install::running_appimage().is_some() && Path::new(install::SYSTEM_BINARY).is_file() {
         hand_over_to_package();
+    }
+    if let (Some((appimage, _)), Some(layout)) = (install::running_appimage(), Layout::for_user())
+        && install::outdated(&appimage, &layout, RELEASE)
+    {
+        let error = open_instead(&layout.binary);
+        eprintln!("Last1 Panel: {}: {error}", layout.binary.display());
     }
 
     // WebKitGTK shows a blank window on NVIDIA + Wayland when it shares
@@ -53,6 +61,8 @@ pub fn run() {
             commands::set_language,
             commands::outputs,
             commands::apply_outputs,
+            commands::try_outputs,
+            commands::confirm_outputs,
             commands::color_state,
             commands::set_color,
             commands::set_vibrance,
@@ -63,6 +73,8 @@ pub fn run() {
             commands::gpu_confirm,
             commands::enable_lact,
             commands::games,
+            pictures::game_cover,
+            pictures::clip_picture,
             commands::save_game_settings,
             commands::set_wrapped,
             commands::color_profiles,
@@ -111,12 +123,18 @@ fn hand_over_to_package() -> ! {
         }
     }
 
-    let mut command = std::process::Command::new(install::SYSTEM_BINARY);
-    command.args(std::env::args_os().skip(1));
-    last1_panel_core::exec::without_appimage_env(&mut command);
-    let error = command.exec();
+    let error = open_instead(Path::new(install::SYSTEM_BINARY));
     eprintln!("Last1 Panel: {} not found: {error}", install::SYSTEM_BINARY);
     std::process::exit(1);
+}
+
+/// Turns into the Last1 Panel installed there, without this AppImage's env. Only comes
+/// back if it can't start.
+fn open_instead(program: &Path) -> std::io::Error {
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    last1_panel_core::exec::without_appimage_env(&mut command);
+    command.exec()
 }
 
 /// Installs or updates the AppImage for the user (menu entry, game wrapper,
@@ -125,8 +143,11 @@ fn integrate_appimage() {
     let (Some((appimage, appdir)), Some(layout)) = (install::running_appimage(), Layout::for_user()) else {
         return;
     };
+    if install::outdated(&appimage, &layout, RELEASE) {
+        return;
+    }
     let spawned = std::thread::Builder::new().name("last1-panel-install".into()).spawn(move || {
-        match install::integrate(&appimage, &appdir, &layout) {
+        match install::integrate(&appimage, &appdir, &layout, RELEASE) {
             Ok(report) => {
                 if report.restart_service {
                     restart_service();
@@ -154,7 +175,7 @@ fn integrate_only() -> i32 {
         eprintln!("Last1 Panel: --integrate only works from the AppImage");
         return 2;
     };
-    match install::integrate(&appimage, &appdir, &layout) {
+    match install::integrate(&appimage, &appdir, &layout, RELEASE) {
         Ok(report) => {
             if report.restart_service {
                 systemctl(&["daemon-reload"]);

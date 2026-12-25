@@ -10,6 +10,7 @@
 //! match and the game gets a weight that keeps at least its old share against
 //! unknown programs (a game is eight threads or more).
 
+use crate::games::running;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,22 +19,12 @@ pub const BACKGROUND_WEIGHT: u64 = 20;
 /// Weight of the game's group during a match.
 pub const GAME_WEIGHT: u64 = 1000;
 
-/// The game's group: the one of the process Steam launched (`SteamLaunch` in its cmdline).
+/// The game's group: the one Steam gives each game, or the app a Windows game runs in
+/// (Heroic, Lutris…).
 pub fn game_group(proc_dir: &Path, mount: &Path) -> Option<PathBuf> {
-    for entry in fs::read_dir(proc_dir).ok()?.flatten() {
-        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let launched = fs::read(entry.path().join("cmdline"))
-            .is_ok_and(|cmdline| cmdline.split(|&b| b == 0).any(|arg| arg == b"SteamLaunch"));
-        if !launched {
-            continue;
-        }
-        let cgroup = fs::read_to_string(entry.path().join("cgroup")).ok()?;
-        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
-        return Some(mount.join(path.trim().trim_start_matches('/')));
-    }
-    None
+    let cgroup = fs::read_to_string(running::find(proc_dir)?.join("cgroup")).ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(mount.join(path.trim().trim_start_matches('/')))
 }
 
 fn weight(group: &Path) -> Option<u64> {
@@ -129,30 +120,6 @@ mod tests {
         if let Some(w) = weight {
             fs::write(path.join("cpu.weight"), format!("{w}\n")).unwrap();
         }
-    }
-
-    #[test]
-    fn the_game_group_is_the_one_steam_launched() {
-        let dir = tempfile::tempdir().unwrap();
-        let proc_dir = dir.path().join("proc");
-        for (pid, cmdline, cgroup) in [
-            ("10", "/usr/bin/vesktop\0", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vesktop.scope\n"),
-            (
-                "11",
-                "~/.steam/steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=1808500\0",
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam@autostart.service\n",
-            ),
-        ] {
-            let p = proc_dir.join(pid);
-            fs::create_dir_all(&p).unwrap();
-            fs::write(p.join("cmdline"), cmdline).unwrap();
-            fs::write(p.join("cgroup"), cgroup).unwrap();
-        }
-        let mount = Path::new("/sys/fs/cgroup");
-        assert_eq!(
-            game_group(&proc_dir, mount),
-            Some(mount.join("user.slice/user-1000.slice/user@1000.service/app.slice/app-steam@autostart.service"))
-        );
     }
 
     #[test]

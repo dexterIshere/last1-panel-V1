@@ -1,4 +1,4 @@
-//! Game launcher: `$(command -v last1-panel-cli && echo run) %command%` in the
+//! Game launcher: `$(last1-panel-cli run) %command%` in the
 //! Steam launch options (games/steam.rs). Reads our settings, sets the vars
 //! Proton, DXVK, VKD3D-Proton, dxvk-nvapi, the drivers and MangoHud read,
 //! chains performance mode (power-profiles-daemon) and CachyOS's dlss-swapper,
@@ -13,6 +13,8 @@
 //! replaced. Their DXVK options go after ours, so they win.
 
 use super::profile::{GameProfile, LowLatency, Toggle};
+use crate::exec::Exec;
+use crate::i18n::t;
 
 /// Sends the game to the gaming GPU when it isn't the one drawing the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,8 +37,8 @@ pub struct Context {
     pub offload: Option<Offload>,
     /// Gaming GPU to measure (MangoHud pci_dev), when there's more than one.
     pub measured_gpu: Option<String>,
-    /// Installed tools: powerprofilesctl, systemd-inhibit, gamemoderun,
-    /// dlss-swapper, mangohud.
+    /// Launch aids that work on this PC (see [`working_aids`]): powerprofilesctl,
+    /// systemd-inhibit, gamemoderun, dlss-swapper, mangohud.
     pub tools: Vec<String>,
     /// Folder where MangoHud logs each run (fps, load), read by the
     /// performance diagnostic. None: no measuring.
@@ -73,6 +75,52 @@ impl Context {
         self.measured_gpu = games.filter(|_| gpus.len() > 1).map(|g| g.pci_slot.clone());
         self
     }
+}
+
+/// Screen kept on, a gamepad doesn't count as activity. Unlike CachyOS's game-performance we
+/// never block shutdown, even if a game is stuck frozen in the background.
+fn awake() -> Vec<String> {
+    let why = format!("--why={}", t("Jeu en cours", "Game running"));
+    ["systemd-inhibit", "--what=idle", "--who=Last1 Panel", &why].map(String::from).to_vec()
+}
+
+/// CPU at full speed: power-profiles-daemon's "performance" profile held while the game runs.
+fn full_speed() -> Vec<String> {
+    let why = t("Last1 Panel : jeu en cours", "Last1 Panel: game running");
+    ["powerprofilesctl", "launch", "-p", "performance", "-r", &why, "--"].map(String::from).to_vec()
+}
+
+/// power-profiles-daemon has a performance mode on this CPU (same question as go-to-linux).
+/// Not all do: older Ryzen, CPPC off in the BIOS.
+pub fn performance_profile(exec: &dyn Exec) -> bool {
+    exec.run("powerprofilesctl", &["list".into()]).is_ok_and(|output| output.stdout.contains("performance:"))
+}
+
+/// Launch aids that can start a program on this PC right now: each one starts `true` first.
+/// One that can't would take the game down with it, so it's left out. `powerprofilesctl
+/// launch` quits without starting anything on a CPU with no "performance" profile (older
+/// Ryzen, CPPC off in the BIOS), and any of them can break halfway through an update.
+/// On battery, nothing that speeds up the CPU, same as go-to-linux (perf-jeux.sh).
+pub fn working_aids(exec: &dyn Exec, on_battery: bool) -> Vec<String> {
+    let mut aids = vec![awake(), vec!["dlss-swapper".into()], vec!["mangohud".into()]];
+    if !on_battery {
+        aids.push(full_speed());
+    }
+    let works = |aid: &[String]| {
+        let args = [&aid[1..], &["true".into()]].concat();
+        exec.which(&aid[0]).is_some() && exec.run(&aid[0], &args).is_ok_and(|output| output.success())
+    };
+    // all at once, powerprofilesctl alone takes a fifth of a second (Python)
+    let mut working: Vec<String> = std::thread::scope(|scope| {
+        let tries: Vec<_> = aids.iter().map(|aid| (&aid[0], scope.spawn(|| works(aid)))).collect();
+        tries.into_iter().filter_map(|(tool, ok)| ok.join().unwrap_or(false).then(|| tool.clone())).collect()
+    });
+    // GameMode in its place, not tried: a three-line script that hands over to the game
+    // whatever happens, and a try would start and stop GameMode itself
+    if !on_battery && !working.iter().any(|tool| tool == "powerprofilesctl") && exec.which("gamemoderun").is_some() {
+        working.push("gamemoderun".into());
+    }
+    working
 }
 
 /// Vars to set and commands to put in front of the game.
@@ -292,14 +340,10 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
     // through Wine's Wayland driver. PROTON_ENABLE_HDR needs PROTON_ENABLE_WAYLAND
     // (without it the game goes through XWayland, no HDR). DXVK_HDR lets DirectX
     // games see the HDR screen. "Automatic": HDR if a screen is in HDR.
-    match profile.hdr.unwrap_or(context.hdr_screen) {
-        true => {
-            plan.set("PROTON_ENABLE_WAYLAND", "1");
-            plan.set("PROTON_ENABLE_HDR", "1");
-            plan.set("DXVK_HDR", "1");
-        }
-        false if profile.hdr == Some(false) => plan.set("DXVK_NO_HDR", "1"),
-        false => {}
+    if profile.hdr == Some(true) || context.hdr_screen {
+        plan.set("PROTON_ENABLE_WAYLAND", "1");
+        plan.set("PROTON_ENABLE_HDR", "1");
+        plan.set("DXVK_HDR", "1");
     }
 
     // gaming GPU isn't drawing the desktop: send the game to it (Vulkan and
@@ -314,20 +358,15 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
         None => {}
     }
 
-    // CPU at full speed for every game, no setting needed: power-profiles-daemon
-    // "performance" profile held while the game runs (like CachyOS's
-    // game-performance), else GameMode. Screen doesn't sleep mid game (gamepad).
-    // Unlike game-performance we never block shutdown, even if a game is
-    // stuck frozen in the background.
+    // CPU at full speed for every game, no setting needed: power-profiles-daemon (like
+    // CachyOS's game-performance), else GameMode. Screen doesn't sleep mid game
     if context.has("powerprofilesctl") {
-        let ppd = ["powerprofilesctl", "launch", "-p", "performance", "-r", "Last1 Panel : jeu en cours", "--"];
-        plan.wrappers.splice(0..0, ppd.iter().map(|arg| arg.to_string()));
-        if context.has("systemd-inhibit") {
-            let inhibit = ["systemd-inhibit", "--what=idle", "--who=Last1 Panel", "--why=Jeu en cours"];
-            plan.wrappers.splice(0..0, inhibit.iter().map(|arg| arg.to_string()));
-        }
+        plan.wrappers.splice(0..0, full_speed());
     } else if context.has("gamemoderun") {
         plan.wrappers.insert(0, "gamemoderun".into());
+    }
+    if context.has("systemd-inhibit") {
+        plan.wrappers.splice(0..0, awake());
     }
 
     // MangoHud logs the run, hidden if not shown: one file per run in
@@ -463,6 +502,43 @@ mod tests {
     }
 
     #[test]
+    fn only_aids_that_start_a_program_go_in_front_of_the_game() {
+        use crate::exec::{FakeExec, Output};
+        let refused = |why: &str| Output { status: 1, stdout: String::new(), stderr: why.into() };
+        let all = ["systemd-inhibit", "dlss-swapper", "mangohud", "powerprofilesctl"];
+        assert_eq!(working_aids(&FakeExec::new(), false), all);
+
+        // CPU without the "performance" profile: powerprofilesctl would quit before the game.
+        // GameMode takes over, never tried (it would start and stop for nothing)
+        let old_cpu = || {
+            FakeExec::new()
+                .on_output("powerprofilesctl", refused("Cannot hold profile 'performance' as it is not available"))
+        };
+        let exec = old_cpu();
+        assert_eq!(working_aids(&exec, false), [&all[..3], &["gamemoderun"]].concat());
+        assert!(!exec.calls().iter().any(|(tool, _)| tool == "gamemoderun"));
+        assert_eq!(working_aids(&old_cpu().without("gamemoderun"), false), all[..3]);
+
+        // broken by an update, or refused by the session
+        let broken =
+            FakeExec::new().on_output("mangohud", refused("")).on_output("systemd-inhibit", refused("Access denied"));
+        assert_eq!(working_aids(&broken, false), ["dlss-swapper", "powerprofilesctl"]);
+
+        // on battery: performance mode isn't even tried
+        let battery = FakeExec::new();
+        assert_eq!(working_aids(&battery, true), all[..3]);
+        assert!(!battery.calls().iter().any(|(tool, _)| tool == "powerprofilesctl"));
+    }
+
+    #[test]
+    fn screen_stays_on_whatever_speeds_up_the_cpu() {
+        let awake = ["systemd-inhibit", "--what=idle", "--who=Last1 Panel", "--why=Jeu en cours"];
+        let wrappers = |tools: &[&str]| plan(&GameProfile::default(), &ctx(true, true, tools)).wrappers;
+        assert_eq!(wrappers(&["systemd-inhibit"]), awake);
+        assert_eq!(wrappers(&["systemd-inhibit", "gamemoderun"]), [&awake[..], &["gamemoderun"]].concat());
+    }
+
+    #[test]
     fn every_game_gets_the_cpu_at_full_speed() {
         let both = ["powerprofilesctl", "systemd-inhibit", "gamemoderun"];
         let ppd = plan(&GameProfile::default(), &ctx(true, true, &both)).wrappers;
@@ -478,7 +554,7 @@ mod tests {
                 "-p",
                 "performance",
                 "-r",
-                "Last1 Panel : jeu en cours",
+                "Last1 Panel : jeu en cours",
                 "--"
             ]
         );
@@ -517,7 +593,7 @@ mod tests {
         // Proton: DXVK limiter, not MangoHud
         assert_eq!(
             plan.wrappers[..7],
-            ["powerprofilesctl", "launch", "-p", "performance", "-r", "Last1 Panel : jeu en cours", "--"]
+            ["powerprofilesctl", "launch", "-p", "performance", "-r", "Last1 Panel : jeu en cours", "--"]
         );
         assert_eq!(plan.wrappers[7..], ["dlss-swapper"]);
         assert!(get(&vars, "MANGOHUD_CONFIG").is_none());
@@ -701,11 +777,13 @@ mod tests {
         for name in ["PROTON_ENABLE_WAYLAND", "PROTON_ENABLE_HDR", "DXVK_HDR"] {
             assert_eq!(get(&vars, name).as_deref(), Some("1"), "{name}");
         }
-        // off for this game: never
-        let off = GameProfile { hdr: Some(false), ..Default::default() };
-        let vars = env(&plan(&off, &context));
-        assert!(get(&vars, "PROTON_ENABLE_HDR").is_none());
-        assert_eq!(get(&vars, "DXVK_NO_HDR").as_deref(), Some("1"));
+        // "Automatic" picked for one game, over "On" for all of them: the same
+        let global = GameProfile { hdr: Some(true), ..Default::default() };
+        let game = GameProfile { hdr: Some(false), ..Default::default() }.merged_over(&global);
+        assert_eq!(get(&env(&plan(&game, &context)), "PROTON_ENABLE_HDR").as_deref(), Some("1"));
+        context.hdr_screen = false;
+        assert!(get(&env(&plan(&game, &context)), "PROTON_ENABLE_HDR").is_none());
+        assert_eq!(get(&env(&plan(&global, &context)), "PROTON_ENABLE_HDR").as_deref(), Some("1"));
     }
 
     #[test]

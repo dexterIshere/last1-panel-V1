@@ -18,10 +18,6 @@
 #include <sys/stat.h>
 
 #define AFMF_FLOW_BLOCK 8u
-#define AFMF_DUMP_FRAMES 4u
-/* The SDK's scene change detector reports a change for its first six frames and the search stores
- * zero vectors while it does: dumps start after that, or they show a plain blend. */
-#define AFMF_DUMP_FIRST 8u
 /* Timestamps per slot: one at start, one after each stage. Seven pyramid levels emit twenty-six
  * of them, and profiler_mark drops in silence whatever does not fit. */
 #define AFMF_PROFILE_QUERIES 48u
@@ -178,16 +174,6 @@ struct afmf_framegen {
     uint8_t *query_stage;   /* per slot x AFMF_PROFILE_QUERIES: stage each timestamp closes */
     double stage_ns[STAGE_COUNT];
     uint32_t profiled_frames;
-
-    /* Debug readback of generated frames, only when AFMF_DUMP_DIR is set (8-bit variants). */
-    VkBuffer dump_buffer;
-    VkDeviceMemory dump_memory;
-    uint8_t *dump_mapped;
-    VkDeviceSize dump_size;
-    uint32_t dumps_written;
-    bool dump_recorded; /* the command buffer in flight copies into dump_buffer */
-    uint32_t dump_frame;  /* frame index of that dump: the companion of real frame dump_frame */
-    uint32_t dump_from;   /* first frame of the batch of four being written */
 };
 
 /* std140 layout of cbOF_t / cbOF_SPD_t in ffx_opticalflow_callbacks_glsl.h. */
@@ -223,9 +209,6 @@ bool afmf_framegen_find_memory_type(const struct afmf_device *dev, uint32_t type
                                     VkMemoryPropertyFlags wanted, uint32_t *out);
 void afmf_framegen_image_destroy(struct afmf_device *dev, struct image *img);
 VkResult afmf_framegen_resources_create(struct afmf_device *dev, struct afmf_framegen *fg);
-
-/* framegen_dump.c */
-void afmf_framegen_dump_buffer_create(struct afmf_device *dev, struct afmf_framegen *fg);
 
 /* framegen_profiler.c */
 void afmf_framegen_profiler_create(struct afmf_device *dev, struct afmf_framegen *fg);

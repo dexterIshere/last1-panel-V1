@@ -4,6 +4,9 @@
 // URL params:
 //   ?bureau=plasma        KDE Plasma (live colors), Hyprland otherwise
 //   ?carte=amd            AMD card (no vibrance, no DLSS)
+//   ?reprise=refusee      Hyprland refused the desktop we carried over
+//   ?lecture=1            desktop settings that can only be read
+//   ?ventilateurs=non     fans the card runs by itself
 //   ?lact=arrete          LACT installed but stopped
 //   ?lact=absent          LACT not installed
 //   ?steam=ouvert         Steam running (launch options locked)
@@ -12,11 +15,14 @@
 //   ?maj=1                newer version on last1.fun
 //   ?nouveautes=1         release notes after an update
 //   ?ratbag=absent|vide   libratbag not installed, or no gaming mouse
+//   ?jeux=0|60            empty library, or a big one
+//   ?essai=tard           screens already back when the player says Keep
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
   ColorAdjust,
   ColorProfile,
+  Game,
   GameProfile,
   GamingMouse,
   GamesSettings,
@@ -27,12 +33,23 @@ import type {
 } from "$lib/api/types";
 import { app, type Section } from "$lib/state/app.svelte";
 
+/** A made-up picture: a sky, a sun, hills. Always the same one for a number. */
+function drawing(seed: number, width: number, height: number): string {
+  const hue = (seed * 47) % 360;
+  const at = (n: number) => ((seed * (n + 3) * 7919) % 1000) / 1000;
+  const hill = (y: number, light: number) =>
+    `<path d="M0 ${height} L0 ${height * y} L${width * at(1)} ${height * (y - 0.14 - at(light) * 0.1)} L${width * (0.55 + at(2) * 0.3)} ${height * (y + 0.05)} L${width} ${height * (y - 0.1)} L${width} ${height} Z" fill="hsl(${hue + light} 45% ${light}%)"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="hsl(${hue} 55% 38%)"/><circle cx="${width * (0.25 + at(4) * 0.5)}" cy="${height * (0.2 + at(5) * 0.15)}" r="${width * 0.13}" fill="hsl(${hue + 40} 90% 72%)"/>${hill(0.55, 28)}${hill(0.72, 18)}${hill(0.88, 10)}</svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function installMockBackend(): void {
   const params = new URLSearchParams(window.location.search);
   const plasma = params.get("bureau") === "plasma";
   const amd = params.get("carte") === "amd";
+  const laptop = params.get("carte") === "portable";
   let lactRunning = !["arrete", "absent"].includes(params.get("lact") ?? "");
   const steamRunning = params.get("steam") === "ouvert";
   const page = params.get("page");
@@ -93,6 +110,15 @@ export function installMockBackend(): void {
     },
   ];
 
+  /** Language the core was told (set_language). */
+  let coreLang: string = params.get("lang") ?? "fr";
+  /** A screen change waiting for its answer (core/src/screen_trial.rs). */
+  let trial: { before: Output[]; timer: ReturnType<typeof setTimeout> } | null = null;
+  const TRIAL_SECONDS = 15;
+  const lateTrial = params.get("essai") === "tard";
+  /** A sentence of the core, in the language it was told. */
+  const say = (fr: string, english: string) => (coreLang === "en" ? english : fr);
+
   const neutral = { brightness: 50, contrast: 50, gamma: 1 };
   const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = {
     "DP-1": { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 },
@@ -148,8 +174,12 @@ export function installMockBackend(): void {
       { name: "ARC Raiders 2026-10-21 21-30-05", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 21-30-05.mp4", size: 48_200_000, modified: 1792617005 },
       { name: "ARC Raiders 2026-10-21 20-58-41", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 20-58-41.mp4", size: 51_700_000, modified: 1792615121 },
       { name: "DayZ 2026-10-20 23-12-09", path: "/home/joueur/Vidéos/Last1 Panel/DayZ 2026-10-20 23-12-09.mp4", size: 412_000_000, modified: 1792537929 },
+      { name: "Cyberpunk 2077 2026-10-18 22-47-30", path: "/home/joueur/Vidéos/Last1 Panel/Cyberpunk 2077 2026-10-18 22-47-30.mp4", size: 1_320_000_000, modified: 1792363650 },
+      { name: "2026-10-18 21-04-11", path: "/home/joueur/Vidéos/Last1 Panel/2026-10-18 21-04-11.mp4", size: 39_000_000, modified: 1792357451 },
     ],
   };
+  // ?clips=vide: on, no video yet
+  if (params.get("clips") === "vide") clipsState.clips = [];
   // ?shaders=1: Steam compiles Cyberpunk 2077 shaders (90 s)
   const shadersStart = Date.now();
   let colorProfiles: ColorProfile[] = [
@@ -159,14 +189,28 @@ export function installMockBackend(): void {
     global: profile({ lowLatency: "on" }),
     perGame: { "1091500": profile({ dlssLatest: true, fpsLimit: 117 }) },
   };
-  const games = [
-    { appId: 1091500, name: "Cyberpunk 2077", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/Cyberpunk 2077", launchOptions: "$(command -v last1-panel-cli && echo run) %command%", wrapped: true },
+  const games: Game[] = [
+    { appId: 1091500, name: "Cyberpunk 2077", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/Cyberpunk 2077", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true },
     { appId: 570, name: "Dota 2", installDir: "~/.local/share/Steam/steamapps/common/dota 2 beta", launchOptions: "", wrapped: false },
     { appId: 1245620, name: "ELDEN RING", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/ELDEN RING", launchOptions: "PROTON_LOG=1 %command%", wrapped: false },
     { appId: 2694490, name: "Path of Exile 2", installDir: "", launchOptions: "", wrapped: false },
     { appId: 553850, name: "HELLDIVERS 2", installDir: "", launchOptions: "", wrapped: false },
     { appId: 1172470, name: "Apex Legends", installDir: "", launchOptions: "", wrapped: false },
   ];
+
+  // more of them, already on: the covers fill the window like a real library
+  const more = ["Hades II", "Baldur's Gate 3", "Satisfactory", "Deep Rock Galactic", "Stardew Valley", "Factorio", "Balatro"];
+  for (const [i, name] of more.entries()) games.push({ appId: 9000 + i, name, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  // ?noms=longs: names that are hard to fit on a cover of ours
+  if (params.get("noms") === "longs")
+    for (const [i, name] of ["Counter-Strike 2", "Warhammer 40,000: Darktide", "PLAYERUNKNOWN'S BATTLEGROUNDS", "黑神话：悟空", "ファイナルファンタジーXVI", "鬼武者 Way of the Sword", "S.T.A.L.K.E.R. 2: Heart of Chornobyl", "Ведьмак 3: Дикая Охота"].entries())
+      games.unshift({ appId: 21_000 + i, name, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  const wantedGames = params.get("jeux");
+  if (wantedGames !== null) {
+    games.length = Math.min(games.length, Number(wantedGames));
+    while (games.length < Number(wantedGames)) games.push({ appId: 20_000 + games.length, name: `Jeu ${games.length + 1}`, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  }
+  if (params.get("actifs") === "1") for (const game of games) game.wrapped = true;
 
   const stats = () => {
     const t = Date.now() / 1000;
@@ -226,12 +270,30 @@ export function installMockBackend(): void {
   };
 
   const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
-    system_info: () => system,
-    set_language: () => undefined,
+    system_info: () => ({ ...system, features: system.features && { ...system.features, readOnly: params.get("lecture") ? say("Ce bureau est réglé par votre administrateur.", "This desktop is set by your administrator.") : null } }),
+    set_language: (args) => void (coreLang = args.lang as string),
     outputs: () => outputs,
-    apply_outputs: async (args) => {
+    try_outputs: async (args) => {
       await wait(500);
+      clearTimeout(trial?.timer);
+      const before = trial?.before ?? structuredClone(outputs);
+      const text = JSON.stringify(outputs);
       (args.changes as OutputChange[]).forEach(applyChange);
+      const changed = JSON.stringify(outputs) !== text;
+      // the core leaves the window 5 s more to answer first
+      const timer = setTimeout(() => ((outputs = before), (trial = null)), lateTrial ? 1_000 : (TRIAL_SECONDS + 5) * 1_000);
+      trial = { before, timer };
+      return { outputs, seconds: changed ? TRIAL_SECONDS : 0 };
+    },
+    confirm_outputs: async (args) => {
+      await wait(400);
+      if (!trial) {
+        if (args.keep) throw say("Trop tard : l'écran est revenu à son réglage d'avant. Refaites le changement pour le garder.", "Too late: the screen went back to its previous setting. Make the change again to keep it.");
+        return outputs;
+      }
+      clearTimeout(trial.timer);
+      if (!args.keep) outputs = trial.before;
+      trial = null;
       return outputs;
     },
     color_state: (args) => {
@@ -241,9 +303,9 @@ export function installMockBackend(): void {
         output: name,
         adjust: colors[name].adjust,
         vibrance: colors[name].vibrance,
-        vibranceUnavailable: amd ? "Vibrance du bureau : cartes NVIDIA seulement (Wayland ne la permet pas aux autres). Dans les jeux, elle passe par un profil de couleurs (Couleurs dans le jeu), sur toutes les cartes." : null,
+        vibranceUnavailable: amd ? say("Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres.", "Vibrance: NVIDIA cards only, Wayland doesn't allow it for others.") : null,
         colorUnavailable: screen?.hdr
-          ? "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR (désactivez le HDR dans Matériel › Écran)."
+          ? say("Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran.", "Screen in HDR mode: brightness, contrast and gamma only apply in SDR. Turn HDR off on the Screen page.")
           : null,
         replacedProfile: null,
       };
@@ -267,13 +329,27 @@ export function installMockBackend(): void {
     gpu_stats: () => stats(),
     gpu_tuning: () => ({
       tuning,
+      powerByLaptop: laptop,
       gpuOffset: amd ? null : { current: tuning.gpuOffset ?? 0, min: -1000, max: 1000 },
       memOffset: amd ? null : { current: tuning.memOffset ?? 0, min: -2000, max: 3000 },
+      // RX 7000: its own five points; GeForce: 30 % at least
+      fans: {
+        unavailable: params.get("ventilateurs") === "non" ? say("Cette carte règle ses ventilateurs elle-même.", "This card controls its own fans.") : null,
+        minPercent: amd ? 35 : 30,
+        minTemperature: amd ? 25 : 0,
+        maxTemperature: 100,
+        minPoints: amd ? 5 : 2,
+        maxPoints: amd ? 5 : 10,
+        curve: [[30, amd ? 35 : 30], [50, 35], [65, 55], [75, 75], [85, 100]],
+      },
       stats: stats(),
     }),
     gpu_try: async (args) => {
       await wait(300);
-      pending = args.tuning as Tuning;
+      pending = structuredClone(args.tuning as Tuning);
+      // the core straightens a curve that slows down as it heats up (lact.rs, FanLimits::fit)
+      if (pending.fans.mode === "fixed") pending.fans.percent = Math.max(amd ? 35 : 30, pending.fans.percent);
+      if (pending.fans.mode === "curve") pending.fans.points.forEach((p, i, all) => (p[1] = Math.max(amd ? 35 : 30, p[1], all[i - 1]?.[1] ?? 0)));
       return 5;
     },
     gpu_confirm: (args) => {
@@ -363,19 +439,30 @@ export function installMockBackend(): void {
       system.tools.lact = true;
       system.tools.lactRunning = true;
     },
+    game_cover: async (args) => {
+      await wait(40);
+      const id = args.appId as number;
+      // three games without a picture in Steam's cache
+      return [2694490, 9005, 9006].includes(id) || (id >= 20_000 && id < 30_000) ? null : drawing(id, 300, 450);
+    },
+    clip_picture: async (args) => {
+      await wait(120);
+      return drawing([...(args.path as string)].reduce((sum, c) => sum + c.charCodeAt(0), 0), 480, 270);
+    },
     games: () => ({
       steam: true,
       steamRunning,
       games,
       settings: structuredClone(gameSettings),
-      launchOption: "$(command -v last1-panel-cli && echo run) %command%",
+      launchOption: "$(last1-panel-cli run) %command%",
       colorProfiles: structuredClone(colorProfiles),
       colorLayer: params.get("vkbasalt") !== "absent",
-      // ?testeur=1: tester PC, ?testeur=sans-couche: layer missing
+      // ?testeur=1: tester PC, ?testeur=sans-couche: layer missing, ?testeur=60hz: slow screen
       frameGen: params.get("testeur")
         ? {
             installed: params.get("testeur") !== "sans-couche",
             lsfg: params.get("testeur") === "lsfg",
+            slowScreen: params.get("testeur") === "60hz" ? 60 : null,
             lastGames: [
               { game: "1091500", when: Math.floor(Date.now() / 1000) - 7200, loaded: true, presents: 182400, generated: 90120, heldBack: null, alert: null },
               { game: "1245620", when: Math.floor(Date.now() / 1000) - 86400, loaded: true, presents: null, generated: null, heldBack: "swapchain 0x5: pass-through (surface capabilities unavailable)", alert: null },
@@ -416,27 +503,40 @@ export function installMockBackend(): void {
       await wait(400);
       const open = (fix: string) => !perfFixed.has(fix);
       const checks = [
+        // ?reprise=refusee: the core's own words (display/hypr_health.rs)
+        ...(params.get("reprise") === "refusee" && open("hyprland-lua")
+          ? [{
+              id: "hyprland-config",
+              level: "problem",
+              title: say("Hyprland n'utilise plus votre configuration", "Hyprland no longer uses your configuration"),
+              detail: say(
+                "Depuis sa version 0.57, Hyprland ne lit plus hyprland.conf : il démarre sur une configuration d'exemple (clavier, raccourcis, barre et applications de démarrage perdus). La vôtre est intacte, Last1 Panel la reprend au nouveau format. Il a déjà essayé, Hyprland a refusé le résultat : hyprland.lua:42: unknown field 'special_scale_factor'",
+                "Since version 0.57, Hyprland no longer reads hyprland.conf: it starts on an example configuration (keyboard, shortcuts, bar and startup apps lost). Yours is intact, Last1 Panel carries it over to the new format. It already tried, Hyprland refused the result: hyprland.lua:42: unknown field 'special_scale_factor'",
+              ),
+              fix: "hyprland-lua",
+            }]
+          : []),
         ...(open("gpu-power-max")
-          ? [{ id: "gpu-limited", level: "warning", title: "Votre carte graphique peut aller plus vite", detail: "Elle est bridée à 170 W alors qu'elle peut aller à 180 W. Un clic la libère, pour de bon.", fix: "gpu-power-max" }]
+          ? [{ id: "gpu-limited", level: "warning", title: say("Votre carte graphique peut aller plus vite", "Your graphics card can go faster"), detail: say("Elle est bridée à 170 W alors qu'elle peut aller à 180 W. Un clic la libère, pour de bon.", "It's held at 170 W but can go up to 180 W. One click frees it, for good."), fix: "gpu-power-max" }]
           : [{ id: "gpu-limited", level: "ok", title: "Votre carte graphique donne tout dans les jeux", detail: "Rien ne la retient. Pour encore plus d'images : DLSS en Qualité dans le jeu.", fix: null }]),
         ...(open("x3d-cache")
-          ? [{ id: "x3d", level: "problem", title: "Les jeux tournent sans la 3D V-Cache", detail: "Processeur X3D en mode « frequency » : les jeux partent sur le bloc sans 3D V-Cache, beaucoup d'images en moins quand le processeur limite.", fix: "x3d-cache" }]
+          ? [{ id: "x3d", level: "problem", title: "Les jeux tournent sans la 3D V-Cache", detail: say("Processeur X3D en mode « frequency » : les jeux partent sur le bloc sans 3D V-Cache, beaucoup d'images en moins quand le processeur limite.", "X3D processor in “frequency” mode: games go to the block without 3D V-Cache, far fewer frames when the processor is the limit."), fix: "x3d-cache" }]
           : [{ id: "x3d", level: "ok", title: "Jeux sur la 3D V-Cache", detail: "Mode « cache ».", fix: null }]),
         ...(lowLatencyForced
-          ? [{ id: "low-latency", level: "warning", title: "Mode de faible latence forcé (Last1 Panel)", detail: "Une seule image préparée d'avance : quand le processeur et la carte prennent chacun autant de temps (jeux Unreal Engine 5), ils s'attendent l'un l'autre et les images par seconde chutent.", fix: "low-latency" }]
+          ? [{ id: "low-latency", level: "warning", title: "Mode de faible latence forcé (Last1 Panel)", detail: say("Une seule image préparée d'avance : quand le processeur et la carte prennent chacun autant de temps (jeux Unreal Engine 5), ils s'attendent l'un l'autre et les images par seconde chutent.", "Only one frame prepared ahead: when the processor and the card each take as long (Unreal Engine 5 games), they wait for each other and the frame rate drops."), fix: "low-latency" }]
           : []),
         ...(open("ntsync")
-          ? [{ id: "ntsync", level: "warning", title: "NTSync absent", detail: "Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.", fix: "ntsync" }]
+          ? [{ id: "ntsync", level: "warning", title: "NTSync absent", detail: say("Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.", "Proton then syncs game threads without the kernel's help: more work for the processor."), fix: "ntsync" }]
           : [{ id: "ntsync", level: "ok", title: "NTSync", detail: "Disponible pour Proton.", fix: null }]),
         ...(open("shader-cache")
-          ? [{ id: "shader-cache", level: "warning", title: "Cache des shaders limité à 1 Go", detail: "Les shaders d'un gros jeu (Unreal Engine 5) n'y tiennent pas et se recompilent à chaque partie : saccades, chutes d'images par seconde.", fix: "shader-cache" }]
+          ? [{ id: "shader-cache", level: "warning", title: "Cache des shaders limité à 1 Go", detail: say("Les shaders d'un gros jeu (Unreal Engine 5) n'y tiennent pas et se recompilent à chaque partie : saccades, chutes d'images par seconde.", "The shaders of a big game (Unreal Engine 5) don't fit and get compiled again every time: stutter, frame rate drops."), fix: "shader-cache" }]
           : [{ id: "shader-cache", level: "info", title: "Cache des shaders agrandi à la prochaine connexion", detail: "C'est fait : Steam et ses jeux le prendront après un redémarrage du PC (ou une déconnexion-reconnexion).", fix: "restart" }]),
         ...(open("zram")
-          ? [{ id: "swap", level: "info", title: "Conseil : mémoire bien remplie pendant les parties", detail: "3 Go de programmes en arrière-plan sont sur le disque pour laisser la mémoire au jeu. La mémoire compressée (zram, comme CachyOS) les garderait en mémoire, bien plus vite à reprendre.", fix: "zram" }]
+          ? [{ id: "swap", level: "info", title: "Conseil : mémoire bien remplie pendant les parties", detail: say("3 Go de programmes en arrière-plan sont sur le disque pour laisser la mémoire au jeu. La mémoire compressée (zram, comme CachyOS) les garderait en mémoire, bien plus vite à reprendre.", "3 GB of background programs are on the disk to leave the memory to the game. Compressed memory (zram, like CachyOS) would keep them in memory, much faster to pick up."), fix: "zram" }]
           : []),
-        { id: "rebar", level: "warning", title: "Resizable BAR désactivé", detail: "Le processeur ne voit la mémoire de la carte que par une fenêtre de 256 Mo, ce qui freine les jeux DirectX 12 (VKD3D-Proton). À activer dans le BIOS : Resizable BAR et Above 4G Decoding.", fix: null },
+        { id: "rebar", level: "warning", title: "Resizable BAR désactivé", detail: say("Le processeur ne voit la mémoire de la carte que par une fenêtre de 256 Mo, ce qui freine les jeux DirectX 12 (VKD3D-Proton). À activer dans le BIOS : Resizable BAR et Above 4G Decoding.", "The processor only sees the card's memory through a 256 MB window, which slows DirectX 12 games down (VKD3D-Proton). Turn on in the BIOS: Resizable BAR and Above 4G Decoding."), fix: null },
         ...(open("scheduler")
-          ? [{ id: "scheduler", level: "info", title: "Ordonnanceur lavd actif", detail: "Conçu pour le Steam Deck : aucun gain d'images par seconde prouvé, et des chutes rapportées. go-to-linux garde celui du noyau.", fix: "scheduler" }]
+          ? [{ id: "scheduler", level: "info", title: "Ordonnanceur lavd actif", detail: say("Conçu pour le Steam Deck : aucun gain d'images par seconde prouvé, et des chutes rapportées. go-to-linux garde celui du noyau.", "Made for the Steam Deck: no proven frame rate gain, and drops reported. go-to-linux keeps the kernel's."), fix: "scheduler" }]
           : []),
         { id: "power", level: "ok", title: "Mode performance", detail: "Processeur à pleine vitesse.", fix: null },
         { id: "vulkan", level: "ok", title: "Pilotes Vulkan installés", detail: "En 64 et 32 bits, pour les jeux Proton (nvidia-utils, lib32-nvidia-utils).", fix: null },
@@ -458,6 +558,11 @@ export function installMockBackend(): void {
         { program: "Cyberpunk2077.exe", started: "2026-10-17 20:12", minutes: 75, fpsAverage: 96, fpsOnePercentLow: 71, cpuLoad: 38, gpuLoad: 98, gpuClock: 2745, limit: "gpu", details: [], timeline: [] },
       ];
       const text = ["Last1 Panel — diagnostic des performances", "", ...facts.map(([n, v]) => `${n} : ${v}`), "", ...checks.map((c) => `[${c.level}] ${c.title} — ${c.detail}`)].join("\n");
+      // the Steam game behind each program. ?parties=inconnues: a core that doesn't know
+      if (params.get("parties") !== "inconnues") {
+        Object.assign(sessions[0], { game: { appId: 1808500, name: "ARC Raiders" } });
+        Object.assign(sessions[1], { game: { appId: 1091500, name: "Cyberpunk 2077" } });
+      }
       return { checks, facts, sessions, text, goToLinux: !params.get("arch") };
     },
     performance_fix: async (args) => {
@@ -465,11 +570,17 @@ export function installMockBackend(): void {
       const fixes = args.fixes as string[];
       if (fixes.includes("restart")) {
         window.location.reload();
-        return [];
+        return { notices: [], failed: [] };
       }
-      for (const fix of fixes) perfFixed.add(fix);
-      if (fixes.includes("low-latency")) lowLatencyForced = false;
-      return fixes.includes("shader-cache") ? ["Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage)."] : [];
+      // ?fail=ntsync,zram: these ones don't work
+      const refused = (params.get("fail") ?? "").split(",");
+      const done = fixes.filter((fix) => !refused.includes(fix));
+      for (const fix of done) perfFixed.add(fix);
+      if (done.includes("low-latency")) lowLatencyForced = false;
+      return {
+        notices: done.includes("shader-cache") ? ["Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage)."] : [],
+        failed: fixes.filter((fix) => refused.includes(fix)).map((fix) => ({ fix, reason: "Une autre installation de paquets n'a pas fini. Réessayez dans quelques minutes." })),
+      };
     },
     link_game_color: async (args) => {
       await wait(200);
@@ -481,7 +592,7 @@ export function installMockBackend(): void {
       if (!args.profile || !game || game.wrapped) return { needsSteamClosed: false };
       if (steamRunning) return { needsSteamClosed: true };
       game.wrapped = true;
-      game.launchOptions = `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}`;
+      game.launchOptions = `$(last1-panel-cli run) ${game.launchOptions || "%command%"}`;
       return { needsSteamClosed: false };
     },
     close_steam_and_wrap: async (args) => {
@@ -489,7 +600,7 @@ export function installMockBackend(): void {
       const ids = args.appIds as number[];
       for (const game of games.filter((g) => ids.includes(g.appId) && !g.wrapped)) {
         game.wrapped = true;
-        game.launchOptions = `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}`;
+        game.launchOptions = `$(last1-panel-cli run) ${game.launchOptions || "%command%"}`;
       }
       return ids.length;
     },
@@ -500,7 +611,7 @@ export function installMockBackend(): void {
       for (const game of games) {
         if (!ids.includes(game.appId) || game.wrapped === args.wrapped) continue;
         game.wrapped = args.wrapped as boolean;
-        game.launchOptions = game.wrapped ? `$(command -v last1-panel-cli && echo run) ${game.launchOptions || "%command%"}` : game.launchOptions.replace("$(command -v last1-panel-cli && echo run) ", "");
+        game.launchOptions = game.wrapped ? `$(last1-panel-cli run) ${game.launchOptions || "%command%"}` : game.launchOptions.replace("$(last1-panel-cli run) ", "");
         count++;
       }
       return count;

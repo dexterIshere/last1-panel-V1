@@ -1,9 +1,9 @@
-//! The AppImage installs itself, like SoundFence: download one file, open it once.
+//! The AppImage installs itself: download one file, open it once.
 //! It copies itself to `~/.local/bin/last1-panel`, drops the icon and menu entry,
 //! puts the game wrapper, nvibrant and vkBasalt in `~/.local/lib/last1-panel`
 //! (plus the Vulkan layer for game colors), and enables the session service that
-//! reapplies settings at login. Opening a newer AppImage later updates it all.
-//! No password needed.
+//! reapplies settings at login. Opening a newer AppImage later updates it all, an
+//! older one just opens the installed version. No password needed.
 //!
 //! When the Arch package is installed (go-to-linux always installs it), Last1 Panel
 //! lives in /usr/bin and the AppImage just hands over to it.
@@ -71,6 +71,11 @@ impl Layout {
         self.lib.join("last1-panel-cli")
     }
 
+    /// Which version is installed (its RELEASE).
+    fn version(&self) -> PathBuf {
+        self.lib.join("version")
+    }
+
     fn unit(&self) -> PathBuf {
         self.units.join(SERVICE)
     }
@@ -104,8 +109,17 @@ pub fn running_appimage() -> Option<(PathBuf, PathBuf)> {
     Some((file, dir))
 }
 
-/// Installs or updates Last1 Panel from `appimage`, mounted at `appdir`.
-pub fn integrate(appimage: &Path, appdir: &Path, layout: &Layout) -> io::Result<Report> {
+/// `appimage` (`version`) is an old download: a newer one is installed.
+pub fn outdated(appimage: &Path, layout: &Layout, version: Option<&str>) -> bool {
+    !same_file(appimage, &layout.binary)
+        && layout.binary.is_file()
+        && version
+            .zip(fs::read_to_string(layout.version()).ok())
+            .is_some_and(|(version, installed)| last1_panel_core::update::newer(&installed, version))
+}
+
+/// Installs or updates Last1 Panel from `appimage` (`version`), mounted at `appdir`.
+pub fn integrate(appimage: &Path, appdir: &Path, layout: &Layout, version: Option<&str>) -> io::Result<Report> {
     let existed = layout.binary.is_file();
     let outcome = if sync_file(appimage, &layout.binary, 0o755)? {
         if existed { Outcome::Updated } else { Outcome::Installed }
@@ -144,6 +158,7 @@ pub fn integrate(appimage: &Path, appdir: &Path, layout: &Layout) -> io::Result<
         restart_service = true;
     }
 
+    write_if_changed(&layout.version(), version.unwrap_or_default().as_bytes())?;
     Ok(Report { outcome, restart_service })
 }
 
@@ -190,7 +205,7 @@ fn service_unit(cli: &Path) -> String {
     let path = cli.display().to_string().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");
     SERVICE_UNIT
         .replace("Enabled for every account by the package", "Enabled for this account by the AppImage")
-        .replace("ExecStart=/usr/bin/last1-panel-cli watch", &format!("ExecStart=\"{path}\" watch"))
+        .replace("/usr/bin/last1-panel-cli", &format!("\"{path}\""))
 }
 
 /// The package manifest, pointed at the user's library.
@@ -200,10 +215,13 @@ fn layer_manifest(package_manifest: &str, library: &Path) -> String {
     serde_json::to_string_pretty(&manifest).expect("serializable manifest") + "\n"
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    fs::canonicalize(a).ok().is_some_and(|a| fs::canonicalize(b).ok() == Some(a))
+}
+
 /// Copies `source` over `target` if they differ. True if copied.
 fn sync_file(source: &Path, target: &Path, mode: u32) -> io::Result<bool> {
-    let same_file = fs::canonicalize(source).ok().is_some_and(|s| fs::canonicalize(target).ok() == Some(s));
-    if same_file || (target.is_file() && same_content(source, target)?) {
+    if same_file(source, target) || (target.is_file() && same_content(source, target)?) {
         return Ok(false);
     }
     if let Some(parent) = target.parent() {
@@ -307,7 +325,8 @@ mod tests {
     #[test]
     fn installs_then_updates() {
         let (_dir, layout, appimage, appdir) = setup();
-        let report = integrate(&appimage, &appdir, &layout).unwrap();
+        let v1 = Some("0.1.0.r9");
+        let report = integrate(&appimage, &appdir, &layout, v1).unwrap();
         assert_eq!(report, Report { outcome: Outcome::Installed, restart_service: true });
         assert_eq!(fs::read(&layout.binary).unwrap(), b"appimage v1");
         assert_eq!(fs::metadata(&layout.binary).unwrap().permissions().mode() & 0o777, 0o755);
@@ -333,17 +352,18 @@ mod tests {
         assert!(entry.contains(&format!("\nExec=\"{}\"\n", layout.binary.display())));
         assert!(entry.contains("Icon=last1-panel") && entry.contains("Name=Last1 Panel"));
         let unit = fs::read_to_string(layout.unit()).unwrap();
-        assert!(unit.contains(&format!("ExecStart=\"{}\" watch", layout.cli().display())));
+        assert!(unit.contains(&format!("\nExecStart=\"{}\" watch\n", layout.cli().display())));
+        assert!(unit.contains(&format!("\nExecStopPost=-\"{}\" give-back\n", layout.cli().display())));
         assert!(!unit.contains("/usr/bin"));
         assert_eq!(fs::read_link(layout.unit_link()).unwrap(), PathBuf::from("../last1-panel-apply.service"));
         assert_eq!(fs::read(&layout.command).unwrap(), b"cli v1", "terminal command");
 
         // opened again, or launched from the menu (the installed copy is its own source)
         assert_eq!(
-            integrate(&appimage, &appdir, &layout).unwrap(),
+            integrate(&appimage, &appdir, &layout, v1).unwrap(),
             Report { outcome: Outcome::UpToDate, restart_service: false }
         );
-        assert_eq!(integrate(&layout.binary, &appdir, &layout).unwrap().outcome, Outcome::UpToDate);
+        assert_eq!(integrate(&layout.binary, &appdir, &layout, v1).unwrap().outcome, Outcome::UpToDate);
 
         // new version: AppImage, wrapper and nvibrant get replaced
         fs::write(&appimage, b"appimage v2").unwrap();
@@ -351,7 +371,7 @@ mod tests {
         fs::remove_file(appdir.join("usr/lib/last1-panel/nvibrant/nvibrant-570.86.16")).unwrap();
         fs::write(appdir.join("usr/lib/last1-panel/nvibrant/nvibrant-580.76.05"), b"nv580").unwrap();
         assert_eq!(
-            integrate(&appimage, &appdir, &layout).unwrap(),
+            integrate(&appimage, &appdir, &layout, Some("0.1.0.r10")).unwrap(),
             Report { outcome: Outcome::Updated, restart_service: true }
         );
         assert_eq!(fs::read(&layout.binary).unwrap(), b"appimage v2");
@@ -360,10 +380,30 @@ mod tests {
         assert!(layout.lib.join("nvibrant/nvibrant-580.76.05").is_file());
     }
 
+    /// An AppImage from months ago, opened again from the downloads.
+    #[test]
+    fn an_old_download_opens_the_installed_version() {
+        let (_dir, layout, appimage, appdir) = setup();
+        let outdated = |appimage: &Path, version: &str| outdated(appimage, &layout, Some(version));
+        assert!(!outdated(&appimage, "0.1.0.r9"), "nothing installed yet");
+        integrate(&appimage, &appdir, &layout, Some("0.1.0.r10")).unwrap();
+        assert!(outdated(&appimage, "0.1.0.r9"));
+        assert!(!outdated(&appimage, "0.1.0.r10") && !outdated(&appimage, "0.1.0.r11"));
+        // the installed copy never sends to itself, whatever it's marked as (go-to-linux swaps it too)
+        assert!(!outdated(&layout.binary, "0.1.0.r9"));
+
+        // installed by a version that didn't say which, or built here: replaced as before
+        fs::remove_file(layout.version()).unwrap();
+        assert!(!outdated(&appimage, "0.1.0.r9"));
+        integrate(&appimage, &appdir, &layout, None).unwrap();
+        assert!(!outdated(&appimage, "0.1.0.r9"));
+        assert!(!super::outdated(&appimage, &layout, None));
+    }
+
     #[test]
     fn package_takes_over() {
         let (_dir, layout, appimage, appdir) = setup();
-        integrate(&appimage, &appdir, &layout).unwrap();
+        integrate(&appimage, &appdir, &layout, None).unwrap();
         assert!(yield_to_package(&layout).unwrap());
         for path in [
             &layout.binary,

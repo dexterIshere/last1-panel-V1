@@ -82,10 +82,8 @@ static uint32_t align_up(uint32_t value, uint32_t alignment)
 
 VkResult afmf_framegen_resources_create(struct afmf_device *dev, struct afmf_framegen *fg)
 {
-    /* TRANSFER_SRC only serves the AFMF_DUMP_DIR readback of luma and flow. */
     const VkImageUsageFlags internal = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkResult res;
 
     /* Luma pyramid: level k is the flow resolution >> k; flow: 8x8 blocks, then halved. */

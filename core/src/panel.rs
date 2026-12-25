@@ -4,16 +4,18 @@
 use crate::color::curve::ColorAdjust;
 use crate::color::icc;
 use crate::color::vibrance;
+use crate::display::hypr_health;
 use crate::display::hyprland::Hyprland;
 use crate::display::kde::Kde;
 use crate::display::model::{Output, OutputChange};
 use crate::display::{DisplayBackend, Features, ProfileState};
 use crate::error::{CoreError, CoreResult};
 use crate::exec::{Exec, SystemExec};
-use crate::i18n::t;
+use crate::i18n::{colon, semicolon, t};
 use crate::settings::{GamesSettings, OutputSettings, Settings};
 use crate::system::desktop::Desktop;
 use crate::system::gpu::{self, Gpu, SysPaths, Vendor};
+use crate::system::update_check::{self, Verdict};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -162,13 +164,10 @@ impl Panel {
         self.update(|settings| settings.mouse = mouse)
     }
 
-    /// Reapply the saved pointer settings (a mouse just got plugged in).
-    pub fn reapply_pointer(&self) -> CoreResult<()> {
-        let mouse = self.settings().mouse;
-        if mouse.acceleration.is_none() {
-            return Ok(());
-        }
-        self.pointer().apply(&mouse)
+    /// Reapply the saved pointer settings (login, a mouse just got plugged in).
+    /// `playing`: right now only, saving them would reload the desktop.
+    pub fn reapply_pointer(&self, playing: bool) -> CoreResult<()> {
+        self.pointer().reapply(&self.settings().mouse, playing)
     }
 
     /// Writes DPI steps, active step and polling rate to mouse `id`.
@@ -200,12 +199,10 @@ impl Panel {
         self.display()?.outputs()
     }
 
-    /// Applies these changes. Neighbor screens get lined back up side by side if
-    /// a size changes (resolution, scale, rotation).
-    pub fn apply_outputs(&self, changes: &[OutputChange]) -> CoreResult<()> {
+    /// These changes and what comes with them: neighbor screens get lined back up
+    /// side by side if a size changes (resolution, scale, rotation).
+    pub(crate) fn whole_change(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Vec<OutputChange>> {
         let display = self.display()?;
-        let before = display.outputs()?;
-
         let mut after: Vec<Output> = before
             .iter()
             .map(|output| match changes.iter().find(|c| c.name == output.name) {
@@ -218,9 +215,11 @@ impl Panel {
             })
             .collect();
 
-        crate::display::model::relayout(&before, &mut after);
-        let all = crate::display::model::diff(&before, &after);
-        if all.is_empty() { Ok(()) } else { display.apply(&all) }
+        if !after.is_empty() && after.iter().all(|output| !output.enabled) {
+            return Err(CoreError::message(t("Gardez au moins un écran allumé.", "Keep at least one screen on.")));
+        }
+        crate::display::model::relayout(before, &mut after);
+        Ok(crate::display::model::diff(before, &after))
     }
 
     fn is_ours(&self, path: &str) -> bool {
@@ -249,8 +248,8 @@ impl Panel {
         let color_unavailable = match &screen {
             None => Some(t("écran introuvable", "screen not found")),
             Some(screen) if screen.hdr == Some(true) => Some(t(
-                "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR (désactivez le HDR dans Matériel › Écran).",
-                "Screen in HDR mode: brightness, contrast and gamma only apply in SDR (turn HDR off in Hardware › Screen).",
+                "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran.",
+                "Screen in HDR mode: brightness, contrast and gamma only apply in SDR. Turn HDR off on the Screen page.",
             )),
             Some(screen) if screen.icc_profile.is_none() => {
                 Some(t("Ce bureau ne gère pas les profils de couleur.", "This desktop does not handle color profiles."))
@@ -258,12 +257,12 @@ impl Panel {
             _ => self.features().and_then(|f| f.read_only),
         };
 
+        // set aside only while ours is in its place
         let current = self.display()?.profile(output).unwrap_or_default();
         let replaced = saved
             .previous_profile
-            .as_ref()
-            .and_then(|p| p.icc.clone())
-            .or_else(|| current.icc.clone().filter(|path| !path.is_empty() && !self.is_ours(path)));
+            .and_then(|previous| previous.icc)
+            .filter(|path| !path.is_empty() && current.icc.is_some_and(|icc| self.is_ours(&icc)));
 
         Ok(ColorState {
             output: output.to_string(),
@@ -291,8 +290,8 @@ impl Panel {
                 "This screen is driven by the integrated graphics: NVIDIA vibrance does not apply to it.",
             )),
             _ => Some(t(
-                "Vibrance du bureau : cartes NVIDIA seulement (Wayland ne la permet pas aux autres). Dans les jeux, elle passe par un profil de couleurs (Couleurs dans le jeu), sur toutes les cartes.",
-                "Desktop vibrance: NVIDIA cards only (Wayland doesn't allow it for others). In games, it goes through a color profile (In-game colors), on every card.",
+                "Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres.",
+                "Vibrance: NVIDIA cards only, Wayland doesn't allow it for others.",
             )),
         }
     }
@@ -308,10 +307,12 @@ impl Panel {
         // and never comes back
         let current = display.profile(output)?;
         let previous = self.settings().outputs.get(output).and_then(|o| o.previous_profile.clone());
+        // picked by the player since: it's the one to keep, not the one before
+        let theirs = current.icc.as_deref().is_some_and(|path| !self.is_ours(path));
 
         if adjust.is_neutral() {
-            if let Some(previous) = &previous {
-                display.set_profile(output, previous)?;
+            if let Some(previous) = previous.filter(|_| !theirs) {
+                display.set_profile(output, &previous)?;
             } else if current.icc.as_deref().is_some_and(|path| self.is_ours(path)) {
                 display.set_profile(output, &ProfileState { icc: None, source: current_source_default(&current) })?;
             }
@@ -324,8 +325,7 @@ impl Panel {
             return Ok(());
         }
 
-        let transfer = display.features().icc_transfer;
-        let bytes = icc::build_profile(&format!("Last1 Panel {output}"), adjust, transfer)?;
+        let bytes = icc::build_profile(&format!("Last1 Panel {output}"), adjust, display.icc_transfer())?;
         fs::create_dir_all(&self.icc_dir)?;
         let path = self.icc_dir.join(format!("{ICC_PREFIX}{}-{:016x}.icc", safe_name(output), fnv1a(&bytes)));
         if !path.exists() {
@@ -334,8 +334,7 @@ impl Panel {
             fs::rename(&temporary, &path)?;
         }
 
-        let record =
-            (previous.is_none() && !current.icc.as_deref().is_some_and(|p| self.is_ours(p))).then(|| current.clone());
+        let record = (theirs || previous.is_none() && current.icc.is_none()).then(|| current.clone());
         display.set_profile(
             output,
             &ProfileState {
@@ -347,7 +346,7 @@ impl Panel {
         self.update(|settings| {
             let entry = settings.outputs.entry(output.to_string()).or_default();
             entry.color = *adjust;
-            if entry.previous_profile.is_none() {
+            if record.is_some() {
                 entry.previous_profile = record;
             }
         })?;
@@ -361,8 +360,9 @@ impl Panel {
     pub fn set_vibrance(&self, output: &str, percent: f64) -> CoreResult<()> {
         let _busy = self.busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let gpus = self.gpus();
-        let gpu = gpu::gpu_for_connector(&gpus, output)
-            .ok_or_else(|| CoreError::message(format!("{output} : {}", t("écran introuvable", "screen not found"))))?;
+        let gpu = gpu::gpu_for_connector(&gpus, output).ok_or_else(|| {
+            CoreError::message(format!("{output}{}{}", colon(), t("écran introuvable", "screen not found")))
+        })?;
         let mut values = vibrance_values(&self.settings(), gpu);
         values.insert(output.to_string(), percent);
         vibrance::apply(self.exec.as_ref(), gpu, nvidia_index(&gpus, gpu), &values, &[output.to_string()])?;
@@ -378,7 +378,7 @@ impl Panel {
         let root = crate::games::steam::find_root(&crate::paths::home_dir())
             .ok_or_else(|| CoreError::message(t("Steam n'est pas installé.", "Steam is not installed.")))?;
 
-        if crate::games::steam::game_running(Path::new("/proc")) {
+        if crate::games::running::in_steam(Path::new("/proc")) {
             return Err(CoreError::message(t(
                 "Un jeu est ouvert : il réécrirait ses réglages en quittant. Rien n'a changé ; à refaire jeu fermé.",
                 "A game is open: it would rewrite its settings when quitting. Nothing changed; do it again with the game closed.",
@@ -503,7 +503,11 @@ impl Panel {
                     })
                 })
                 .collect(),
-            psr_off: crate::system::diagnostic::psr_off(Path::new("/proc/cmdline"), Path::new("/etc/modprobe.d")),
+            psr_off: crate::system::diagnostic::psr_off(
+                Path::new("/proc/cmdline"),
+                Path::new("/etc/modprobe.d"),
+                crate::exec::which("limine-mkinitcpio").is_some(),
+            ),
             gamemode_allowed: crate::system::diagnostic::gamemode_allowed(
                 Path::new("/etc/group"),
                 &std::env::var("USER").unwrap_or_default(),
@@ -525,57 +529,50 @@ impl Panel {
             },
         });
 
-        // Hyprland 0.57 swapped the user's config for its example one, put that first
-        let hypr_dir = crate::paths::home_dir().join(".config/hypr");
-        if self.desktop == Desktop::Hyprland && crate::display::hypr_lua::config_lost(&hypr_dir) {
-            report.checks.insert(
-                0,
-                crate::system::diagnostic::Check {
-                    id: "hyprland-config",
-                    level: crate::system::diagnostic::Level::Problem,
-                    title: t("Hyprland n'utilise plus votre configuration", "Hyprland no longer uses your configuration"),
-                    detail: t(
-                        "Depuis sa version 0.57, Hyprland ne lit plus hyprland.conf : il démarre sur une configuration d'exemple (clavier, raccourcis, barre et applications de démarrage perdus). Votre configuration est intacte dans ~/.config/hypr/hyprland.conf ; elle doit être reprise au nouveau format (hyprland.lua) par la personne ou l'outil qui l'a installée.",
-                        "Since version 0.57, Hyprland no longer reads hyprland.conf: it starts on an example configuration (keyboard, shortcuts, bar and startup apps lost). Your configuration is intact in ~/.config/hypr/hyprland.conf; it must be carried over to the new format (hyprland.lua) by whoever or whatever installed it.",
-                    ),
-                    fix: Some(crate::system::diagnostic::Fix::HyprlandLua),
-                },
-            );
+        // the player's config isn't used, put that first
+        if self.desktop == Desktop::Hyprland
+            && let Some(health) = hypr_health::read(self.exec.as_ref())
+        {
+            let hypr_dir = crate::paths::user_config_dir().join("hypr");
+            let refused = crate::paths::hypr_restore_failed_file();
+            report.checks.splice(0..0, hypr_health::check(&health.version, &hypr_dir, &refused));
+            let said = [health.config_errors, health.deprecated].concat().join(semicolon());
+            if !said.is_empty() {
+                let title =
+                    t("Ce que Hyprland reproche à sa configuration", "What Hyprland says about its configuration");
+                report.facts.push((title, said.chars().take(480).collect()));
+            }
         }
 
         // update trial on this PC (system/update_check.rs): hold it back if it'd
         // break the desktop, say so if it'll convert the config
-        if let Some(check) = crate::system::update_check::load()
-            && let Some(update) = report.checks.iter_mut().find(|c| c.id == "driver-update" && c.fix.is_some())
+        if let Some(update) = report.checks.iter_mut().find(|c| c.id == "driver-update" && c.fix.is_some())
+            && let Some(check) = update_check::latest(self.exec.as_ref())
         {
-            let updates =
-                crate::system::packages::upgradable(self.exec.as_ref(), &crate::paths::cache_dir().join("updates.txt"));
-            if crate::system::update_check::applies_to(&check, &updates) {
-                match &check.verdict {
-                    crate::system::update_check::Verdict::Blocked { reasons }
-                        if reasons.iter().all(|r| r.starts_with("essai impossible")) =>
-                    {
-                        // trial couldn't run, so nothing says the desktop would break.
-                        // held back just in case, and we say it like that
-                        update.fix = None;
-                        update.detail.push_str(&t(
-                            &format!(" Last1 Panel n'a pas encore pu l'essayer sur ce PC ({}) ; il la proposera dès que l'essai passe.", reasons.join(" ; ")),
-                            &format!(" Last1 Panel could not try it on this PC yet ({}); it will offer it as soon as the trial passes.", reasons.join("; ")),
-                        ));
-                    }
-                    crate::system::update_check::Verdict::Blocked { reasons } => {
-                        update.fix = None;
-                        update.detail.push_str(&t(
-                            &format!(" Last1 Panel l'a essayée sur ce PC et la retient, elle casserait le bureau : {}. Il la proposera dès que c'est réglé.", reasons.join(" ; ")),
-                            &format!(" Last1 Panel tried it on this PC and holds it back, it would break the desktop: {}. It will offer it as soon as this is fixed.", reasons.join("; ")),
-                        ));
-                    }
-                    crate::system::update_check::Verdict::NeedsConversion => update.detail.push_str(&t(
-                        " Hyprland y passe en Lua : Last1 Panel convertit votre configuration avant (essayée sur ce PC, l'ancienne gardée).",
-                        " Hyprland moves to Lua with it: Last1 Panel converts your configuration first (tried on this PC, the old one kept).",
-                    )),
-                    crate::system::update_check::Verdict::Ok => {}
+            match &check.verdict {
+                Verdict::Untried { reason } => {
+                    // nothing says the desktop would break. held back just in case,
+                    // and we say it like that
+                    let why = update_check::why(std::slice::from_ref(reason));
+                    update.fix = None;
+                    update.detail.push_str(&t(
+                        &format!(" Last1 Panel n'a pas encore pu l'essayer sur ce PC ({why}) ; il la proposera dès que l'essai passe."),
+                        &format!(" Last1 Panel could not try it on this PC yet ({why}); it will offer it as soon as the trial passes."),
+                    ));
                 }
+                Verdict::Blocked { reasons } => {
+                    let why = update_check::why(reasons);
+                    update.fix = None;
+                    update.detail.push_str(&t(
+                        &format!(" Last1 Panel l'a essayée sur ce PC et la retient, elle casserait le bureau : {why}. Il la proposera dès que c'est réglé."),
+                        &format!(" Last1 Panel tried it on this PC and holds it back, it would break the desktop: {why}. It will offer it as soon as this is fixed."),
+                    ));
+                }
+                Verdict::NeedsConversion => update.detail.push_str(&t(
+                    " Hyprland y passe en Lua : Last1 Panel convertit votre configuration avant (essayée sur ce PC, l'ancienne gardée).",
+                    " Hyprland moves to Lua with it: Last1 Panel converts your configuration first (tried on this PC, the old one kept).",
+                )),
+                Verdict::Ok => {}
             }
         }
 
@@ -590,7 +587,7 @@ impl Panel {
             let detail: Vec<String> = causes.iter().map(|(cause, n)| format!("{} {n}", cause.label())).collect();
             report.facts.push((
                 t("Shaders refaits (14 jours)", "Shaders rebuilt (14 days)"),
-                format!("{total} : {}", detail.join(", ")),
+                format!("{total}{}{}", colon(), detail.join(", ")),
             ));
         }
 
@@ -641,16 +638,17 @@ impl Panel {
                         None => String::new(),
                     };
                     Some(format!(
-                        "{} {}x{} à {} Hz{vrr}",
+                        "{} {}x{} {} {} Hz{vrr}",
                         output.name,
                         mode.width,
                         mode.height,
+                        t("à", "at"),
                         (f64::from(mode.refresh_mhz) / 1000.0).round()
                     ))
                 })
                 .collect();
             if !screens.is_empty() {
-                report.facts.push((t("Écrans", "Screens"), screens.join(" ; ")));
+                report.facts.push((t("Écrans", "Screens"), screens.join(semicolon())));
             }
         }
 
@@ -665,7 +663,7 @@ impl Panel {
                 .map(|l| l.chars().take(160).collect())
                 .collect();
             if !vars.is_empty() {
-                let mut value = vars.join(" ; ");
+                let mut value = vars.join(semicolon());
                 if value.chars().count() > 480 {
                     value = value.chars().take(479).collect::<String>() + "…";
                 }
@@ -701,6 +699,7 @@ impl Panel {
             ));
         }
 
+        report.text = crate::system::diagnostic::text(&report.facts, &report.checks, &report.sessions);
         report
     }
 
@@ -721,7 +720,7 @@ impl Panel {
         let state = self.color_state(output)?;
         if !state.adjust.approx_eq(color) {
             if let Some(reason) = state.color_unavailable {
-                return Err(CoreError::message(format!("{output} : {reason}")));
+                return Err(CoreError::message(format!("{output}{}{reason}", colon())));
             }
             self.set_color(output, color)?;
         }
@@ -732,17 +731,29 @@ impl Panel {
         Ok(())
     }
 
-    /// At login: reapply vibrance (lost on reboot), put ICC profiles back if they
-    /// vanished (monitors.conf rewritten by nwg-displays...).
-    pub fn apply_saved(&self) -> Vec<String> {
+    /// Puts right what an older version of ours left wrong on the screens.
+    pub fn repair_screens(&self) -> CoreResult<()> {
+        match &self.display {
+            Some(display) if !self.trial_pending() => display.repair(),
+            _ => Ok(()),
+        }
+    }
+
+    /// At login and when a screen comes: reapply vibrance (lost on reboot), put
+    /// ICC profiles back if they vanished (monitors.conf rewritten by
+    /// go-to-linux, nwg-displays...). `playing`: only what doesn't reload or
+    /// redraw anything, call it again once the game is over.
+    pub fn apply_saved(&self, playing: bool) -> Vec<String> {
+        // the screens are being changed right now
+        if self.trial_pending() {
+            return Vec::new();
+        }
         let mut problems = Vec::new();
         let settings = self.settings();
 
         // mouse pointer (KWin keeps it, Hyprland too through its file, this is
         // for a mouse plugged in since)
-        if settings.mouse.acceleration.is_some()
-            && let Err(error) = self.pointer().apply(&settings.mouse)
-        {
+        if let Err(error) = self.reapply_pointer(playing) {
             problems.push(error.to_string());
         }
 
@@ -759,20 +770,36 @@ impl Panel {
             }
         }
 
-        if let Some(display) = &self.display {
-            let connected: Vec<String> = display.outputs().unwrap_or_default().into_iter().map(|o| o.name).collect();
-            for (name, saved) in &settings.outputs {
-                if saved.color.is_neutral() || !connected.contains(name) {
-                    continue;
+        if !playing {
+            problems.extend(self.restore_colors());
+        }
+        problems
+    }
+
+    /// The ICC profiles that vanished, back on their screens, and ours made again
+    /// if the desktop's new version doesn't show them the same way.
+    pub fn restore_colors(&self) -> Vec<String> {
+        let (Some(display), false) = (&self.display, self.trial_pending()) else { return Vec::new() };
+        let mut problems = Vec::new();
+        let settings = self.settings();
+        // off or in HDR, a screen has no use for them
+        let ready = |screen: &Output| screen.enabled && screen.hdr != Some(true);
+        let screens = display.outputs().unwrap_or_default();
+        for name in screens.iter().filter(|screen| ready(screen)).map(|screen| &screen.name) {
+            let Some(saved) = settings.outputs.get(name).filter(|saved| !saved.color.is_neutral()) else { continue };
+            let Ok(current) = display.profile(name) else { continue };
+            let lost = match current.icc.as_deref() {
+                Some(path) if self.is_ours(path) => {
+                    !fs::read(path).is_ok_and(|bytes| icc::carries(&bytes, &saved.color, display.icc_transfer()))
                 }
-                let Ok(current) = display.profile(name) else { continue };
-                let ok = current.icc.as_deref().is_some_and(|p| self.is_ours(p) && Path::new(p).exists());
-                if !ok && let Err(error) = self.set_color(name, &saved.color) {
-                    problems.push(format!("{name} : {error}"));
-                }
+                // the player picked another profile since
+                Some(_) => false,
+                None => true,
+            };
+            if lost && let Err(error) = self.set_color(name, &saved.color) {
+                problems.push(format!("{name}{}{error}", colon()));
             }
         }
-
         problems
     }
 }
@@ -892,17 +919,15 @@ mod tests {
     struct FakeDisplay {
         profiles: Mutex<BTreeMap<String, ProfileState>>,
         hdr: bool,
+        transfer: icc::Transfer,
     }
 
     impl DisplayBackend for FakeDisplay {
         fn features(&self) -> Features {
-            Features {
-                primary: true,
-                bit_depths: vec![0, 8, 10],
-                live_color: true,
-                icc_transfer: icc::Transfer::Gamma22,
-                read_only: None,
-            }
+            Features { primary: true, bit_depths: vec![0, 8, 10], live_color: true, read_only: None }
+        }
+        fn icc_transfer(&self) -> icc::Transfer {
+            self.transfer
         }
         fn outputs(&self) -> CoreResult<Vec<Output>> {
             let mut screen = output("DP-1", 0, 2560, 1440, 1.0);
@@ -924,15 +949,26 @@ mod tests {
     }
 
     fn panel(dir: &Path, start: ProfileState, hdr: bool) -> Panel {
-        let display = FakeDisplay { profiles: Mutex::new(BTreeMap::from([("DP-1".to_string(), start)])), hdr };
         Panel::with(
             Arc::new(crate::exec::FakeExec::new().without("nvibrant")),
             Desktop::Plasma,
             SysPaths { sys: dir.join("sys"), pci_ids: vec![] },
             dir.join("settings.json"),
             dir.join("icc"),
-            Some(Box::new(display)),
+            Some(screen(start, hdr, icc::Transfer::Gamma22)),
         )
+    }
+
+    fn screen(profile: ProfileState, hdr: bool, transfer: icc::Transfer) -> Box<dyn DisplayBackend> {
+        let profiles = Mutex::new(BTreeMap::from([("DP-1".to_string(), profile)]));
+        Box::new(FakeDisplay { profiles, hdr, transfer })
+    }
+
+    /// The window's pages are flat: no "Hardware › Screen", no "In-game colors".
+    fn assert_names_todays_pages(reason: &str) {
+        for old in ["›", "Matériel", "Hardware", "Couleurs dans le jeu", "In-game colors"] {
+            assert!(!reason.contains(old), "{reason}");
+        }
     }
 
     fn icc_files(dir: &Path) -> Vec<String> {
@@ -959,7 +995,7 @@ mod tests {
         let state = panel.color_state("DP-1").unwrap();
         assert_eq!(state.adjust, warm);
         assert_eq!(state.replaced_profile.as_deref(), Some("/home/j/calibration.icc"));
-        assert!(state.vibrance_unavailable.is_some());
+        assert_names_todays_pages(&state.vibrance_unavailable.unwrap());
 
         // new setting, new file, old one's gone
         let brighter = ColorAdjust::all(Channel { brightness: 60.0, contrast: 50.0, gamma: 1.1 });
@@ -996,7 +1032,60 @@ mod tests {
     fn hdr_blocks_color_curves() {
         let dir = tempfile::tempdir().unwrap();
         let panel = panel(dir.path(), ProfileState::default(), true);
-        assert!(panel.color_state("DP-1").unwrap().color_unavailable.unwrap().contains("HDR"));
+        let reason = panel.color_state("DP-1").unwrap().color_unavailable.unwrap();
+        assert!(reason.contains("HDR"));
+        assert!(reason.contains(&t("la page Écran", "the Screen page")));
+        assert_names_todays_pages(&reason);
+    }
+
+    #[test]
+    fn colors_stay_off_an_hdr_screen_and_the_players_own_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = panel(dir.path(), ProfileState::default(), false);
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        let screen = |icc: Option<&str>, hdr| {
+            let state = ProfileState { icc: icc.map(str::to_string), source: None };
+            Some(screen(state, hdr, icc::Transfer::Gamma22))
+        };
+        let profile = |panel: &Panel| panel.display().unwrap().profile("DP-1").unwrap().icc;
+
+        // a profile would turn HDR off
+        panel.display = screen(None, true);
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(profile(&panel), None);
+        // picked in Plasma since: it stays, and nothing says it was set aside
+        panel.display = screen(Some("/home/j/calibration.icc"), false);
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(profile(&panel).as_deref(), Some("/home/j/calibration.icc"));
+        assert_eq!(panel.color_state("DP-1").unwrap().replaced_profile, None);
+        // new colors on top of it, then none: it's the one that comes back
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.3, ..Default::default() })).unwrap();
+        assert!(profile(&panel).is_some_and(|path| panel.is_ours(&path)));
+        panel.set_color("DP-1", &ColorAdjust::default()).unwrap();
+        assert_eq!(profile(&panel).as_deref(), Some("/home/j/calibration.icc"));
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        // lost: back, but never during a game (the screen gets redrawn)
+        panel.display = screen(None, false);
+        assert!(panel.apply_saved(true).is_empty());
+        assert_eq!(profile(&panel), None);
+        assert!(panel.apply_saved(false).is_empty());
+        assert!(profile(&panel).is_some_and(|path| panel.is_ours(&path)));
+    }
+
+    #[test]
+    fn colors_are_made_again_for_a_new_desktop_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = panel(dir.path(), ProfileState::default(), false);
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        let state = panel.display().unwrap().profile("DP-1").unwrap();
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(panel.display().unwrap().profile("DP-1").unwrap(), state, "still right: the screen isn't redrawn");
+
+        panel.display = Some(screen(state.clone(), false, icc::Transfer::SrgbTable));
+        assert!(panel.apply_saved(false).is_empty());
+        let remade = panel.display().unwrap().profile("DP-1").unwrap();
+        assert!(remade != state && panel.is_ours(remade.icc.as_deref().unwrap()));
+        assert_eq!(icc_files(dir.path()).len(), 1);
     }
 
     #[test]
@@ -1007,7 +1096,7 @@ mod tests {
         panel.set_color("DP-1", &adjust).unwrap();
         // another tool removed the profile
         panel.display().unwrap().set_profile("DP-1", &ProfileState::default()).unwrap();
-        assert!(panel.apply_saved().is_empty());
+        assert!(panel.apply_saved(false).is_empty());
         assert!(panel.display().unwrap().profile("DP-1").unwrap().icc.is_some_and(|p| panel.is_ours(&p)));
     }
 

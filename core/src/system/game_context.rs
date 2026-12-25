@@ -292,6 +292,28 @@ pub fn save(log: &Path, context: &GameContext) {
     }
 }
 
+/// Was the cpu overheating in the last match? Asked when a game starts, before it has a
+/// context of its own. Only reads these small files, never the logs next to them: 100 MB
+/// per hour of play, rereading one mid-game made the game stutter.
+pub fn overheated_last_time(dir: &Path) -> bool {
+    let mut contexts: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".context.json"))
+        .filter_map(|path| Some((fs::metadata(&path).and_then(|m| m.modified()).ok()?, path)))
+        .collect();
+    contexts.sort();
+    contexts
+        .iter()
+        .rev()
+        .filter_map(|(_, path)| serde_json::from_str::<GameContext>(&fs::read_to_string(path).ok()?).ok())
+        // throttles are counted from the first sample, a single one tells nothing
+        .find(|context| context.samples > 1)
+        .is_some_and(|context| context.cpu_thermal_throttles > 0)
+}
+
 /// Log of the match in progress: the newest one, written to in the last 2 min (MangoHud
 /// keeps writing it the whole match).
 pub fn current_log(dir: &Path) -> Option<PathBuf> {
@@ -315,18 +337,27 @@ fn read(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// On battery: no charger online (`Mains`, or `USB` for USB-C). Never with no charger at
-/// all (desktop). Not the battery status, a plugged laptop drawing more than its charger
-/// drains it too.
+/// Laptop running on its battery, same rule as go-to-linux (gtl_on_battery). The charger
+/// decides, not the battery status: a plugged laptop drawing more than its charger drains it
+/// too. Never without a battery of its own: a desktop's USB-C port is a `USB` supply that's
+/// offline (ucsi-source-psy-*), and a wireless mouse has a battery too (scope `Device`).
+/// Charger unknown to the kernel: a draining battery.
 pub fn on_battery(sys: &Path) -> bool {
-    let chargers: Vec<bool> = fs::read_dir(sys.join("class/power_supply"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| matches!(read(&entry.path().join("type")).as_deref(), Some("Mains" | "USB")))
-        .map(|entry| read(&entry.path().join("online")).as_deref() == Some("1"))
-        .collect();
-    !chargers.is_empty() && !chargers.iter().any(|online| *online)
+    let (mut battery, mut mains, mut draining) = (false, false, false);
+    for entry in fs::read_dir(sys.join("class/power_supply")).into_iter().flatten().flatten() {
+        let value = |name: &str| read(&entry.path().join(name)).unwrap_or_default();
+        let kind = value("type");
+        if kind == "Battery" && value("scope") != "Device" {
+            battery = true;
+            draining |= value("status") == "Discharging";
+        } else if kind == "Mains" || kind.starts_with("USB") {
+            if value("online") == "1" {
+                return false;
+            }
+            mains |= kind == "Mains";
+        }
+    }
+    battery && (mains || draining)
 }
 
 /// One sample, right now. `sys` is /sys. nvidia-smi only runs for an NVIDIA games gpu.
@@ -536,6 +567,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_laptop_without_its_charger_is_on_battery() {
+        let pc = |supplies: &[(&str, &[(&str, &str)])]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, values) in supplies {
+                for (file, value) in *values {
+                    write(dir.path().join("class/power_supply").join(name).join(file), &format!("{value}\n"));
+                }
+            }
+            on_battery(dir.path())
+        };
+        // desktop: USB-C ports only (nothing plugged there), a gamepad's own battery
+        let port = ("ucsi-source-psy-USBC000:001", [("type", "USB"), ("online", "0")].as_slice());
+        let gamepad =
+            ("ps-controller-battery", [("type", "Battery"), ("scope", "Device"), ("status", "Discharging")].as_slice());
+        assert!(!pc(&[]));
+        assert!(!pc(&[port]));
+        assert!(!pc(&[port, gamepad]));
+
+        // laptop: the charger decides, a battery draining while plugged in changes nothing
+        let battery = |status: &'static str| -> [(&str, &str); 2] { [("type", "Battery"), ("status", status)] };
+        let (draining, full) = (battery("Discharging"), battery("Full"));
+        let charger = |online: &'static str| -> [(&str, &str); 2] { [("type", "Mains"), ("online", online)] };
+        let (unplugged, plugged) = (charger("0"), charger("1"));
+        assert!(pc(&[("BAT0", &full), ("ACAD", &unplugged)]));
+        assert!(!pc(&[("BAT0", &draining), ("ACAD", &plugged)]));
+        assert!(!pc(&[("BAT0", &draining), ("ACAD", &unplugged), ("usbc", &[("type", "USB_PD"), ("online", "1")])]));
+
+        // charger unknown to the kernel: the battery tells
+        assert!(pc(&[("BAT0", &draining), port]));
+        assert!(!pc(&[("BAT0", &full), port]));
+    }
+
+    #[test]
     fn laptop_on_battery_with_dynamic_boost_off() {
         let dir = tempfile::tempdir().unwrap();
         let sys = dir.path();
@@ -675,6 +739,31 @@ mod tests {
         assert!(game.ends_with("30"));
         let (rss, swap) = game_memory(&game).unwrap();
         assert_eq!(((rss * 10.0).round() / 10.0, swap), (12.0, 4.0));
+    }
+
+    #[test]
+    fn overheating_is_read_from_the_last_followed_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+        assert!(!overheated_last_time(logs));
+        let add = |name: &str, samples: u32, throttles: u64, age: u64| {
+            let log = logs.join(name);
+            save(&log, &GameContext { samples, cpu_thermal_throttles: throttles, ..Default::default() });
+            let file = fs::File::options().write(true).open(file_for(&log)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        add("ARC_2026-12-23_21-04-33.csv", 50, 0, 7200);
+        assert!(!overheated_last_time(logs));
+        // whatever the name, the newest one
+        add("Zelda_2026-12-24_21-04-33.csv", 40, 812, 3600);
+        assert!(overheated_last_time(logs));
+        // game closed after a minute: it says nothing about heat
+        add("ARC_2026-12-24_23-04-33.csv", 1, 0, 60);
+        assert!(overheated_last_time(logs));
+        fs::write(logs.join("half.context.json"), "{\"samples\":").unwrap();
+        assert!(overheated_last_time(logs));
+        add("ARC_2026-12-25_10-04-33.csv", 30, 0, 0);
+        assert!(!overheated_last_time(logs));
     }
 
     #[test]

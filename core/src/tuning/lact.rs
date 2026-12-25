@@ -99,6 +99,136 @@ pub struct Tuning {
     pub mem_offset: Option<i32>,
 }
 
+/// Lowest fan speed on a card that gives none (RX 6000 and older take 0 and
+/// really stop), in %.
+const FAN_FLOOR: f64 = 25.0;
+/// Curve offered to start from, made to fit the card (`FanLimits::fit`).
+const START_CURVE: [(i32, f64); 5] = [(30, 25.0), (50, 35.0), (65, 55.0), (75, 75.0), (85, 100.0)];
+
+/// What a card's fans take.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FanLimits {
+    /// Why they can't be set: only "automatic" is left then.
+    pub unavailable: Option<String>,
+    /// Lowest speed in %, fixed or in a curve.
+    pub min_percent: f64,
+    /// Temperatures a curve can use (°C).
+    pub min_temperature: i32,
+    pub max_temperature: i32,
+    /// How many points a curve has.
+    pub min_points: usize,
+    pub max_points: usize,
+    /// A curve this card accepts, to start from.
+    pub curve: Vec<(i32, f64)>,
+}
+
+impl FanLimits {
+    /// From LACT's `device_stats` and `device_info`.
+    fn read(stats: &Value, info: &Value) -> Self {
+        let fan = stats.get("fan").cloned().unwrap_or_default();
+        // RX 7000 and up: the card runs the curve itself, its own five points,
+        // no more, no less
+        let range =
+            fan.get("temperature_range").and_then(|range| serde_json::from_value::<(i32, i32)>(range.clone()).ok());
+        let (min_temperature, max_temperature) = range.unwrap_or((0, 100));
+        let (min_points, max_points) = if range.is_some() { (5, 5) } else { (2, 10) };
+
+        // LACT knows (no fan on a laptop, RX 7000 locked by the driver); older
+        // ones don't say, and it's always yes on NVIDIA, even when the driver
+        // gives no speed range and refuses every curve
+        let given = |key: &str| fan.get(key).is_some_and(|v| !v.is_null());
+        let has_fan = given("pwm_current") || given("speed_current") || given("pwm_min");
+        let nvidia = info.get("driver").and_then(Value::as_str).is_some_and(|driver| driver.starts_with("nvidia"));
+        let locked = info.get("flags").and_then(Value::as_array).is_some_and(|flags| {
+            !flags.iter().any(|flag| flag == "ConfigurableFanControl") || (nvidia && !given("pwm_min"))
+        });
+
+        let mut limits = Self {
+            unavailable: (locked || !has_fan)
+                .then(|| t("Cette carte règle ses ventilateurs elle-même.", "This card controls its own fans.")),
+            min_percent: fan.get("pwm_min").and_then(Value::as_f64).map_or(0.0, percent_from_pwm),
+            min_temperature,
+            max_temperature,
+            min_points,
+            max_points,
+            curve: Vec::new(),
+        };
+        if limits.min_percent < 1.0 {
+            limits.min_percent = FAN_FLOOR;
+        }
+        limits.curve = limits.fit(&START_CURVE);
+        limits
+    }
+
+    /// These fan settings as the card takes them, never stopped. An error if it
+    /// takes none.
+    pub fn accept(&self, fans: &Fans) -> CoreResult<Fans> {
+        if let (Some(reason), false) = (&self.unavailable, *fans == Fans::Auto) {
+            let auto = t("Laissez-les en automatique.", "Leave them on automatic.");
+            return Err(CoreError::message(format!("{reason} {auto}")));
+        }
+        Ok(match fans {
+            Fans::Auto => Fans::Auto,
+            Fans::Fixed { percent } => Fans::Fixed { percent: percent.clamp(self.min_percent, 100.0) },
+            Fans::Curve { points } if points.is_empty() => Fans::Curve { points: self.curve.clone() },
+            Fans::Curve { points } => Fans::Curve { points: self.fit(points) },
+        })
+    }
+
+    /// The closest curve the card takes: within its bounds, never going down as
+    /// it heats up, with as many points as it wants.
+    fn fit(&self, points: &[(i32, f64)]) -> Vec<(i32, f64)> {
+        let mut curve = BTreeMap::new();
+        for (temperature, percent) in points {
+            let speed = curve.entry((*temperature).clamp(self.min_temperature, self.max_temperature)).or_insert(0.0);
+            *speed = percent.clamp(self.min_percent, 100.0).round().max(*speed);
+        }
+        let mut curve: Vec<(i32, f64)> = curve.into_iter().collect();
+        for i in 1..curve.len() {
+            curve[i].1 = curve[i].1.max(curve[i - 1].1);
+        }
+
+        // too many: drop the one that shows the least
+        while curve.len() > self.max_points.max(2) {
+            let bend = |i: usize| (curve[i].1 - speed_between(curve[i - 1], curve[i + 1], curve[i].0)).abs();
+            let flattest = (1..curve.len() - 1).min_by(|a, b| bend(*a).total_cmp(&bend(*b))).unwrap_or(1);
+            curve.remove(flattest);
+        }
+        // too few: more on the same line, halfway through the widest gap, the
+        // card's bounds counting as neighbours
+        while curve.len() < self.min_points {
+            let ends = [(self.min_temperature - 1, curve[0].1), (self.max_temperature + 1, curve[curve.len() - 1].1)];
+            let all = [&ends[..1], &curve, &ends[1..]].concat();
+            let inside =
+                (1..all.len() - 2).max_by_key(|&i| all[i + 1].0 - all[i].0).filter(|&i| all[i + 1].0 - all[i].0 > 1);
+            let outside = if all[1].0 - all[0].0 > 1 { 0 } else { all.len() - 2 };
+            let at = inside.unwrap_or(outside);
+            let temperature = all[at].0 + (all[at + 1].0 - all[at].0) / 2;
+            curve.insert(at, (temperature, speed_between(all[at], all[at + 1], temperature).round()));
+        }
+        curve
+    }
+}
+
+/// Speed at `temperature` on the line between two points.
+fn speed_between(low: (i32, f64), high: (i32, f64), temperature: i32) -> f64 {
+    low.1 + (high.1 - low.1) * f64::from(temperature - low.0) / f64::from((high.0 - low.0).max(1))
+}
+
+/// LACT's lowest speed, out of 255, back in %: it cuts or rounds the decimals
+/// depending on its version (30 % is 76 or 77).
+fn percent_from_pwm(pwm: f64) -> f64 {
+    (0..=100).map(f64::from).find(|percent| (percent * 2.55).round() >= pwm).unwrap_or(100.0)
+}
+
+/// Speed as LACT wants it, 0 to 1. It keeps 32 bits of it and cuts the decimals:
+/// 29 % would come out at 28, refused if the card starts at 29.
+fn ratio(percent: f64) -> f64 {
+    let ratio = (percent / 100.0).clamp(0.0, 1.0);
+    if f64::from(((ratio as f32) * 100.0).floor()) < percent.floor() { ratio + 0.0001 } else { ratio }
+}
+
 pub struct Lact {
     socket: PathBuf,
 }
@@ -175,6 +305,34 @@ impl Lact {
         Ok(parse_stats(&self.request("device_stats", Some(json!({ "id": id })))?))
     }
 
+    pub fn fan_limits(&self, id: &str) -> CoreResult<FanLimits> {
+        let stats = self.request("device_stats", Some(json!({ "id": id })))?;
+        let info = self.request("device_info", Some(json!({ "id": id }))).unwrap_or_default();
+        Ok(FanLimits::read(&stats, &info))
+    }
+
+    /// Fans set to 0 % for good, which our Graphics card page used to allow:
+    /// handed back to the card. Returns the cards it happened to.
+    pub fn restart_fans(&self) -> CoreResult<Vec<String>> {
+        let mut restarted = Vec::new();
+        for device in self.devices()? {
+            let config = self.config(&device.id)?;
+            let tuning = tuning_from_config(&config);
+            let stopped = match &tuning.fans {
+                Fans::Auto => false,
+                Fans::Fixed { percent } => *percent < 1.0,
+                Fans::Curve { points } => points.iter().all(|(_, percent)| *percent < 1.0),
+            };
+            if stopped {
+                // the temperature key is only written with a speed or a curve
+                self.try_config(&device.id, &apply_tuning(&config, &Tuning { fans: Fans::Auto, ..tuning }, false))?;
+                self.confirm(true)?;
+                restarted.push(device.name);
+            }
+        }
+        Ok(restarted)
+    }
+
     pub fn clock_ranges(&self, id: &str) -> CoreResult<ClockRanges> {
         Ok(parse_clocks(&self.request("device_clocks_info", Some(json!({ "id": id })))?))
     }
@@ -219,7 +377,7 @@ fn error_text(data: &Value) -> String {
         }
         current = error.get("source").filter(|source| !source.is_null());
     }
-    parts.join(" : ")
+    parts.join(crate::i18n::colon())
 }
 
 fn parse_stats(data: &Value) -> Stats {
@@ -314,13 +472,13 @@ pub fn apply_tuning(config: &Value, tuning: &Tuning, nvidia: bool) -> Value {
         }
         Fans::Fixed { percent } => {
             settings["mode"] = json!("static");
-            settings["static_speed"] = json!((percent / 100.0).clamp(0.0, 1.0));
+            settings["static_speed"] = json!(ratio(*percent));
             object.insert("fan_control_enabled".into(), json!(true));
             object.insert("fan_control_settings".into(), settings);
         }
         Fans::Curve { points } => {
             let curve: serde_json::Map<String, Value> =
-                points.iter().map(|(temp, speed)| (temp.to_string(), json!((speed / 100.0).clamp(0.0, 1.0)))).collect();
+                points.iter().map(|(temp, speed)| (temp.to_string(), json!(ratio(*speed)))).collect();
             settings["mode"] = json!("curve");
             settings["curve"] = Value::Object(curve);
             object.insert("fan_control_enabled".into(), json!(true));
@@ -431,7 +589,7 @@ mod tests {
         )]);
         let error = lact.try_config("id", &json!({})).unwrap_err().to_string();
         assert!(
-            error.contains("Could not apply settings : There is an unconfirmed configuration change pending"),
+            error.contains("Could not apply settings : There is an unconfirmed configuration change pending"),
             "{error}"
         );
     }
@@ -492,6 +650,117 @@ mod tests {
         assert!(reset.get("gpu_clock_offsets").is_none());
         assert_eq!(reset["fan_control_settings"]["mode"], json!("static"));
         assert_eq!(reset["fan_control_settings"]["static_speed"], json!(0.6));
+    }
+
+    /// What LACT's own checks let through (nvidia.rs apply_config, fan_control.rs
+    /// into_pmfw_curve, 0.8.3 to 0.10.3), on the config we send.
+    fn lact_takes(config: &Value, min: u32, temperatures: Option<(i32, i32)>) {
+        let curve = config["fan_control_settings"]["curve"].as_object().unwrap();
+        if let Some((low, high)) = temperatures {
+            assert_eq!(curve.len(), 5, "the card's five points: {curve:?}");
+            assert!(curve.keys().all(|t| (low..=high).contains(&t.parse().unwrap())), "{curve:?}");
+        }
+        for speed in curve.values() {
+            let percent = ((speed.as_f64().unwrap() as f32) * 100.0) as u32;
+            assert!((min..=100).contains(&percent), "{percent} % under {min} %");
+        }
+    }
+
+    /// Tuning with these fans, the way `gpu_try` sends it.
+    fn sent(limits: &FanLimits, fans: Fans) -> Value {
+        let fans = limits.accept(&fans).unwrap();
+        apply_tuning(&json!({}), &Tuning { power_cap: None, fans, gpu_offset: None, mem_offset: None }, true)
+    }
+
+    #[test]
+    fn curves_and_speeds_fit_the_card() {
+        let info = |flags: Value| json!({ "driver": "x", "flags": flags });
+        let yes = info(json!(["ConfigurableFanControl"]));
+        // the curve our page starts from, as it sends it
+        let page = || Fans::Curve { points: START_CURVE.to_vec() };
+
+        // GeForce: 30 % at least (76 or 77 out of 255 depending on LACT)
+        for pwm_min in [76, 77] {
+            let geforce =
+                FanLimits::read(&json!({"fan": {"pwm_current": 90, "pwm_min": pwm_min, "pwm_max": 255}}), &yes);
+            assert_eq!((geforce.unavailable.clone(), geforce.min_percent), (None, 30.0));
+            assert_eq!((geforce.min_points, geforce.max_points), (2, 10));
+            lact_takes(&sent(&geforce, page()), 30, None);
+            assert_eq!(geforce.accept(&Fans::Fixed { percent: 0.0 }).unwrap(), Fans::Fixed { percent: 30.0 });
+            assert_eq!(geforce.accept(&Fans::Fixed { percent: 62.0 }).unwrap(), Fans::Fixed { percent: 62.0 });
+        }
+
+        // RX 7800 XT: 35 % at least, 25 to 100 °C, five points
+        let stats = json!({"fan": {"pwm_current": 0, "pwm_min": 89, "pwm_max": 255, "temperature_range": [25, 100]}});
+        let radeon = FanLimits::read(&stats, &info(json!(["HasPmfw", "ConfigurableFanControl"])));
+        assert_eq!((radeon.min_percent, radeon.min_points, radeon.max_points), (35.0, 5, 5));
+        assert_eq!(radeon.curve, [(30, 35.0), (50, 35.0), (65, 55.0), (75, 75.0), (85, 100.0)]);
+        for points in [
+            START_CURVE.to_vec(),
+            vec![(40, 0.0), (80, 100.0)],
+            vec![(99, 50.0), (100, 60.0)],
+            vec![(25, 40.0)],
+            vec![(10, 20.0), (15, 90.0), (110, 50.0)],
+            (0..10).map(|i| (30 + 7 * i, 10.0 * f64::from(i + 1))).collect(),
+        ] {
+            lact_takes(&sent(&radeon, Fans::Curve { points }), 35, Some((25, 100)));
+        }
+        // two points: same line, only more points on it
+        let Fans::Curve { points } = radeon.accept(&Fans::Curve { points: vec![(40, 40.0), (80, 100.0)] }).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(points, [(40, 40.0), (50, 55.0), (60, 70.0), (70, 85.0), (80, 100.0)]);
+
+        // RX 6000 and older take 0 and stop for good
+        let old = FanLimits::read(&json!({"fan": {"pwm_current": 0, "pwm_min": 0, "pwm_max": 255}}), &yes);
+        assert_eq!(old.accept(&Fans::Fixed { percent: 0.0 }).unwrap(), Fans::Fixed { percent: FAN_FLOOR });
+        lact_takes(&sent(&old, Fans::Curve { points: vec![(30, 0.0), (90, 0.0)] }), 25, None);
+
+        // locked RX 7000, laptop without a fan of its own: only automatic
+        let locked = FanLimits::read(&json!({"fan": {"pwm_current": 0}}), &info(json!(["HasPmfw"])));
+        let laptop = FanLimits::read(&json!({"fan": {"control_enabled": false}}), &yes);
+        // NVIDIA laptop: LACT says yes, the driver no
+        let max_q = FanLimits::read(
+            &json!({"fan": {"pwm_current": 90, "speed_current": 2000}}),
+            &json!({"driver": "nvidia 580.95", "flags": ["ConfigurableFanControl", "AutoFanThreshold"]}),
+        );
+        for limits in [locked, laptop, max_q] {
+            assert!(limits.unavailable.is_some() && limits.accept(&page()).is_err());
+            assert_eq!(limits.accept(&Fans::Auto).unwrap(), Fans::Auto);
+        }
+        // a LACT from before the flags
+        let before = FanLimits::read(&json!({"fan": {"pwm_current": 90, "pwm_min": 77}}), &json!({"driver": "nvidia"}));
+        assert_eq!(before.unavailable, None);
+        // every speed reaches the card as asked (LACT cuts the decimals)
+        assert!((0..=100).all(|percent| ((ratio(f64::from(percent)) as f32) * 100.0) as i32 == percent));
+    }
+
+    #[test]
+    fn stopped_fans_are_handed_back_to_the_card() {
+        let run = |settings: Value| {
+            let config = json!({"power_cap": 200.0, "fan_control_enabled": true, "fan_control_settings": settings});
+            let (_dir, lact, seen) = fake_daemon(vec![
+                ("list_devices", json!({"status":"ok","data":[{"id":"1002:73DF-0000:03:00.0","name":"RX 6700 XT"}]})),
+                ("get_gpu_config", json!({"status":"ok","data":config})),
+                ("set_gpu_config", json!({"status":"ok","data":5})),
+                ("confirm_pending_config", json!({"status":"ok","data":null})),
+            ]);
+            let restarted = lact.restart_fans().unwrap();
+            let requests = seen.lock().unwrap().clone();
+            (restarted, requests)
+        };
+        let (restarted, requests) = run(json!({"mode": "static", "static_speed": 0.0}));
+        assert_eq!(restarted, ["RX 6700 XT"]);
+        assert_eq!(requests[2]["args"]["config"]["fan_control_enabled"], json!(false));
+        assert_eq!(requests[2]["args"]["config"]["power_cap"], json!(200.0), "the rest stays");
+        assert_eq!(requests[3]["args"]["command"], "confirm");
+        // slow, or off only when cold: the player's choice
+        for settings in
+            [json!({"mode": "static", "static_speed": 0.3}), json!({"mode": "curve", "curve": {"40": 0.0, "60": 0.4}})]
+        {
+            assert_eq!(run(settings).1.len(), 2);
+        }
     }
 
     #[test]

@@ -1,24 +1,22 @@
-<!-- Mouse: acceleration and sensitivity for every mouse (desktop), plus DPI stages
-     and polling rate saved on gaming mice, like G HUB. -->
+<!-- Mouse: a drawing of it, the DPI stages and polling rate kept in gaming mice (like
+     G HUB), then acceleration and sensitivity for every mouse (desktop). -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
-  import type { GamingMouse, MouseState } from "$lib/api/types";
-  import SectionHeader from "$lib/components/layout/SectionHeader.svelte";
+  import type { MouseState } from "$lib/api/types";
+  import PageHead from "$lib/components/layout/PageHead.svelte";
+  import GamingMouseCard from "$lib/components/mouse/GamingMouseCard.svelte";
+  import MouseDrawing from "$lib/components/mouse/MouseDrawing.svelte";
+  import ApplyBar from "$lib/components/ui/ApplyBar.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
-  import Segmented from "$lib/components/ui/Segmented.svelte";
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import Setting from "$lib/components/ui/Setting.svelte";
   import Slider from "$lib/components/ui/Slider.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
-  import Switch from "$lib/components/ui/Switch.svelte";
   import { num, t } from "$lib/i18n.svelte";
+  import { differs, draftOf, type MouseDraft } from "$lib/mouse";
   import { app } from "$lib/state/app.svelte";
+  import { spoken } from "$lib/state/spoken";
   import { onMount } from "svelte";
-
-  /** What gets written to a gaming mouse. */
-  interface Draft {
-    dpis: number[];
-    active: number;
-    rate: number | null;
-  }
 
   let info = $state<MouseState | null>(null);
   let loading = $state(true);
@@ -26,25 +24,24 @@
   let acceleration = $state(true);
   /** Pointer multiplier (libinput speed + 1). */
   let factor = $state(1);
-  let drafts = $state<Record<string, Draft>>({});
-  let saving = $state<string | null>(null);
+  let drafts = $state<Record<string, MouseDraft>>({});
+  let saving = $state(false);
   let installing = $state(false);
 
   const pointer = $derived(info?.pointer ?? null);
   const ratbag = $derived(info?.ratbag ?? null);
+  const changed = $derived((ratbag?.mice ?? []).filter((mouse) => differs(mouse, drafts[mouse.id])));
 
-  const draftOf = (mouse: GamingMouse): Draft => ({
-    dpis: mouse.stages.map((s) => s.dpi),
-    active: Math.max(0, mouse.stages.findIndex((s) => s.active)),
-    rate: mouse.rate,
-  });
+  function reset() {
+    drafts = Object.fromEntries((ratbag?.mice ?? []).map((m) => [m.id, draftOf(m)]));
+  }
 
   async function load() {
     try {
       info = await api.mouseState();
       acceleration = info.pointer.acceleration;
       factor = Math.min(2, Math.max(0.1, info.pointer.speed + 1));
-      drafts = Object.fromEntries(info.ratbag.mice.map((m) => [m.id, draftOf(m)]));
+      reset();
     } catch (e) {
       error = errorMessage(e);
     } finally {
@@ -61,19 +58,19 @@
     }
   }
 
-  const changed = (mouse: GamingMouse) => JSON.stringify(drafts[mouse.id]) !== JSON.stringify(draftOf(mouse));
-
-  async function saveMouse(mouse: GamingMouse) {
-    const draft = drafts[mouse.id];
-    saving = mouse.id;
+  async function save() {
+    saving = true;
     error = null;
     try {
-      await api.setMouseHardware(mouse.id, draft.dpis, draft.active, draft.rate);
+      for (const mouse of changed) {
+        const draft = $state.snapshot(drafts[mouse.id]);
+        await api.setMouseHardware(mouse.id, draft.dpis, draft.active, draft.rate);
+      }
       await load();
     } catch (e) {
       error = errorMessage(e);
     } finally {
-      saving = null;
+      saving = false;
     }
   }
 
@@ -90,191 +87,144 @@
     }
   }
 
-  onMount(load);
+  onMount(() =>
+    spoken(async (again) => {
+      if (!again || !info) return load();
+      error = null;
+      // the drafts stay
+      info = await api.mouseState();
+    }),
+  );
 </script>
 
-<SectionHeader
-  title={t("Votre souris", "Your mouse")}
-  lead={t(
-    "Accélération et sensibilité pour toutes les souris, gardées et remises à chaque connexion. Sur une souris de jeu, les paliers de DPI et la fréquence s'enregistrent dans la souris elle-même, comme avec G HUB.",
-    "Acceleration and sensitivity for every mouse, kept and set again at each login. On a gaming mouse, DPI stages and polling rate are saved in the mouse itself, like with G HUB.",
-  )}
-/>
+<PageHead title={t("Votre souris", "Your mouse")} />
 
-{#if error}<Callout kind="danger" title={t("Réglage refusé", "Setting refused")}>{error}</Callout>{/if}
+{#if error && changed.length === 0}<Callout kind="danger" title={t("Réglage refusé", "Setting refused")} onclose={() => (error = null)}>{error}</Callout>{/if}
 
 {#if loading}
-  <p class="muted"><Spinner /> {t("Lecture des souris…", "Reading mice…")}</p>
+  <p class="muted loading"><Spinner />{t("Lecture des souris…", "Reading mice…")}</p>
 {:else if pointer && ratbag}
-  <section class="panel card">
-    <h2>{t("Pointeur", "Pointer")}</h2>
+  {#each ratbag.mice as mouse (mouse.id)}
+    {#if drafts[mouse.id]}<GamingMouseCard {mouse} bind:draft={drafts[mouse.id]} />{/if}
+  {:else}
+    <section class="hero tile">
+      <div class="drawing"><MouseDrawing /></div>
+      <div class="hero__text">
+        <h2>{pointer.mice.length === 1 ? pointer.mice[0] : t("Toutes vos souris", "All your mice")}</h2>
+        {#if pointer.mice.length > 1}<p class="muted">{pointer.mice.join(", ")}</p>{/if}
+        {#if ratbag.installed}
+          <p>
+            {pointer.mice.length > 1
+              ? t("Leurs DPI se règlent avec leurs propres boutons.", "Their DPI is set with their own buttons.")
+              : t("Ses DPI se règlent avec ses propres boutons.", "Its DPI is set with its own buttons.")}
+          </p>
+        {:else if app.system?.tools.pacman}
+          <p>{t("Souris de jeu ? Réglez ses DPI d'ici.", "Gaming mouse? Set its DPI from here.")}</p>
+          <button class="btn btn--primary btn--lg" onclick={installRatbag} disabled={installing}>
+            {#if installing}<Spinner />{t("Installation…", "Installing…")}{:else}{t("Activer les DPI", "Turn on DPI")}{/if}
+          </button>
+        {:else}
+          <p>{t("Souris de jeu ? Installez libratbag depuis votre système, puis revenez ici.", "Gaming mouse? Install libratbag from your system, then come back here.")}</p>
+        {/if}
+      </div>
+    </section>
+  {/each}
+
+  <div class="settings">
     {#if pointer.unavailable}
       <Callout kind="warning" title={t("Réglage du bureau indisponible", "Desktop setting unavailable")}>{pointer.unavailable}</Callout>
     {:else}
-      <Switch
-        label={t("Accélération de la souris", "Mouse acceleration")}
-        bind:checked={acceleration}
-        onchange={savePointer}
-        hint={acceleration
-          ? t(
-              "Un geste rapide envoie le curseur plus loin qu'un geste lent sur la même distance : la visée change avec la vitesse du geste. Désactivée, c'est mieux pour jouer.",
-              "A fast move sends the cursor further than a slow one over the same distance: aim changes with the speed of the move. Off is better for gaming.",
-            )
-          : t(
-              "Désactivée : le curseur avance toujours de la même distance que la souris, quelle que soit la vitesse du geste. La visée reste la même d'un mouvement à l'autre.",
-              "Off: the cursor always moves the same distance as the mouse, whatever the speed of the move. Aim stays the same from one move to the next.",
-            )}
-      />
-      <Slider
-        label={t("Sensibilité", "Sensitivity")}
-        bind:value={factor}
-        min={0.1}
-        max={2}
-        step={0.05}
-        defaultValue={1}
-        format={(v) => `× ${num(v, 2)}`}
-        onchange={savePointer}
+      <Setting
+        icon="puissance"
+        label={t("Accélération", "Acceleration")}
+        tag={acceleration ? t("mieux coupée pour jouer", "better off for gaming") : undefined}
         hint={t(
-          "Vitesse du curseur, × 1 : celle de la souris. Pour viser dans un jeu, réglez plutôt les DPI de la souris ou la sensibilité du jeu.",
-          "Cursor speed, × 1: the mouse's own. For aiming in a game, rather set the mouse's DPI or the game's sensitivity.",
+          "Avec elle, un geste rapide envoie le curseur plus loin qu'un geste lent : la visée change. Sans elle, le même geste donne toujours la même distance.",
+          "With it, a fast move sends the cursor further than a slow one: aim changes. Without it, the same move always covers the same distance.",
         )}
-      />
+      >
+        <button
+          class="switch"
+          role="switch"
+          aria-checked={acceleration}
+          aria-label={t("Accélération", "Acceleration")}
+          onclick={() => {
+            acceleration = !acceleration;
+            void savePointer();
+          }}
+        ></button>
+      </Setting>
+      <div class="speed tile">
+        <Icon name="souris" />
+        <Slider
+          label={t("Vitesse du curseur", "Cursor speed")}
+          bind:value={factor}
+          min={0.1}
+          max={2}
+          step={0.05}
+          defaultValue={1}
+          format={(v) => `× ${num(v, 2)}`}
+          onchange={savePointer}
+          hint={t("Sur le bureau. Pour viser dans un jeu, réglez plutôt les DPI de la souris ou la sensibilité du jeu.", "On the desktop. For aiming in a game, rather set the mouse's DPI or the game's sensitivity.")}
+        />
+      </div>
     {/if}
-    {#if pointer.mice.length > 0}
-      <p class="field__hint">{t("Souris branchées", "Plugged-in mice")} : {pointer.mice.join(", ")}</p>
-    {/if}
-  </section>
+  </div>
 
-  {#if !ratbag.installed}
-    <section class="panel card">
-      <h2>{t("Souris de jeu", "Gaming mice")}</h2>
-      <p class="muted">
-        {t(
-          "Pour régler les DPI et la fréquence des souris de jeu (Logitech G, SteelSeries, Roccat, ASUS ROG, Glorious et d'autres), Last1 Panel installe libratbag, le moteur de Piper. Le mot de passe est demandé.",
-          "To set the DPI and polling rate of gaming mice (Logitech G, SteelSeries, Roccat, ASUS ROG, Glorious and others), Last1 Panel installs libratbag, the engine behind Piper. The password is asked.",
-        )}
-      </p>
-      {#if app.system?.tools.pacman}
-        <div>
-          <button class="btn btn--primary" onclick={installRatbag} disabled={installing}>
-            {#if installing}<Spinner />{t("Installation…", "Installing…")}{:else}{t("Installer", "Install")}{/if}
-          </button>
-        </div>
-      {:else}
-        <Callout kind="info">{t("Installez libratbag avec le gestionnaire de paquets du système, puis rouvrez cette page.", "Install libratbag with the system's package manager, then reopen this page.")}</Callout>
-      {/if}
-    </section>
-  {:else if ratbag.mice.length === 0}
-    <Callout kind="info" title={t("Aucune souris de jeu reconnue", "No gaming mouse recognized")}>
-      {t(
-        "libratbag ne connaît pas les souris branchées : leurs DPI se règlent avec leurs propres boutons. L'accélération et la sensibilité au-dessus marchent pour toutes.",
-        "libratbag doesn't know the plugged-in mice: their DPI is set with their own buttons. Acceleration and sensitivity above work for all of them.",
-      )}
-    </Callout>
-  {:else}
-    {#each ratbag.mice as mouse (mouse.id)}
-      {@const draft = drafts[mouse.id]}
-      <section class="panel card">
-        <div class="mouse__head">
-          <h2>{mouse.name}</h2>
-          <button class="btn btn--primary" onclick={() => saveMouse(mouse)} disabled={!changed(mouse) || saving !== null}>
-            {#if saving === mouse.id}<Spinner />{/if}{t("Enregistrer dans la souris", "Save to the mouse")}
-          </button>
-        </div>
-
-        {#if draft.dpis.length > 0}
-          <div class="field">
-            <span class="field__label">{t("Paliers de DPI", "DPI stages")}</span>
-            <span class="field__hint">
-              {t(
-                "Le bouton DPI de la souris passe d'un palier à l'autre ; le palier coché est celui de départ.",
-                "The mouse's DPI button switches between stages; the checked one is the starting stage.",
-              )}
-            </span>
-            <div class="stages">
-              {#each draft.dpis as dpi, index (index)}
-                <label class="stage" class:stage--active={draft.active === index}>
-                  <input type="radio" name="active-{mouse.id}" checked={draft.active === index} onchange={() => (draft.active = index)} />
-                  <span class="stage__name">{t(`Palier ${index + 1}`, `Stage ${index + 1}`)}</span>
-                  <select value={dpi} onchange={(e) => (draft.dpis[index] = Number(e.currentTarget.value))}>
-                    {#each mouse.dpiChoices.includes(dpi) ? mouse.dpiChoices : [dpi, ...mouse.dpiChoices] as choice (choice)}
-                      <option value={choice}>{choice} DPI</option>
-                    {/each}
-                  </select>
-                </label>
-              {/each}
-            </div>
-          </div>
-        {/if}
-
-        {#if mouse.rateChoices.length > 1 && draft.rate !== null}
-          <div class="field">
-            <span class="field__label">{t("Fréquence d'interrogation", "Polling rate")}</span>
-            <Segmented
-              label={t("Fréquence d'interrogation", "Polling rate")}
-              options={mouse.rateChoices.map((hz) => ({ value: hz, label: `${hz} Hz` }))}
-              value={draft.rate}
-              onchange={(hz) => (draft.rate = hz)}
-            />
-            <span class="field__hint">
-              {t(
-                `La souris donne sa position ${draft.rate} fois par seconde. ${Math.max(...mouse.rateChoices)} Hz, le plus haut, est le plus réactif pour jouer.`,
-                `The mouse reports its position ${draft.rate} times per second. ${Math.max(...mouse.rateChoices)} Hz, the highest, is the most responsive for gaming.`,
-              )}
-            </span>
-          </div>
-        {/if}
-      </section>
-    {/each}
-  {/if}
+  <ApplyBar
+    shown={changed.length > 0}
+    busy={saving}
+    message={t("Gardé dans la souris, même sur un autre PC.", "Kept in the mouse, even on another PC.")}
+    applyLabel={t("Mettre dans la souris", "Put in the mouse")}
+    {error}
+    oncancel={() => {
+      error = null;
+      reset();
+    }}
+    onapply={save}
+  />
 {/if}
 
 <style>
-  .card {
-    display: grid;
-    gap: var(--space-5);
-    padding: var(--space-5);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-lg);
-  }
-
-  .mouse__head {
+  .loading {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-  }
-
-  .stages {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
     gap: var(--space-3);
   }
 
-  .stage {
+  .hero {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: clamp(9rem, 20vw, 13rem) minmax(0, 1fr);
     align-items: center;
-    gap: var(--space-2) var(--space-3);
-    padding: var(--space-3);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-    cursor: pointer;
+    gap: clamp(1rem, 3vw, 2.5rem);
+    padding: 1.5rem;
   }
 
-  .stage--active {
-    border-color: var(--color-heading);
-    background: var(--color-surface-raised);
+  .hero__text {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-4);
+    font-size: var(--text-lg);
   }
 
-  .stage__name {
-    font-weight: 600;
+  .hero h2 {
+    font-size: var(--text-2xl);
   }
 
-  .stage select {
-    grid-column: 1 / -1;
+  .settings {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .speed {
+    display: grid;
+    grid-template-columns: 1.5rem minmax(0, 1fr);
+    gap: 0.875rem;
+    padding: var(--space-3) 1.125rem;
+    color: var(--color-heading);
+  }
+
+  .speed > :global(.icon) {
+    margin-top: var(--space-2);
   }
 </style>

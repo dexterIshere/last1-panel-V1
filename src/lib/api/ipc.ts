@@ -10,6 +10,7 @@ import type {
   ColorProfiles,
   GameLink,
   PerfFix,
+  PerfFixed,
   Precache,
   PerfReport,
   ColorState,
@@ -22,6 +23,7 @@ import type {
   News,
   Output,
   OutputChange,
+  OutputsTrial,
   SystemInfo,
   Tuning,
 } from "./types";
@@ -37,8 +39,11 @@ export const api = {
   setLanguage: (lang: Lang) => invoke<void>("set_language", { lang }),
 
   outputs: () => invoke<Output[]>("outputs"),
-  /** Applies the changes and reads the outputs back. */
-  applyOutputs: (changes: OutputChange[]) => invoke<Output[]>("apply_outputs", { changes }),
+  /** Shows the changes, to answer with `confirmOutputs`: without an answer the core puts
+   * the screens back, window open or not. */
+  tryOutputs: (changes: OutputChange[]) => invoke<OutputsTrial>("try_outputs", { changes }),
+  /** Keeps the change, or goes back. An error when it's too late to keep it. */
+  confirmOutputs: (keep: boolean) => invoke<Output[]>("confirm_outputs", { keep }),
 
   colorState: (output: string) => invoke<ColorState>("color_state", { output }),
   setColor: (output: string, adjust: ColorAdjust) => invoke<void>("set_color", { output, adjust }),
@@ -59,8 +64,7 @@ export const api = {
   /** Color profile for a game (null removes it), adds the launch option if missing. */
   linkGameColor: (appId: number, profile: string | null) => invoke<GameLink>("link_game_color", { appId, profile }),
   performanceReport: () => invoke<PerfReport>("performance_report"),
-  /** Returns what's left for the player to do (log back in...). */
-  performanceFix: (fixes: PerfFix[]) => invoke<string[]>("performance_fix", { fixes }),
+  performanceFix: (fixes: PerfFix[]) => invoke<PerfFixed>("performance_fix", { fixes }),
   /** Closes Steam, sets the launch option for these games, reopens Steam. */
   closeSteamAndWrap: (appIds: number[]) => invoke<number>("close_steam_and_wrap", { appIds }),
   saveColorProfile: (id: string | null, name: string, color: ColorAdjust, vibrance: number) =>
@@ -77,6 +81,9 @@ export const api = {
   saveGameSettings: (settings: GamesSettings) => invoke<void>("save_game_settings", { settings }),
   /** Adds (or removes) the Steam launch option, with Steam closed. */
   setWrapped: (appIds: number[], wrapped: boolean) => invoke<number>("set_wrapped", { appIds, wrapped }),
+
+  /** Cover Steam keeps on this PC for a game (data: URL), null without one. */
+  gameCover: (appId: number) => invoke<string | null>("game_cover", { appId }),
 
   mouseState: () => invoke<MouseState>("mouse_state"),
   /** Acceleration and sensitivity (libinput speed, -1 to 1), saved and reapplied at login. */
@@ -97,6 +104,8 @@ export const api = {
   installClips: () => invoke<void>("install_clips"),
   /** Opens a video or folder with the desktop's default app. */
   openClip: (path: string) => invoke<void>("open_clip", { path }),
+  /** A frame of a clip (data: URL), null if it can't be read. */
+  clipPicture: (path: string) => invoke<string | null>("clip_picture", { path }),
   openVice: () => invoke<void>("open_vice"),
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
 };

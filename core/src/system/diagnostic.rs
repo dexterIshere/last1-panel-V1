@@ -6,7 +6,7 @@
 
 use crate::exec::Exec;
 use crate::games::profile::LowLatency;
-use crate::i18n::t;
+use crate::i18n::{colon, gb, semicolon, t};
 use crate::settings::Settings;
 use crate::system::desktop::Desktop;
 use crate::system::game_context::GameContext;
@@ -211,8 +211,9 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// Panel Self Refresh off: on the kernel cmdline, or in modprobe.d (by Last1 Panel or by
-/// hand) for next boot.
-pub fn psr_off(cmdline: &Path, modprobe_d: &Path) -> bool {
+/// hand) for next boot. `limine`: CachyOS with Limine, where older versions left our file
+/// without managing to put it in the boot image, so it only counts if it says that was done.
+pub fn psr_off(cmdline: &Path, modprobe_d: &Path, limine: bool) -> bool {
     let off = |text: &str| {
         text.split_whitespace().any(|word| {
             word.ends_with("enable_psr=0")
@@ -223,8 +224,14 @@ pub fn psr_off(cmdline: &Path, modprobe_d: &Path) -> bool {
     };
     read(cmdline).is_some_and(|text| off(&text))
         || fs::read_dir(modprobe_d).into_iter().flatten().flatten().any(|entry| {
-            fs::read_to_string(entry.path())
-                .is_ok_and(|text| text.lines().any(|line| !line.starts_with('#') && off(line)))
+            let without_effect = |text: &str| {
+                limine
+                    && entry.file_name() == crate::system::repair::PSR_FILE
+                    && !text.contains(crate::system::repair::PSR_DONE)
+            };
+            fs::read_to_string(entry.path()).is_ok_and(|text| {
+                !without_effect(&text) && text.lines().any(|line| !line.starts_with('#') && off(line))
+            })
         })
 }
 
@@ -502,13 +509,18 @@ pub fn run(src: &Sources) -> Report {
         ));
     }
     if let Some(mb) = src.last_launch.as_ref().and_then(|last| last.shader_cache_mb) {
-        facts.push((t("Cache des shaders du dernier jeu", "Last game's shader cache"), format!("{mb} Mo")));
+        facts.push((
+            t("Cache des shaders du dernier jeu", "Last game's shader cache"),
+            t(&format!("{mb} Mo"), &format!("{mb} MB")),
+        ));
     }
 
     // Power mode: `performance` all the time (desktop installed by go-to-linux) or just while
-    // gaming (gtl-perf, game-performance). The power profile wins (amd-pstate and
-    // intel_pstate keep the `powersave` governor even in performance mode), else the
+    // gaming (gtl-perf, game-performance). The power profile wins if it has a performance
+    // mode (amd-pstate and intel_pstate keep the `powersave` governor even then), else the
     // governor. Nothing read, nothing to say.
+    let ppd = crate::games::launch::performance_profile(src.exec);
+    let power_profile = power_profile.filter(|_| ppd);
     let saving = match (&power_profile, &governor) {
         (Some(profile), _) => profile != "performance",
         (None, Some(governor)) => governor != "performance",
@@ -536,14 +548,13 @@ pub fn run(src: &Sources) -> Report {
     // (performance held during the game), else GameMode, which only changes the cpu mode for
     // users in its group (polkit rule)
     let wrapped = src.wrapped_games.is_some_and(|(wrapped, _)| wrapped > 0);
-    let ppd_tool = src.exec.which("powerprofilesctl").is_some();
     let gamemode = src.exec.which("gamemoderun").is_some();
     let gamemode_ready = gamemode && src.gamemode_allowed;
     facts.push((
         t("Pleine vitesse pendant les jeux", "Full speed while playing"),
         if during_games {
             "go-to-linux (gtl-perf)".to_string()
-        } else if ppd_tool {
+        } else if ppd {
             "Last1 Panel (power-profiles-daemon)".to_string()
         } else if gamemode_ready {
             "GameMode".to_string()
@@ -557,8 +568,12 @@ pub fn run(src: &Sources) -> Report {
         },
     ));
 
-    let by_panel = wrapped && (ppd_tool || gamemode_ready);
-    if saving && (during_games || by_panel) {
+    // a laptop with no game yet: the first one will go through it
+    let by_panel = (ppd || gamemode_ready) && (wrapped || (battery && src.wrapped_games.is_none()));
+    let full_speed_set = !saving || during_games || by_panel;
+    // the button that gives games full speed, when there's one to press
+    let mut full_speed = None;
+    if saving && full_speed_set {
         checks.push(check(
             "power",
             Level::Ok,
@@ -578,7 +593,7 @@ pub fn run(src: &Sources) -> Report {
     } else if saving {
         let current = power_profile.as_deref().or(governor.as_deref()).unwrap_or("?");
         // what's missing for full speed, and the button that sets it
-        let (reason, fix) = if gamemode && !src.gamemode_allowed {
+        let (reason, fix) = if gamemode && !src.gamemode_allowed && !ppd {
             (
                 t(
                     "GameMode est installé, mais votre compte n'est pas dans son groupe « gamemode » : sans lui, GameMode n'a pas le droit de passer le processeur en performance pendant les jeux.",
@@ -586,46 +601,33 @@ pub fn run(src: &Sources) -> Report {
                 ),
                 Some(Fix::GameMode),
             )
-        } else if power_profile.is_some() || !battery {
+        } else if !battery {
             (
                 t(
-                    &format!(
-                        "{}Sur un PC fixe, le mode performance tient le processeur à pleine vitesse, comme « Performances élevées » sous Windows.",
-                        if power_profile.is_none() {
-                            "Ni GameMode ni power-profiles-daemon : rien ne le passe en performance le temps des jeux. "
-                        } else {
-                            ""
-                        }
-                    ),
-                    &format!(
-                        "{}On a desktop PC, performance mode keeps the CPU at full speed, like Windows' “High performance”.",
-                        if power_profile.is_none() {
-                            "Neither GameMode nor power-profiles-daemon: nothing switches it to performance while playing. "
-                        } else {
-                            ""
-                        }
-                    ),
+                    "Sur un PC fixe, le mode performance tient le processeur à pleine vitesse, comme « Performances élevées » sous Windows.",
+                    "On a desktop PC, performance mode keeps the CPU at full speed, like Windows' “High performance”.",
                 ),
                 Some(Fix::Performance),
             )
-        } else if gamemode {
-            // the button is the match measuring one (same page)
+        } else if ppd || gamemode {
+            // never for good on a laptop: only during games
             (
                 t(
-                    "GameMode est prêt, mais aucun jeu ne passe encore par Last1 Panel pour s'en servir : le bouton « Activer pour tous les jeux » de cette page le règle.",
-                    "GameMode is ready, but no game goes through Last1 Panel yet to use it: this page's “Turn on for all games” button sets it.",
+                    "Last1 Panel le met à pleine vitesse pendant les jeux, chargeur branché, mais aucun jeu ne passe encore par lui.",
+                    "Last1 Panel sets it to full speed during games, charger plugged in, but no game goes through it yet.",
                 ),
-                None,
+                Some(Fix::WrapGames),
             )
         } else {
             (
                 t(
-                    "Ni GameMode ni power-profiles-daemon sur ce portable : GameMode le passerait en performance le temps de chaque jeu, sans vider la batterie le reste du temps.",
-                    "Neither GameMode nor power-profiles-daemon on this laptop: GameMode would switch it to performance for each game, without draining the battery the rest of the time.",
+                    "Rien ne le met à pleine vitesse pendant les jeux : GameMode le ferait le temps de chaque jeu, sans vider la batterie le reste du temps.",
+                    "Nothing sets it to full speed during games: GameMode would do it for each game, without draining the battery the rest of the time.",
                 ),
                 src.pacman.then_some(Fix::GameMode),
             )
         };
+        full_speed = fix;
         checks.push(Check {
             fix,
             ..check(
@@ -645,8 +647,9 @@ pub fn run(src: &Sources) -> Report {
     }
 
     // GameMode without its group can't put the game first (cpu, disk), even when
-    // performance mode comes from somewhere else
-    if gamemode && !src.gamemode_allowed && !checks.iter().any(|c| c.fix == Some(Fix::GameMode)) {
+    // performance mode comes from somewhere else. Last1 Panel only starts it for games when
+    // power-profiles-daemon can't do the job
+    if gamemode && !ppd && !src.gamemode_allowed && full_speed != Some(Fix::GameMode) {
         checks.push(Check {
             fix: Some(Fix::GameMode),
             ..check(
@@ -726,16 +729,28 @@ pub fn run(src: &Sources) -> Report {
 
     // NTSync: Windows sync primitives done by the kernel
     let ntsync = src.dev.join("ntsync");
-    checks.push(if !ntsync.exists() {
+    checks.push(if !ntsync.exists()
+        && src.exec.run("modinfo", &["-n".into(), "ntsync".into()]).is_ok_and(|output| !output.success())
+    {
+        // kernel without it (or updated since the PC started): no button can load it
+        check(
+            "ntsync",
+            Level::Info,
+            t("NTSync absent", "NTSync missing"),
+            t(
+                "Le noyau en cours ne l'a pas : il arrive avec une mise à jour du système, puis un redémarrage. En attendant, Proton s'en passe.",
+                "The running kernel doesn't have it: it comes with a system update, then a restart. Until then, Proton does without it.",
+            ),
+        )
+    } else if !ntsync.exists() {
         let mut detail = t(
             "Proton synchronise alors les fils des jeux sans l'aide du noyau : plus de travail pour le processeur.",
             "Proton then syncs game threads without the kernel's help: more CPU work.",
         );
 
         // already set for every boot (button) but not loaded this time: find out why from
-        // modinfo and the boot journal
+        // modprobe.d and the boot journal
         if Path::new("/etc/modules-load.d/last1-panel-ntsync.conf").exists() {
-            let module = src.exec.run("modinfo", &["-n".into(), "ntsync".into()]).is_ok_and(|o| o.success());
             let blocked = ntsync_blocker(
                 &["/etc/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"].map(Path::new),
                 &read(&src.proc_dir.join("cmdline")).unwrap_or_default(),
@@ -750,12 +765,7 @@ pub fn run(src: &Sources) -> Report {
                 .unwrap_or_default();
             detail = format!(
                 "{detail} {}",
-                if !module {
-                    t(
-                        "Réglé pour chaque démarrage, mais ce noyau n'a pas le module ntsync.",
-                        "Set for every boot, but this kernel has no ntsync module.",
-                    )
-                } else if let Some(blocker) = &blocked {
+                if let Some(blocker) = &blocked {
                     t(
                         &format!("Bloqué au démarrage par {blocker} : le bouton pose un service de démarrage qui le charge quand même."),
                         &format!("Blocked at boot by {blocker}: the button sets a boot service that loads it anyway."),
@@ -850,19 +860,14 @@ pub fn run(src: &Sources) -> Report {
     // discrete cards: PCIe link, Resizable BAR, driver. Not igpus, they have no slot or
     // memory of their own
     let several = src.gpus.iter().filter(|g| g.discrete()).count() > 1;
+    let laptop_pc = battery || crate::system::gpu::laptop(src.sys);
     for gpu in src.gpus.iter().filter(|g| g.discrete()) {
         let first = checks.len();
         let device = src.sys.join("bus/pci/devices").join(&gpu.pci_slot);
 
         // laptop: the card is soldered, often wired x8. Nothing to move or reseat, the link
         // is just a fact
-        let laptop = battery
-            || read(&src.sys.join("class/dmi/id/chassis_type"))
-                .is_some_and(|chassis| ["8", "9", "10", "14", "31", "32"].contains(&chassis.as_str()))
-            || gpu
-                .name
-                .as_deref()
-                .is_some_and(|name| ["Mobile", "Max-Q", "Laptop"].iter().any(|word| name.contains(word)));
+        let laptop = laptop_pc || gpu.made_for_laptops();
         if let Some(mut link) = slot_link(&device, gpu.vendor_id) {
             // card built for fewer lanes than it claims
             link.card = link.card.min(design_lanes(gpu.name.as_deref()));
@@ -1055,7 +1060,7 @@ pub fn run(src: &Sources) -> Report {
         if several {
             let name = gpu.name.clone().unwrap_or_else(|| gpu.card.clone());
             for check in &mut checks[first..] {
-                check.title = format!("{name} : {}", check.title);
+                check.title = format!("{name}{}{}", colon(), check.title);
             }
         }
     }
@@ -1144,8 +1149,8 @@ pub fn run(src: &Sources) -> Report {
                     )
                 } else {
                     t(
-                        &format!("{driver} : le plus récent d'après les listes de paquets du PC (sans pacman-contrib, pas vérifié en ligne)."),
-                        &format!("{driver}: the newest according to the PC's package lists (without pacman-contrib, not checked online)."),
+                        &format!("{driver} : le plus récent d'après la dernière recherche de mises à jour du PC."),
+                        &format!("{driver}: the newest according to the PC's last update search."),
                     )
                 },
             ));
@@ -1156,14 +1161,14 @@ pub fn run(src: &Sources) -> Report {
                 fix: (!src.go_to_linux).then_some(Fix::SystemUpdate),
                 ..check(
                     "driver-update",
-                    Level::Warning,
+                    if src.go_to_linux { Level::Info } else { Level::Warning },
                     t("Pilote graphique pas à jour", "Graphics driver not up to date"),
                     if src.go_to_linux {
-                        // go-to-linux offers it itself (its Update bubble), no need to offer it
-                        // twice
+                        // go-to-linux installs drivers as soon as they're out (update.sh --auto),
+                        // the player has nothing to do
                         t(
-                            &format!("Une version plus récente est dans les dépôts ({}) : go-to-linux la propose dans sa bulle « Mettre à jour ».", driver_updates.join(", ")),
-                            &format!("A newer version is in the repositories ({}): go-to-linux offers it in its “Update” bubble.", driver_updates.join(", ")),
+                            &format!("Une version plus récente est sortie ({}) : go-to-linux l'installe tout seul, hors des jeux.", driver_updates.join(", ")),
+                            &format!("A newer version is out ({}): go-to-linux installs it by itself, outside games.", driver_updates.join(", ")),
                         )
                     } else {
                         {
@@ -1193,24 +1198,17 @@ pub fn run(src: &Sources) -> Report {
             && let Some(installed) = packages::installed_version(src.exec, "nvidia-utils")
             && installed != running
         {
-            // on go-to-linux, it offers the restart itself
+            // on go-to-linux, its bubble offers the restart
             checks.push(Check {
                 fix: (!src.go_to_linux).then_some(Fix::Restart),
                 ..check(
                     "driver-restart",
                     Level::Info,
                     t(&format!("Pilote NVIDIA {installed} installé"), &format!("NVIDIA driver {installed} installed")),
-                    if src.go_to_linux {
-                        t(
-                            &format!("Le PC utilise encore le {running} : il prendra le nouveau au redémarrage, que go-to-linux propose."),
-                            &format!("The PC still uses {running}: it will load the new one at the restart go-to-linux offers."),
-                        )
-                    } else {
-                        t(
-                            &format!("Le PC utilise encore le {running} : il prendra le nouveau au redémarrage."),
-                            &format!("The PC still uses {running}: it will load the new one when it restarts."),
-                        )
-                    },
+                    t(
+                        &format!("Le PC utilise encore le {running} : il prendra le nouveau à son prochain démarrage."),
+                        &format!("The PC still uses {running}: it will load the new one the next time it starts."),
+                    ),
                 )
             });
         }
@@ -1339,7 +1337,7 @@ pub fn run(src: &Sources) -> Report {
             meminfo.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
         };
         if let Some(total) = kib("MemTotal:") {
-            facts.push((t("Mémoire", "Memory"), format!("{} Go", (total + 524_288) / 1_048_576)));
+            facts.push((t("Mémoire", "Memory"), gb((total + 524_288) / 1_048_576)));
         }
     }
 
@@ -1359,8 +1357,7 @@ pub fn run(src: &Sources) -> Report {
         let priority = fields.get(4).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         let name = fields.first().copied().unwrap_or_default();
         let gib = |kib: u64| (kib + 524_288) / 1_048_576;
-        let in_use = if used >= 524_288 { format!(", {} Go", gib(used)) } else { String::new() };
-        let in_use_en = in_use.replace("Go", "GB");
+        let in_use = if used >= 524_288 { format!(", {}", gb(gib(used))) } else { String::new() };
         if name.starts_with("/dev/zram") {
             zram_on = true;
             zram_kib += used;
@@ -1368,14 +1365,14 @@ pub fn run(src: &Sources) -> Report {
             zram_priority = zram_priority.min(priority);
             swaps.push(t(
                 &format!("zram {} Go (priorité {priority}{in_use})", gib(size)),
-                &format!("zram {} GB (priority {priority}{in_use_en})", gib(size)),
+                &format!("zram {} GB (priority {priority}{in_use})", gib(size)),
             ));
         } else {
             disk_kib += used;
             disk_priority = disk_priority.max(priority);
             swaps.push(t(
                 &format!("{name} {} Go (disque, priorité {priority}{in_use})", gib(size)),
-                &format!("{name} {} GB (disk, priority {priority}{in_use_en})", gib(size)),
+                &format!("{name} {} GB (disk, priority {priority}{in_use})", gib(size)),
             ));
         }
     }
@@ -1392,14 +1389,15 @@ pub fn run(src: &Sources) -> Report {
 
     if !swaps.is_empty() {
         let swappiness = read(&src.proc_dir.join("sys/vm/swappiness")).unwrap_or_else(|| "?".into());
-        facts.push((t("Échange", "Swap"), format!("{} ; vm.swappiness {swappiness}", swaps.join(" ; "))));
+        swaps.push(format!("vm.swappiness {swappiness}"));
+        facts.push((t("Échange", "Swap"), swaps.join(semicolon())));
     }
     let mem_total = read(&src.proc_dir.join("meminfo")).and_then(|m| {
         m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
     });
     let gib = |kib: u64| (kib + 524_288) / 1_048_576;
     if zram_kib >= 1_048_576 {
-        facts.push((t("Mémoire compressée (zram)", "Compressed memory (zram)"), format!("{} Go", gib(zram_kib))));
+        facts.push((t("Mémoire compressée (zram)", "Compressed memory (zram)"), gb(gib(zram_kib))));
     }
 
     // with zram on, disk only gets used once it's full (or keeps what was there before),
@@ -1567,18 +1565,32 @@ pub fn run(src: &Sources) -> Report {
             }
         }
 
-        // a match never seen in performance (the first sample can land before the mode
-        // switches)
+        // a match never seen in performance on the charger (the first sample can land before
+        // the mode switches). Those matches keep saying so once it's set
         if let Some(preference) = contexts
             .iter()
+            .filter(|c| !c.on_battery)
             .filter(|c| !c.cpu_preferences.is_empty() && !c.cpu_preferences.iter().any(|p| p == "performance"))
             .find_map(|c| c.cpu_preferences.first())
         {
-            fix = fix.or(Some(Fix::Performance));
-            remedies.push(t(
-                &format!("Il tourne au ralenti pendant les jeux ({preference}). Un clic le passe à pleine vitesse."),
-                &format!("It runs slowed down during games ({preference}). One click sets it to full speed."),
-            ));
+            if full_speed_set {
+                remedies.push(t(
+                    &format!(
+                        "Il tournait au ralenti pendant ces parties ({preference}) : c'est réglé pour les prochaines."
+                    ),
+                    &format!("It ran slowed down during those games ({preference}): that's set for the next ones."),
+                ));
+            } else {
+                fix = fix.or(full_speed);
+                let click = match full_speed {
+                    Some(_) => (" Un clic le met à pleine vitesse.", " One click sets it to full speed."),
+                    None => ("", ""),
+                };
+                remedies.push(t(
+                    &format!("Il tourne au ralenti pendant les jeux ({preference}).{}", click.0),
+                    &format!("It runs slowed down during games ({preference}).{}", click.1),
+                ));
+            }
         }
 
         if contexts.iter().any(|c| c.on_battery) {
@@ -1617,10 +1629,15 @@ pub fn run(src: &Sources) -> Report {
                     "It runs too hot and slows down: from the next game, Last1 Panel sets the Razer like Synapse on Windows (CPU Boost, fans at full speed) and checks it took it.",
                 ));
             }
-        } else if throttles > 0 {
+        } else if throttles > 0 && crate::system::gpu::laptop(src.sys) {
             remedies.push(t(
                 "Il chauffe trop et ralentit : surélevez l'arrière du portable et dégagez ses aérations.",
                 "It runs too hot and slows down: raise the back of the laptop and clear its vents.",
+            ));
+        } else if throttles > 0 {
+            remedies.push(t(
+                "Il chauffe trop et ralentit : enlevez la poussière du PC et de son ventilateur, et laissez de l'air autour.",
+                "It runs too hot and slows down: clear the dust from the PC and its fan, and leave some air around it.",
             ));
         }
 
@@ -1700,8 +1717,9 @@ pub fn run(src: &Sources) -> Report {
         let mut fix = None;
 
         // power limit under the card's max: the highest of right now (the button may have
-        // raised it since) and of the matches (outside games Dynamic Boost lowers it, 110 W
-        // on the desktop vs 130 W in game on a laptop)
+        // raised it since) and of the matches. Not on an NVIDIA laptop, which moves it by
+        // itself: the driver takes none from us
+        let ours = crate::system::gpu::games_gpu(src.gpus).is_none_or(|gpu| !gpu.power_set_by_laptop(laptop_pc));
         let now = crate::system::game_context::sample(src.sys, src.exec, src.gpus);
         let below = std::iter::once(now.gpu_power_limit.zip(now.gpu_power_limit_max))
             .chain(
@@ -1709,7 +1727,7 @@ pub fn run(src: &Sources) -> Report {
             )
             .flatten()
             .reduce(|(limit, max), (l, m)| (limit.max(l), max.max(m)))
-            .filter(|(limit, max)| *max > limit * 1.05);
+            .filter(|(limit, max)| ours && *max > limit * 1.05);
         if let Some((limit, max)) = below {
             fix = Some(Fix::GpuPowerMax);
             remedies.push(t(
@@ -1843,10 +1861,10 @@ pub fn run(src: &Sources) -> Report {
     Report { checks, facts, sessions, text, go_to_linux: src.go_to_linux }
 }
 
-fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) -> String {
+pub(crate) fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) -> String {
     let mut text = t("Last1 Panel — diagnostic des performances\n\n", "Last1 Panel — performance diagnostic\n\n");
     for (name, value) in facts {
-        text.push_str(&format!("{name} : {value}\n"));
+        text.push_str(&format!("{name}{}{value}\n", colon()));
     }
     text.push('\n');
     for check in checks {
@@ -1873,22 +1891,15 @@ fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) 
             };
             // frame gen on top of the measurement: average unknown
             let average = if s.generated_frames { "?".to_string() } else { s.fps_average.to_string() };
-            text.push_str(&format!(
-                "{} — {}, {} min : {} i/s (1 % : {}), {} {} %, {} {} % à {} MHz → {limit}\n",
-                s.program,
-                s.started,
-                s.minutes,
-                average,
-                s.fps_one_percent_low,
-                t("processeur", "CPU"),
-                s.cpu_load,
-                t("carte", "GPU"),
-                s.gpu_load,
-                s.gpu_clock
+            let GameSession { program, started, minutes, fps_one_percent_low: low, .. } = s;
+            let (cpu, gpu, clock) = (s.cpu_load, s.gpu_load, s.gpu_clock);
+            text.push_str(&t(
+                &format!("{program} — {started}, {minutes} min : {average} i/s (1 % : {low}), processeur {cpu} %, carte {gpu} % à {clock} MHz → {limit}\n"),
+                &format!("{program} — {started}, {minutes} min: {average} FPS (1 %: {low}), CPU {cpu} %, GPU {gpu} % at {clock} MHz → {limit}\n"),
             ));
             let details = session_details(s);
             if !details.is_empty() {
-                text.push_str(&format!("    {}\n", details.join(" ; ")));
+                text.push_str(&format!("    {}\n", details.join(semicolon())));
             }
         }
     }
@@ -2156,6 +2167,56 @@ mod tests {
         Pc { _dir: dir, sys, dev, proc_dir }
     }
 
+    /// powerprofilesctl on a CPU with a performance mode, now in `current`.
+    fn profiles(current: &str) -> FakeExec {
+        let list = "  performance:\n    CpuDriver:\tamd_pstate\n    Degraded:   no\n\n* balanced:\n\n  power-saver:\n";
+        FakeExec::new().on("powerprofilesctl", &format!("{current}\n")).on_args(
+            "powerprofilesctl",
+            &["list"],
+            crate::exec::Output { stdout: list.into(), ..Default::default() },
+        )
+    }
+
+    /// PC with nothing special: Plasma, pacman, every game through Last1 Panel, no match.
+    fn plain<'a>(pc: &'a Pc, exec: &'a FakeExec, settings: &'a Settings) -> Sources<'a> {
+        Sources {
+            sys: &pc.sys,
+            dev: &pc.dev,
+            proc_dir: &pc.proc_dir,
+            exec,
+            env: &|_| None,
+            next_login_env: &|_| None,
+            settings,
+            gpus: &[],
+            desktop: Desktop::Plasma,
+            default_proton: None,
+            recent_games: Vec::new(),
+            last_launch: None,
+            version: "0.1.0.r56".into(),
+            go_to_linux_version: None,
+            pcie_in_game: Vec::new(),
+            gamemode_allowed: true,
+            psr_off: false,
+            precache: None,
+            sessions: Vec::new(),
+            mangohud: true,
+            wrapped_games: Some((3, 3)),
+            go_to_linux: false,
+            can_zram: true,
+            pacman: true,
+            updates: Vec::new(),
+            minimal_textures: Vec::new(),
+            lowest_settings: Vec::new(),
+            lowerable_textures: Vec::new(),
+            textures_lowered: Vec::new(),
+        }
+    }
+
+    /// Level and button of one check of the report.
+    fn found(src: &Sources, id: &str) -> Option<(Level, Option<Fix>)> {
+        run(src).checks.into_iter().find(|c| c.id == id).map(|c| (c.level, c.fix))
+    }
+
     #[test]
     fn finds_what_costs_frames() {
         let pc = pc();
@@ -2181,7 +2242,7 @@ mod tests {
         write(device.join("resource1_resize"), "0000000000007fc0\n");
         let mut settings = Settings::default();
         settings.games.global.low_latency = LowLatency::On;
-        let exec = FakeExec::new().on("powerprofilesctl", "balanced\n");
+        let exec = profiles("balanced");
         let report = run(&Sources {
             sys: &pc.sys,
             dev: &pc.dev,
@@ -2279,7 +2340,7 @@ mod tests {
         // versions first so you see right away if the PC is up to date
         assert!(
             report.text.starts_with(
-                "Last1 Panel — diagnostic des performances\n\nLast1 Panel : 0.1.0.r56\ngo-to-linux : 2026.10.19-cf9724f\n"
+                "Last1 Panel — diagnostic des performances\n\nLast1 Panel : 0.1.0.r56\ngo-to-linux : 2026.10.19-cf9724f\n"
             ),
             "{}",
             report.text
@@ -2303,7 +2364,7 @@ mod tests {
             device.join("resource"),
             "0x00000000fb000000 0x00000000fbffffff 0x0000000000040200\n0x000000c000000000 0x000000c3ffffffff 0x000000000014220c\n",
         );
-        let exec = FakeExec::new().on("powerprofilesctl", "performance\n");
+        let exec = profiles("performance");
         let env = |name: &str| match name {
             "__GL_SHADER_DISK_CACHE_SIZE" => Some("12000000000".to_string()),
             "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP" => Some("1".to_string()),
@@ -2362,7 +2423,7 @@ mod tests {
         assert!(report.checks.iter().all(|c| c.level == Level::Ok), "{:#?}", report.checks);
         assert!(report.checks.iter().any(|c| c.id == "rebar" && c.detail.contains("16384")));
         assert!(report.text.contains("Cyberpunk 2077, il y a 3 h"), "{}", report.text);
-        assert!(report.text.contains("Cache des shaders du dernier jeu : 1840 Mo"), "{}", report.text);
+        assert!(report.text.contains("Cache des shaders du dernier jeu : 1840 Mo"), "{}", report.text);
 
         // launched by Last1 Panel 5 min ago with no MangoHud log: say so
         sources.last_launch = Some(LastLaunch {
@@ -2415,7 +2476,7 @@ mod tests {
         sources.sessions = sessions;
 
         // MangoHud 0.8.5: every match gets measured
-        let fixed = FakeExec::new().on("powerprofilesctl", "performance\n").on_args(
+        let fixed = profiles("performance").on_args(
             "pacman",
             &["-Q", "mangohud", "lib32-mangohud"],
             crate::exec::Output { status: 0, stdout: "mangohud 0.8.5-1\n".into(), stderr: String::new() },
@@ -2534,7 +2595,7 @@ mod tests {
         let swap = small.checks.iter().find(|c| c.id == "swap").unwrap();
         assert_eq!((swap.level, swap.fix), (Level::Warning, Some(Fix::Zram)));
         assert!(small.facts.iter().any(|(name, value)| name == "Échange"
-            && value.starts_with("zram 2 Go (priorité 100, 2 Go) ; /swapfile 16 Go (disque, priorité -2, 7 Go)")));
+            && value.starts_with("zram 2 Go (priorité 100, 2 Go) ; /swapfile 16 Go (disque, priorité -2, 7 Go)")));
 
         // 15 GB RAM, 15 GB zram full, 2 GB went to disk: twice the RAM
         write(pc.proc_dir.join("meminfo"), "MemTotal: 15700000 kB\n");
@@ -2670,19 +2731,19 @@ mod tests {
             timeline: Vec::new(),
             ..GameSession::default()
         };
-        let line = session_details(&session).join(" ; ");
+        let line = session_details(&session).join(" ; ");
         assert_eq!(
             line,
-            "dessinée par GeForce RTX 3070 Laptop GPU ; carte 79.4 W (au plus 80.1 W) ; carte jusqu'à 86 °C ; \
-             processeur jusqu'à 97 °C, 3100 MHz en moyenne ; processeur 35.2 W ; mode du PC balanced ; \
-             processeur en balance_performance ; limite de la carte 80 W sur 125 W possibles ; \
-             carte freinée : limite de puissance ; processeur limité à 35 W, 90 W en pointe ; \
-             processeur bridé par la chaleur ; Razer mode 4/4, processeur 3, carte 2 ; \
-             processeur pris par PioneerGame.exe 520 %, fossilize_repla 300 % ; Steam compilait des shaders ; échange jusqu'à 9.5 Go en mémoire compressée, 0 Go sur le disque ; \
-             mémoire prise par PioneerGame.exe 9.8 Go ; \
-             rangé en mémoire compressée : discord 1.2 Go ; \
-             à 12.5 souris Logitech USB Receiver (récepteur USB 046d:c547) débranché(e) ; \
-             Dynamic Boost (nvidia-powerd) arrêté ; \
+            "dessinée par GeForce RTX 3070 Laptop GPU ; carte 79.4 W (au plus 80.1 W) ; carte jusqu'à 86 °C ; \
+             processeur jusqu'à 97 °C, 3100 MHz en moyenne ; processeur 35.2 W ; mode du PC balanced ; \
+             processeur en balance_performance ; limite de la carte 80 W sur 125 W possibles ; \
+             carte freinée : limite de puissance ; processeur limité à 35 W, 90 W en pointe ; \
+             processeur bridé par la chaleur ; Razer mode 4/4, processeur 3, carte 2 ; \
+             processeur pris par PioneerGame.exe 520 %, fossilize_repla 300 % ; Steam compilait des shaders ; échange jusqu'à 9.5 Go en mémoire compressée, 0 Go sur le disque ; \
+             mémoire prise par PioneerGame.exe 9.8 Go ; \
+             rangé en mémoire compressée : discord 1.2 Go ; \
+             à 12.5 souris Logitech USB Receiver (récepteur USB 046d:c547) débranché(e) ; \
+             Dynamic Boost (nvidia-powerd) arrêté ; \
              image affichée par une autre puce (portable hybride)"
         );
 
@@ -2694,58 +2755,185 @@ mod tests {
     fn gamemode_needs_its_group() {
         // Arch desktop without power-profiles-daemon, governor on powersave
         let pc = pc();
+        let settings = Settings::default();
         write(pc.sys.join("devices/system/cpu/cpu0/cpufreq/scaling_governor"), "powersave\n");
         let gamemode = FakeExec::new().without("powerprofilesctl");
-        let power = |exec: &FakeExec, allowed: bool, battery: bool, pacman: bool| {
-            if battery {
-                write(pc.sys.join("class/power_supply/BAT0/type"), "Battery\n");
-            }
-            let report = run(&Sources {
-                sys: &pc.sys,
-                dev: &pc.dev,
-                proc_dir: &pc.proc_dir,
-                exec,
-                env: &|_| None,
-                next_login_env: &|_| None,
-                settings: &Settings::default(),
-                gpus: &[],
-                desktop: Desktop::Plasma,
-                default_proton: None,
-                recent_games: Vec::new(),
-                last_launch: None,
-                version: "0.1.0.r56".into(),
-                go_to_linux_version: None,
-                pcie_in_game: Vec::new(),
-                gamemode_allowed: allowed,
-                psr_off: false,
-                precache: None,
-                sessions: Vec::new(),
-                mangohud: true,
-                wrapped_games: Some((3, 3)),
-                go_to_linux: false,
-                can_zram: true,
-                pacman,
-                updates: Vec::new(),
-                minimal_textures: Vec::new(),
-                lowest_settings: Vec::new(),
-                lowerable_textures: Vec::new(),
-                textures_lowered: Vec::new(),
-            });
-            let check = report.checks.into_iter().find(|c| c.id == "power").unwrap();
-            (check.level, check.fix)
-        };
+        let power = |src: Sources| found(&src, "power").unwrap();
 
         // GameMode installed, user not in its group: the button adds them
-        assert_eq!(power(&gamemode, false, false, true), (Level::Warning, Some(Fix::GameMode)));
+        let outside = Sources { gamemode_allowed: false, ..plain(&pc, &gamemode, &settings) };
+        assert_eq!(power(outside), (Level::Warning, Some(Fix::GameMode)));
         // in the group: full speed while gaming
-        assert_eq!(power(&gamemode, true, false, true).0, Level::Ok);
+        assert_eq!(power(plain(&pc, &gamemode, &settings)).0, Level::Ok);
 
         // no GameMode: permanent performance mode on a desktop...
         let nothing = FakeExec::new().without("powerprofilesctl").without("gamemoderun");
-        assert_eq!(power(&nothing, true, false, true), (Level::Warning, Some(Fix::Performance)));
+        assert_eq!(power(plain(&pc, &nothing, &settings)), (Level::Warning, Some(Fix::Performance)));
         // ...and install GameMode on a laptop
-        assert_eq!(power(&nothing, true, true, true), (Level::Warning, Some(Fix::GameMode)));
-        assert_eq!(power(&nothing, true, true, false), (Level::Warning, None));
+        write(pc.sys.join("class/power_supply/BAT0/type"), "Battery\n");
+        assert_eq!(power(plain(&pc, &nothing, &settings)), (Level::Warning, Some(Fix::GameMode)));
+        let not_arch = Sources { pacman: false, ..plain(&pc, &nothing, &settings) };
+        assert_eq!(power(not_arch), (Level::Warning, None));
+    }
+
+    /// The button only shows when it changes something, and never leaves a laptop at full
+    /// speed outside games.
+    #[test]
+    fn full_speed_button_fits_the_pc() {
+        let pc = pc();
+        let settings = Settings::default();
+        let balanced = profiles("balanced");
+        let games = |wrapped| Sources { wrapped_games: wrapped, ..plain(&pc, &balanced, &settings) };
+        // desktop: full speed for good, unless the games already get it
+        assert_eq!(found(&games(Some((0, 3))), "power"), Some((Level::Warning, Some(Fix::Performance))));
+        assert_eq!(found(&games(Some((1, 3))), "power").unwrap().0, Level::Ok);
+
+        write(pc.sys.join("class/power_supply/BAT0/type"), "Battery\n");
+        assert_eq!(found(&games(Some((0, 3))), "power"), Some((Level::Warning, Some(Fix::WrapGames))));
+        // no game installed yet: nothing to click
+        assert_eq!(found(&games(None), "power").unwrap().0, Level::Ok);
+        // GameMode isn't the one used here: its group doesn't matter
+        let outside = Sources { gamemode_allowed: false, ..games(Some((3, 3))) };
+        assert_eq!((found(&outside, "power").unwrap().0, found(&outside, "gamemode")), (Level::Ok, None));
+
+        // power-profiles-daemon without a performance mode (older Ryzen): it can't do the job
+        write(pc.sys.join("devices/system/cpu/cpu0/cpufreq/scaling_governor"), "schedutil\n");
+        let no_mode = FakeExec::new().on("powerprofilesctl", "balanced\n").without("gamemoderun");
+        let laptop = plain(&pc, &no_mode, &settings);
+        assert_eq!(found(&laptop, "power"), Some((Level::Warning, Some(Fix::GameMode))));
+        // the governor says how fast it runs there, "balanced" is all the daemon ever answers
+        write(pc.sys.join("devices/system/cpu/cpu0/cpufreq/scaling_governor"), "performance\n");
+        assert_eq!(found(&laptop, "power"), Some((Level::Ok, None)));
+    }
+
+    /// A match played slowed down: the button is the power check's one, and only there when
+    /// that isn't set since.
+    #[test]
+    fn slow_cpu_in_a_past_match_has_a_button_only_if_it_would_still_be_slow() {
+        let pc = pc();
+        let settings = Settings::default();
+        let cpu = |exec: &FakeExec, wrapped: usize, on_battery: bool| {
+            let context = GameContext {
+                samples: 30,
+                on_battery,
+                cpu_preferences: vec!["balance_performance".into()],
+                ..Default::default()
+            };
+            let session = GameSession {
+                program: "PioneerGame.exe".into(),
+                minutes: 30.0,
+                limit: "cpu",
+                context: Some(context),
+                ..Default::default()
+            };
+            let src =
+                Sources { sessions: vec![session], wrapped_games: Some((wrapped, 3)), ..plain(&pc, exec, &settings) };
+            let check = run(&src).checks.into_iter().find(|c| c.id == "cpu-limited").unwrap();
+            (check.fix, check.detail)
+        };
+        let slow = cpu(&profiles("balanced"), 0, false);
+        assert_eq!(slow.0, Some(Fix::Performance));
+        assert!(slow.1.contains("Un clic le met à pleine vitesse"), "{}", slow.1);
+        // set since: nothing to click
+        for (exec, wrapped) in [(profiles("performance"), 0), (profiles("balanced"), 3)] {
+            let set = cpu(&exec, wrapped, false);
+            assert_eq!(set.0, None);
+            assert!(set.1.contains("c'est réglé pour les prochaines"), "{}", set.1);
+        }
+        // on battery the laptop slows it down on purpose
+        let battery = cpu(&profiles("balanced"), 0, true);
+        assert_eq!(battery.0, None);
+        assert!(battery.1.contains("chargeur branché") && !battery.1.contains("au ralenti"), "{}", battery.1);
+    }
+
+    /// The advice fits the PC: no "back of the laptop" on a desktop.
+    #[test]
+    fn heat_advice_tells_a_laptop_from_a_desktop() {
+        let pc = pc();
+        let settings = Settings::default();
+        let exec = profiles("performance");
+        let advice = |chassis: &str| {
+            write(pc.sys.join("class/dmi/id/chassis_type"), chassis);
+            let context = GameContext { samples: 30, cpu_thermal_throttles: 12, ..Default::default() };
+            let session = GameSession {
+                program: "PioneerGame.exe".into(),
+                minutes: 30.0,
+                limit: "cpu",
+                context: Some(context),
+                ..Default::default()
+            };
+            let src = Sources { sessions: vec![session], ..plain(&pc, &exec, &settings) };
+            run(&src).checks.into_iter().find(|c| c.id == "cpu-limited").unwrap().detail
+        };
+        assert!(advice("10").contains("l'arrière du portable"));
+        let desktop = advice("3");
+        assert!(desktop.contains("la poussière du PC") && !desktop.contains("portable"), "{desktop}");
+    }
+
+    /// go-to-linux installs drivers by itself: nothing to click, nothing to worry about.
+    #[test]
+    fn go_to_linux_installs_the_driver_by_itself() {
+        let pc = pc();
+        let settings = Settings::default();
+        let installed = crate::exec::Output { stdout: "nvidia-utils 600.10-1\n".into(), ..Default::default() };
+        let exec = profiles("performance").on_args("pacman", &["-Q", "nvidia-utils"], installed);
+        let gpus = [gpu("580.95.05")];
+        let src = Sources {
+            go_to_linux: true,
+            updates: vec!["nvidia-utils".into()],
+            gpus: &gpus,
+            ..plain(&pc, &exec, &settings)
+        };
+        let checks = run(&src).checks;
+        let find = |id: &str| checks.iter().find(|c| c.id == id).unwrap();
+        let update = find("driver-update");
+        assert_eq!((update.level, update.fix), (Level::Info, None));
+        assert!(update.detail.contains("go-to-linux l'installe tout seul"), "{}", update.detail);
+        let restart = find("driver-restart");
+        assert_eq!((restart.level, restart.fix), (Level::Info, None));
+        assert!(restart.detail.contains("à son prochain démarrage"), "{}", restart.detail);
+    }
+
+    /// The NVIDIA driver takes no power limit on a laptop, the button couldn't do anything.
+    #[test]
+    fn power_limit_button_leaves_nvidia_laptops_out() {
+        let pc = pc();
+        let settings = Settings::default();
+        let exec = profiles("performance");
+        let limited = |name: Option<&str>| {
+            let context =
+                GameContext { gpu_power_limit: Some(80.0), gpu_power_limit_max: Some(125.0), ..Default::default() };
+            let session = GameSession {
+                program: "PioneerGame.exe".into(),
+                minutes: 30.0,
+                limit: "gpu",
+                context: Some(context),
+                ..Default::default()
+            };
+            let gpus = [Gpu { name: name.map(str::to_string), ..gpu("615.71.09") }];
+            let src = Sources { sessions: vec![session], gpus: &gpus, ..plain(&pc, &exec, &settings) };
+            found(&src, "gpu-limited").unwrap()
+        };
+        assert_eq!(limited(Some("GeForce RTX 4070")), (Level::Warning, Some(Fix::GpuPowerMax)));
+        assert_eq!(limited(Some("GeForce RTX 3070 Mobile / Max-Q")), (Level::Ok, None));
+        // card pci.ids doesn't know yet: the chassis tells
+        assert_eq!(limited(None), (Level::Warning, Some(Fix::GpuPowerMax)));
+        write(pc.sys.join("class/dmi/id/chassis_type"), "10\n");
+        assert_eq!(limited(None), (Level::Ok, None));
+    }
+
+    /// No button for a module the running kernel doesn't have.
+    #[test]
+    fn ntsync_button_needs_the_module() {
+        let pc = pc();
+        let settings = Settings::default();
+        let has_it = profiles("performance");
+        assert_eq!(found(&plain(&pc, &has_it, &settings), "ntsync"), Some((Level::Warning, Some(Fix::Ntsync))));
+        let missing = profiles("performance").on_output(
+            "modinfo",
+            crate::exec::Output { status: 1, stderr: "Module ntsync not found.".into(), ..Default::default() },
+        );
+        assert_eq!(found(&plain(&pc, &missing, &settings), "ntsync"), Some((Level::Info, None)));
     }
 
     #[test]
@@ -3217,12 +3405,9 @@ mod tests {
         };
 
         // laptop on balanced, switched to performance while gaming
-        assert_eq!(
-            power(&FakeExec::new().on("powerprofilesctl", "balanced\n").on("systemctl", "active\n")),
-            Some(Level::Ok)
-        );
+        assert_eq!(power(&profiles("balanced").on("systemctl", "active\n")), Some(Level::Ok));
         // or by Last1 Panel (powerprofilesctl launch) for games it launches
-        assert_eq!(power(&FakeExec::new().on("powerprofilesctl", "balanced\n")), Some(Level::Ok));
+        assert_eq!(power(&profiles("balanced")), Some(Level::Ok));
         // nothing readable (VM): no opinion
         assert_eq!(power(&FakeExec::new().without("powerprofilesctl")), None);
     }
@@ -3302,11 +3487,15 @@ mod tests {
         fs::create_dir_all(&modprobe).unwrap();
         fs::write(&cmdline, "BOOT_IMAGE=/vmlinuz-linux-cachyos root=UUID=1 quiet\n").unwrap();
         fs::write(modprobe.join("nvidia.conf"), "options nvidia NVreg_PreserveVideoMemoryAllocations=1\n").unwrap();
-        assert!(!psr_off(&cmdline, &modprobe));
+        assert!(!psr_off(&cmdline, &modprobe, false));
         fs::write(&cmdline, "root=UUID=1 amdgpu.dcdebugmask=0x12\n").unwrap();
-        assert!(psr_off(&cmdline, &modprobe));
+        assert!(psr_off(&cmdline, &modprobe, false));
         fs::write(&cmdline, "root=UUID=1 quiet\n").unwrap();
         fs::write(modprobe.join("99-last1-panel-psr.conf"), "# off\noptions i915 enable_psr=0\n").unwrap();
-        assert!(psr_off(&cmdline, &modprobe));
+        assert!(psr_off(&cmdline, &modprobe, false));
+        // Limine: our file was left behind by a rebuild that failed. The player's own counts
+        assert!(!psr_off(&cmdline, &modprobe, true));
+        fs::write(modprobe.join("i915.conf"), "options i915 enable_psr=0\n").unwrap();
+        assert!(psr_off(&cmdline, &modprobe, true));
     }
 }

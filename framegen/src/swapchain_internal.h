@@ -46,6 +46,9 @@
 #define AFMF_GOVERNOR_LATE_FRAMES 30u
 #define AFMF_GOVERNOR_EARLY_FRAMES 15u
 #define AFMF_GOVERNOR_STEPS 3u
+/* Last1 Panel: a game under AFMF_MIN_FPS this many frames after the companions came back at most
+ * is there because of them; they stay away as long at first, then four times longer each time. */
+#define AFMF_FLOOR_FRAMES 120u
 /* Bytes and present modes a copied create chain may need. */
 #define AFMF_CHAIN_BYTES 1024u
 #define AFMF_MAX_PRESENT_MODES 8u
@@ -155,7 +158,7 @@ struct afmf_swapchain {
      * move it. */
     uint32_t governor_step;
     uint32_t late_streak, early_streak;
-    /* How many images go out per real frame (2..companions + 1) when the screen's refresh rate
+    /* How many images go out per real frame (1..companions + 1) when the screen's refresh rate
      * is known: never more than the screen can show. `blocked_ms` is what the application's
      * thread waited on the presentation engine since its last present (acquire, a full queue):
      * a game held back by the screen could make frames faster than its cadence says. */
@@ -165,7 +168,9 @@ struct afmf_swapchain {
     double blocked_ms;
     double blocked_ms_ema;
     bool under_floor; /* the real frame rate is below AFMF_MIN_FPS: no companions until it clears it by a margin */
-    uint64_t reduced_frames; /* presents that went out without a companion because of the step */
+    uint64_t floor_change; /* the present that last changed it */
+    uint64_t floor_rest;   /* and how many presents it lasts at least */
+    uint64_t reduced_frames; /* presents that went out without a companion: the screen has no room, under the floor, the step */
     double frame_ms_ema; /* smoothed time between the application's presents, for pacing */
 
     /* Presentation thread. Under Proton each vkQueuePresentKHR measured 170-400 us of host time

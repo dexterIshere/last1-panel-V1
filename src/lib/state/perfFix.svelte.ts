@@ -2,14 +2,14 @@
 // a system update can take ages. Coming back picks it up instead of starting another.
 
 import { api } from "$lib/api/ipc";
-import type { PerfFix } from "$lib/api/types";
+import type { PerfFix, PerfFixed } from "$lib/api/types";
 
 class PerfFixState {
   /** Fixes in progress (one, or all of them). */
   kinds = $state<PerfFix[]>([]);
-  running: Promise<string[]> | null = null;
+  running: Promise<PerfFixed> | null = null;
 
-  start(kinds: PerfFix[]): Promise<string[]> {
+  start(kinds: PerfFix[]): Promise<PerfFixed> {
     if (this.running) return this.running;
     this.kinds = kinds;
     this.running = api.performanceFix(kinds).finally(() => {

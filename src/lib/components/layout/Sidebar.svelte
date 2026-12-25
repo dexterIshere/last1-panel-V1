@@ -1,37 +1,28 @@
-<!-- Sidebar: logo, pages, GPU and desktop, language. -->
+<!-- Sidebar: a line per page, the same as in the go-to-linux window (icon, one or
+     two words). At the bottom, the update when there's one, the language, Quit. -->
 <script lang="ts">
+  import Icon from "$lib/components/ui/Icon.svelte";
   import Mark from "$lib/components/ui/Mark.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import { api, errorMessage } from "$lib/api/ipc";
+  import type { IconName } from "$lib/icons";
   import { i18n, t, type Lang } from "$lib/i18n.svelte";
   import { app, type Section } from "$lib/state/app.svelte";
-  import { Clapperboard, Cpu, Gamepad2, Gauge, Monitor, Mouse, Palette, Power, Usb } from "@lucide/svelte";
+  import { arrows } from "$lib/util/arrows";
 
-  const LANGS: Lang[] = ["fr", "en"];
+  const LANGS: { id: Lang; name: string }[] = [
+    { id: "fr", name: "Français" },
+    { id: "en", name: "English" },
+  ];
 
-  interface Page {
-    id: Section;
-    title: string;
-    detail: string;
-    icon: typeof Palette;
-  }
-
-  /** A page, or a group of pages (Hardware: display, mouse). */
-  const sections = $derived<(Page | { title: string; detail: string; icon: typeof Palette; pages: Page[] })[]>([
-    { id: "colors", title: t("Couleurs", "Colors"), detail: t("Gamma, contraste, vibrance", "Gamma, contrast, vibrance"), icon: Palette },
-    {
-      title: t("Matériel", "Hardware"),
-      detail: t("Écran, souris", "Screen, mouse"),
-      icon: Usb,
-      pages: [
-        { id: "display", title: t("Écran", "Screen"), detail: t("Définition, fréquence", "Resolution, refresh rate"), icon: Monitor },
-        { id: "mouse", title: t("Souris", "Mouse"), detail: t("Accélération, DPI", "Acceleration, DPI"), icon: Mouse },
-      ],
-    },
-    { id: "gpu", title: t("Carte graphique", "Graphics card"), detail: t("Puissance, ventilateurs", "Power, fans"), icon: Cpu },
-    { id: "games", title: t("Jeux", "Games"), detail: t("Réglages 3D par jeu", "Per-game 3D settings"), icon: Gamepad2 },
-    { id: "clips", title: t("Clips", "Clips"), detail: t("F8 : la dernière minute du jeu", "F8: the game's last minute"), icon: Clapperboard },
-    { id: "perf", title: t("Performances", "Performance"), detail: t("Diagnostic en jeu", "In-game diagnostic"), icon: Gauge },
+  const pages = $derived<{ id: Section; title: string; icon: IconName }[]>([
+    { id: "games", title: t("Jeux", "Games"), icon: "jeux" },
+    { id: "perf", title: t("Performances", "Performance"), icon: "performances" },
+    { id: "clips", title: "Clips", icon: "clips" },
+    { id: "colors", title: t("Couleurs", "Colors"), icon: "couleurs" },
+    { id: "display", title: t("Écran", "Screen"), icon: "ecran" },
+    { id: "mouse", title: t("Souris", "Mouse"), icon: "souris" },
+    { id: "gpu", title: t("Carte graphique", "Graphics card"), icon: "carte" },
   ]);
 
   let updating = $state(false);
@@ -48,87 +39,41 @@
       updating = false;
     }
   }
-
-  const desktop = $derived(
-    app.system?.desktop === "hyprland" ? "Hyprland" : app.system?.desktop === "plasma" ? "KDE Plasma" : t("Bureau non pris en charge", "Unsupported desktop"),
-  );
 </script>
 
 <aside class="sidebar">
   <div class="brand">
-    <Mark size={34} />
-    <div>
-      <strong class="brand__name">Last1 Panel</strong>
-      <span class="brand__by">{t("par Last1", "by Last1")}</span>
-    </div>
-    <div class="lang" role="group" aria-label={t("Langue", "Language")}>
-      {#each LANGS as lang (lang)}
-        <button class="lang__option mono" aria-pressed={i18n.lang === lang} onclick={() => app.setLanguage(lang)}>{lang.toUpperCase()}</button>
-      {/each}
-    </div>
+    <Mark size={32} />
+    <strong class="brand__name">Last1 Panel</strong>
   </div>
 
-  <nav aria-label={t("Réglages", "Settings")}>
-    <ul class="nav">
-      {#each sections as section (section.title)}
-        {@const Icon = section.icon}
+  <nav aria-label={t("Pages", "Pages")} use:arrows={"button"}>
+    <ul>
+      {#each pages as page (page.id)}
         <li>
-          {#if "pages" in section}
-            {@const open = section.pages.some((page) => page.id === app.section)}
-            <button class="nav__item" aria-expanded={open} class:nav__item--group={open} onclick={() => (app.section = section.pages[0].id)}>
-              <span class="nav__icon"><Icon size={18} /></span>
-              <span class="nav__text">
-                <span class="nav__title">{section.title}</span>
-                <span class="nav__detail">{section.detail}</span>
-              </span>
-            </button>
-            <ul class="nav nav--sub">
-              {#each section.pages as page (page.id)}
-                {@const PageIcon = page.icon}
-                <li>
-                  <button class="nav__item nav__item--sub" aria-current={app.section === page.id ? "page" : undefined} onclick={() => (app.section = page.id)}>
-                    <span class="nav__icon nav__icon--sub"><PageIcon size={15} /></span>
-                    <span class="nav__text">
-                      <span class="nav__title">{page.title}</span>
-                      <span class="nav__detail">{page.detail}</span>
-                    </span>
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {:else}
-            <button class="nav__item" aria-current={app.section === section.id ? "page" : undefined} onclick={() => (app.section = section.id)}>
-              <span class="nav__icon"><Icon size={18} /></span>
-              <span class="nav__text">
-                <span class="nav__title">{section.title}</span>
-                <span class="nav__detail">{section.detail}</span>
-              </span>
-            </button>
-          {/if}
+          <button class="item" aria-current={app.section === page.id ? "page" : undefined} onclick={() => app.open(page.id)}>
+            <Icon name={page.icon} />{page.title}
+          </button>
         </li>
       {/each}
     </ul>
   </nav>
 
-  <div class="pc">
-    {#each app.system?.gpus ?? [] as gpu (gpu.card)}
-      <div class="pc__gpu">
-        <span class="badge" class:badge--info={gpu.vendor === "nvidia"}>{gpu.vendor === "other" ? "GPU" : gpu.vendor.toUpperCase()}</span>
-        <span class="pc__name">{gpu.name ?? gpu.pciSlot}</span>
-        {#if (app.system?.gpus.length ?? 0) > 1}
-          <span class="pc__role">{gpu.games ? t("jeux", "games") : gpu.integrated ? t("intégrée", "integrated") : ""}</span>
-        {/if}
-        {#if gpu.driver}<span class="pc__driver mono">{gpu.driver}{gpu.driverVersion ? ` ${gpu.driverVersion}` : ""}</span>{/if}
-      </div>
-    {/each}
+  <div class="foot">
     {#if app.update}
-      <button class="btn btn--primary update" onclick={installUpdate} disabled={updating}>
-        {#if updating}<Spinner />{t("Mise à jour…", "Updating…")}{:else}{t(`Mettre à jour (${app.update})`, `Update (${app.update})`)}{/if}
+      {#if updateError}<p class="foot__error" role="alert">{updateError}</p>{/if}
+      <button class="btn btn--primary" onclick={installUpdate} disabled={updating} title={t(`Version ${app.update}`, `Version ${app.update}`)}>
+        {#if updating}<Spinner />{t("Mise à jour…", "Updating…")}{:else}<Icon name="maj" size={18} />{t("Mettre à jour", "Update")}{/if}
       </button>
-      {#if updateError}<p class="pc__meta update__error">{updateError}</p>{/if}
     {/if}
-    <div class="pc__foot">
-      <p class="pc__meta mono">{desktop} · v{app.system?.version ?? "0.1.0"}</p>
+    <div class="foot__line">
+      <div class="lang" role="group" aria-label={t("Langue", "Language")}>
+        {#each LANGS as lang (lang.id)}
+          <button class="lang__option" aria-pressed={i18n.lang === lang.id} aria-label={lang.name} lang={lang.id} onclick={() => app.setLanguage(lang.id)}>
+            {lang.id.toUpperCase()}
+          </button>
+        {/each}
+      </div>
       <button
         class="quit"
         onclick={() => api.quit()}
@@ -137,7 +82,7 @@
           "Closes the window and the icon by the clock. The icon comes back at the next login.",
         )}
       >
-        <Power size={14} />{t("Quitter", "Quit")}
+        <Icon name="eteindre" size={18} />{t("Quitter", "Quit")}
       </button>
     </div>
   </div>
@@ -146,219 +91,125 @@
 <style>
   .sidebar {
     display: flex;
-    flex-direction: column;
-    width: 17.5rem;
     flex: none;
-    padding: var(--space-5) var(--space-4);
-    border-right: 1px solid var(--color-border);
-    background: var(--color-sidebar);
+    flex-direction: column;
+    gap: 1.25rem;
+    width: 14.5rem;
+    padding: 0.75rem;
+    overflow-y: auto;
+    border-right: var(--border);
+    background: var(--color-bg);
   }
 
   .brand {
     display: flex;
     align-items: center;
     gap: var(--space-3);
-    padding: 0 var(--space-2) var(--space-5);
+    padding: 0.75rem 0.875rem 0.25rem;
   }
 
   .brand__name {
-    display: block;
     color: var(--color-heading);
-    font: var(--weight-display) var(--text-lg) / 1.2 var(--font-display);
-    letter-spacing: -0.01em;
+    font: var(--weight-display) 1.125rem / 1.2 var(--font-display);
+    letter-spacing: var(--tracking-tight);
   }
 
-  .brand__by {
-    color: var(--color-text-faint);
-    font: var(--text-xs) / 1.4 var(--font-body);
-  }
-
-  .lang {
-    display: flex;
-    flex: none;
-    margin-left: auto;
-    overflow: hidden;
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
-  }
-
-  .lang__option {
-    padding: 2px 6px;
-    border: 0;
-    background: transparent;
-    color: var(--color-text-faint);
-    font-size: var(--text-2xs);
-    cursor: pointer;
-  }
-
-  .lang__option[aria-pressed="true"] {
-    background: var(--color-surface-raised);
-    color: var(--color-heading);
-  }
-
-  .nav {
+  ul {
     display: grid;
-    gap: var(--space-1);
+    gap: 0.25rem;
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .nav__item {
-    position: relative;
+  .item {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
+    gap: 0.875rem;
     width: 100%;
-    padding: var(--space-3);
-    border: 1px solid transparent;
-    border-radius: var(--radius-md);
+    min-height: 3rem;
+    padding: 0 0.875rem;
+    border: 0;
     background: transparent;
+    color: var(--color-text-muted);
+    font-size: 0.9375rem;
     text-align: left;
     cursor: pointer;
     transition: background var(--duration-fast) var(--ease-out);
   }
 
-  .nav__item:hover {
+  .item:hover {
     background: var(--color-surface);
   }
 
-  .nav__item[aria-current="page"] {
-    border-color: var(--color-border);
-    background: var(--color-surface);
-  }
-
-  .nav__icon {
-    display: grid;
-    place-items: center;
-    width: 1.875rem;
-    height: 1.875rem;
-    flex: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-muted);
-  }
-
-  /* current page and open group in white (teal stays for the logo) */
-  .nav__item[aria-current="page"] .nav__icon {
-    border-color: var(--color-heading);
+  .item[aria-current="page"] {
     background: var(--color-surface-raised);
     color: var(--color-heading);
-  }
-
-  .nav__item[aria-current="page"] .nav__title {
-    color: var(--color-heading);
-  }
-
-  .nav__item--group .nav__icon {
-    border-color: var(--color-border-input);
-    color: var(--color-text);
-  }
-
-  .nav--sub {
-    margin: var(--space-1) 0 0 var(--space-5);
-    padding-left: var(--space-2);
-    border-left: 1px solid var(--color-border);
-  }
-
-  .nav__item--sub {
-    padding: var(--space-2) var(--space-3);
-  }
-
-  .nav__icon--sub {
-    width: 1.5rem;
-    height: 1.5rem;
-  }
-
-  .nav__text {
-    display: grid;
-    min-width: 0;
-  }
-
-  .nav__title {
     font-weight: 600;
   }
 
-  .nav__detail {
-    overflow: hidden;
-    color: var(--color-text-faint);
-    font-size: var(--text-xs);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .pc {
+  .foot {
     display: grid;
     gap: var(--space-2);
     margin-top: auto;
   }
 
-  .pc__gpu {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    align-items: center;
-    gap: 2px var(--space-2);
-    padding: var(--space-3);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-    background: var(--color-surface);
+  .foot__error {
+    padding: 0 0.875rem;
+    color: var(--color-danger);
+    font-size: var(--text-sm);
   }
 
-  .pc__name {
-    overflow: hidden;
-    font-weight: 600;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .pc__role {
-    color: var(--color-text-muted);
-    font-size: var(--text-xs);
-  }
-
-  .pc__driver {
-    grid-column: 2;
-    color: var(--color-text-faint);
-    font-size: var(--text-2xs);
-  }
-
-  .pc__meta {
-    padding: 0 var(--space-2);
-    color: var(--color-text-faint);
-    font-size: var(--text-2xs);
-  }
-
-  .pc__foot {
+  .foot__line {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
+  }
+
+  .lang {
+    display: flex;
+  }
+
+  .lang__option,
+  .quit {
+    min-width: 2.5rem;
+    min-height: 2.5rem;
+    border: 0;
+    background: transparent;
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .lang__option {
+    padding: 0 0.625rem;
+  }
+
+  .lang__option:first-child {
+    padding-left: 0.875rem;
+  }
+
+  .lang__option[aria-pressed="true"] {
+    color: var(--color-heading);
+    font-weight: 700;
   }
 
   .quit {
     display: inline-flex;
-    flex: none;
     align-items: center;
-    gap: 4px;
-    padding: 2px var(--space-2);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--color-text-faint);
-    font-size: var(--text-2xs);
-    cursor: pointer;
+    gap: var(--space-2);
+    padding: 0 0.75rem;
   }
 
+  .lang__option:hover,
   .quit:hover {
-    border-color: var(--color-danger-line);
-    color: var(--color-danger);
+    background: var(--color-surface);
+    color: var(--color-heading);
   }
 
-  .update {
-    justify-content: center;
-  }
-
-  .update__error {
-    color: var(--color-danger);
+  @media (forced-colors: active) {
+    .item[aria-current="page"] {
+      outline: 1px solid Highlight;
+    }
   }
 </style>

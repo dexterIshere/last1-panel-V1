@@ -1,5 +1,9 @@
-<!-- Slider with its label, value and a tick at the default value. -->
+<!-- Slider with its name, its value and a tick at the default value. What it does sits
+     behind the "i". -->
 <script lang="ts">
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import { t } from "$lib/i18n.svelte";
+
   let {
     label,
     value = $bindable(),
@@ -21,41 +25,77 @@
     defaultValue?: number;
     format?: (value: number) => string;
     disabled?: boolean;
-    hint?: string;
+    hint?: string | null;
     oninput?: (value: number) => void;
     onchange?: (value: number) => void;
   } = $props();
 
-  const id = `slider-${Math.random().toString(36).slice(2, 9)}`;
+  const id = $props.id();
+  let open = $state(false);
   /** Filled part (0 to 1), up to the center of the thumb. */
   const fill = $derived(Math.min(1, Math.max(0, (value - min) / (max - min))));
   const mark = $derived(defaultValue === undefined ? null : `calc(0.5rem + (100% - 1rem) * ${(defaultValue - min) / (max - min)})`);
 </script>
 
-<div class="field">
-  <div class="field__head">
-    <label class="field__label" for={id}>{label}</label>
-    <span class="field__value">{format(value)}</span>
+<div class="slider">
+  <div class="slider__head">
+    <label for="{id}-input">{label}</label>
+    {#if hint}
+      <button class="icon-btn" aria-expanded={open} aria-controls="{id}-hint" aria-label={t(`Détails : ${label}`, `Details: ${label}`)} onclick={() => (open = !open)}>
+        <Icon name="info" size={18} />
+      </button>
+    {/if}
+    <output for="{id}-input">{format(value)}</output>
   </div>
   <div class="track" class:track--disabled={disabled}>
     <span class="track__rail" aria-hidden="true"><span class="track__fill" style:--fill={fill}></span></span>
     {#if mark}<span class="track__default" style:left={mark} aria-hidden="true"></span>{/if}
     <input
-      {id}
+      id="{id}-input"
       type="range"
       {min}
       {max}
       {step}
       {disabled}
+      aria-valuetext={format(value)}
       bind:value
       oninput={() => oninput?.(value)}
       onchange={() => onchange?.(value)}
     />
   </div>
-  {#if hint}<span class="field__hint">{hint}</span>{/if}
+  {#if open && hint}<p id="{id}-hint">{hint}</p>{/if}
 </div>
 
 <style>
+  .slider {
+    display: grid;
+    /* the explanation open next to it doesn't stretch it */
+    align-content: start;
+  }
+
+  .slider__head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-height: 2.5rem;
+    color: var(--color-heading);
+    font-size: 0.9375rem;
+  }
+
+  label {
+    font-weight: 600;
+  }
+
+  output {
+    margin-left: auto;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  p {
+    color: var(--color-text-muted);
+  }
+
   .track {
     position: relative;
   }

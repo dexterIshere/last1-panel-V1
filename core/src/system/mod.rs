@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod diagnostic;
 pub mod edid;
 pub mod game_context;
+pub mod game_power;
 pub mod gpu;
 pub mod input_devices;
 pub mod packages;

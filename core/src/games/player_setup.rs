@@ -8,6 +8,7 @@
 //! can hold a login or a token).
 
 use super::steam::{self, Game};
+use crate::i18n::{colon, semicolon, t};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,7 @@ pub fn launch_options(options: &str, home: &str) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(&format!("(+ {arguments} argument(s) du jeu)"));
+        out.push_str(&t(&format!("(+ {arguments} argument(s) du jeu)"), &format!("(+ {arguments} game argument(s))")));
     }
     clip(out)
 }
@@ -147,7 +148,7 @@ fn optiscaler_settings(text: &str, home: &str) -> String {
             format!("{section}.{key}={value}")
         })
         .collect();
-    clip(set.join(" ; "))
+    clip(set.join(semicolon()))
 }
 
 /// Graphics setting keywords that matter for fps.
@@ -194,7 +195,7 @@ fn image_settings(text: &str) -> String {
             format!("{key}={value}")
         })
         .collect();
-    clip(set.join(" ; "))
+    clip(set.join(semicolon()))
 }
 
 /// GameUserSettings.ini of an Unreal Engine game, inside its Proton prefix.
@@ -214,16 +215,19 @@ fn unreal_config(root: &Path, app_id: u32) -> Option<PathBuf> {
 /// OptiScaler, graphics settings.
 pub fn facts(root: &Path, game: &Game, home: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let title = |what: &str| format!("{} : {what}", game.name);
+    let title = |what: &str| format!("{}{}{what}", game.name, colon());
 
     let options = launch_options(&game.launch_options, home);
     if !options.is_empty() {
-        out.push((title("options de lancement du joueur"), options));
+        out.push((title(&t("options de lancement du joueur", "player's launch options")), options));
     }
 
     let (files, optiscaler) = notable_files(&game.install_dir);
     if !files.is_empty() {
-        out.push((title("fichiers d'images dans son dossier"), clip(files.join(", "))));
+        out.push((
+            title(&t("fichiers d'images dans son dossier", "image files in its folder")),
+            clip(files.join(", ")),
+        ));
     }
     if let Some(settings) = optiscaler
         .and_then(|path| fs::read_to_string(path).ok())
@@ -238,7 +242,7 @@ pub fn facts(root: &Path, game: &Game, home: &str) -> Vec<(String, String)> {
         .map(|text| image_settings(&text))
         .filter(|s| !s.is_empty())
     {
-        out.push((title("réglages d'image"), settings));
+        out.push((title(&t("réglages d'image", "graphics settings")), settings));
     }
     out
 }
@@ -296,18 +300,18 @@ mod tests {
         assert_eq!(
             facts,
             [
-                ("ARC Raiders : options de lancement du joueur".to_string(), "PROTON_ENABLE_NVAPI=1".to_string()),
+                ("ARC Raiders : options de lancement du joueur".to_string(), "PROTON_ENABLE_NVAPI=1".to_string()),
                 (
-                    "ARC Raiders : fichiers d'images dans son dossier".to_string(),
+                    "ARC Raiders : fichiers d'images dans son dossier".to_string(),
                     "dxgi.dll, fakenvapi.ini, nvngx_dlssg.dll, optiscaler.ini".to_string()
                 ),
                 (
-                    "ARC Raiders : OptiScaler".to_string(),
-                    "FrameGen.FGType=optifg ; Upscalers.Dx12Upscaler=fsr31 ; Log.LogFile=~/jeu.log".to_string()
+                    "ARC Raiders : OptiScaler".to_string(),
+                    "FrameGen.FGType=optifg ; Upscalers.Dx12Upscaler=fsr31 ; Log.LogFile=~/jeu.log".to_string()
                 ),
                 (
-                    "ARC Raiders : réglages d'image".to_string(),
-                    "bUseVSync=False ; ResolutionSizeX=1920 ; ResolutionSizeY=1080 ; FrameRateLimit=185 ; DLSSMode=Performance ; bFrameGenerationEnabled=True ; sg.ResolutionQuality=66.5"
+                    "ARC Raiders : réglages d'image".to_string(),
+                    "bUseVSync=False ; ResolutionSizeX=1920 ; ResolutionSizeY=1080 ; FrameRateLimit=185 ; DLSSMode=Performance ; bFrameGenerationEnabled=True ; sg.ResolutionQuality=66.5"
                         .to_string()
                 ),
             ]

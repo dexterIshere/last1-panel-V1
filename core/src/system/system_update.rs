@@ -29,7 +29,15 @@ pub const GUARD: &str = r#"last1_syu() {
       fi
     fi
   fi
-  pacman -Syu "$@"
+  # the package lists of before come back if it fails: with newer ones over the same old
+  # system, the next install would take packages made for another one (partial upgrade)
+  lists=$(mktemp -d)
+  cp -a /var/lib/pacman/sync/. "$lists/" 2>/dev/null || true
+  done=0
+  pacman -Syu "$@" || done=$?
+  if [ "$done" -ne 0 ]; then cp -a "$lists/." /var/lib/pacman/sync/ 2>/dev/null || true; fi
+  rm -rf "$lists"
+  return "$done"
 }"#;
 
 /// The script with its `pacman -Syu` swapped for `last1_syu`, defined at the top.
@@ -107,5 +115,31 @@ esac"#,
         fs::write(home.join(".config/hypr/hyprland.lua"), "hl.config({})\n").unwrap();
         assert!(run().status.success());
         assert_eq!(fs::read_to_string(&log).unwrap().trim(), "-Syu --noconfirm");
+    }
+
+    /// An update that fails after refreshing the package lists puts the old ones back.
+    #[test]
+    fn failed_update_keeps_the_package_lists_of_the_installed_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display();
+        fs::create_dir_all(dir.path().join("sync")).unwrap();
+        let pacman = dir.path().join("pacman");
+        fs::write(
+            &pacman,
+            format!("#!/bin/sh\n[ \"$1\" = -Q ] && exit 1\necho new > {root}/sync/extra.db\n[ -e {root}/works ]\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&pacman, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let script =
+            guarded("set -e\npacman -Syu --noconfirm").replace("/var/lib/pacman", &dir.path().to_string_lossy());
+        let run = || {
+            fs::write(dir.path().join("sync/extra.db"), "old\n").unwrap();
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", &script]).env("PATH", format!("{root}:/usr/bin:/bin"));
+            (shell.status().unwrap().success(), fs::read_to_string(dir.path().join("sync/extra.db")).unwrap())
+        };
+        assert_eq!(run(), (false, "old\n".to_string()));
+        fs::write(dir.path().join("works"), "").unwrap();
+        assert_eq!(run(), (true, "new\n".to_string()));
     }
 }

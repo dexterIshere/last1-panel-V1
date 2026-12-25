@@ -1,8 +1,8 @@
 //! last1-panel-cli: everything that runs without the window.
 //!
 //!   last1-panel-cli run <game command…>      game launcher (Steam launch option
-//!                                            "$(command -v last1-panel-cli
-//!                                            && echo run) %command%")
+//!                                            "$(last1-panel-cli run) %command%",
+//!                                            where it first answers its own name)
 //!   last1-panel-cli apply [--delay S]        reapply settings now
 //!                                            (vibrance, color profiles)
 //!   last1-panel-cli watch                    background service: reapplies
@@ -10,6 +10,9 @@
 //!                                            screen is plugged or woken up,
 //!                                            tray icon, keeps the AppImage
 //!                                            up to date
+//!   last1-panel-cli give-back                put back what a game changed (cpu
+//!                                            limit, fans, apps' cpu share), run
+//!                                            by systemd when the service stops
 //!   last1-panel-cli update                   update the AppImage now
 //!   last1-panel-cli diagnostic [--json]      in-game performance, what's
 //!                                            holding this PC back (text report,
@@ -24,13 +27,14 @@
 use last1_panel_core::error::CoreResult;
 use last1_panel_core::exec::SystemExec;
 use last1_panel_core::games::launch::{self, Context};
-use last1_panel_core::games::smooth_motion;
+use last1_panel_core::games::{smooth_motion, steam};
 use last1_panel_core::i18n::{self, t};
 use last1_panel_core::panel::Panel;
 use last1_panel_core::settings::Settings;
 use last1_panel_core::system::desktop;
 use last1_panel_core::system::gpu::{self, SysPaths};
 use last1_panel_core::update;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
@@ -39,11 +43,26 @@ use std::time::Duration;
 
 fn main() -> ExitCode {
     i18n::init_from_env();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "run") {
+        start_anyway(std::env::args_os().skip(2).collect());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
         Some("apply") => apply(&args[1..]),
         Some("watch") => watch(),
+        // screens back as they were if nobody keeps the change (screen_trial.rs)
+        Some("screens-guard") => match Panel::system().guard_trial() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("last1-panel-cli: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("give-back") => {
+            game_power();
+            ExitCode::SUCCESS
+        }
         Some("update") => update_now(),
         Some("diagnostic") => {
             let report = Panel::system().performance_report();
@@ -104,9 +123,13 @@ fn update_check(json: bool) -> ExitCode {
         }
         Verdict::Blocked { reasons } => {
             if !json {
-                for reason in reasons {
-                    eprintln!("{reason}");
-                }
+                eprintln!("{}", update_check::why(&reasons));
+            }
+            ExitCode::from(1)
+        }
+        Verdict::Untried { reason } => {
+            if !json {
+                eprintln!("{}", update_check::why(&[reason]));
             }
             ExitCode::from(1)
         }
@@ -194,12 +217,41 @@ fn hypr_convert(args: &[String]) -> ExitCode {
     if config.problems.is_empty() && conversion.skipped.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
+/// From now on the game starts, whatever happens while we get it ready: if we crash (the
+/// hook runs before the abort) or something doesn't answer (disk, tool, graphics card
+/// waking up), it starts the way Steam asked, without our settings.
+fn start_anyway(command: Vec<OsString>) {
+    let game = move || {
+        if let Some((program, args)) = command.split_first() {
+            let error = Command::new(program).args(args).exec();
+            eprintln!("last1-panel-cli: {}: {error}", program.display());
+        }
+    };
+    let late = game.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(READY_WITHIN);
+        eprintln!("last1-panel-cli: still not ready, starting the game without our settings");
+        late();
+    });
+    let message = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        message(panic);
+        game();
+    }));
+}
+
+/// Getting a game ready takes well under a second.
+const READY_WITHIN: Duration = Duration::from_secs(10);
+
 /// Starts the game with our settings. The game always starts, if the
 /// settings can't be read it just runs as is.
 fn run(command: &[String]) -> ExitCode {
     let Some((program, rest)) = command.split_first() else {
-        eprintln!("last1-panel-cli run : {}", t("commande du jeu manquante", "missing game command"));
-        return ExitCode::from(2);
+        // the launch option asks who starts the game (games/steam.rs)
+        if let Some(answer) = std::env::args().next().and_then(|name| steam::answer(&name)) {
+            println!("{answer}");
+        }
+        return ExitCode::SUCCESS;
     };
 
     let settings = Settings::load();
@@ -209,11 +261,10 @@ fn run(command: &[String]) -> ExitCode {
     };
     let gpus = gpu::detect(&SysPaths::default());
     let proton = launch::is_proton(command);
-    let tools: Vec<String> = ["powerprofilesctl", "systemd-inhibit", "gamemoderun", "dlss-swapper", "mangohud"]
-        .iter()
-        .filter(|tool| last1_panel_core::exec::which(tool).is_some())
-        .map(|tool| tool.to_string())
-        .collect();
+    let tools = launch::working_aids(
+        &SystemExec { timeout: Duration::from_secs(5), ..SystemExec::default() },
+        last1_panel_core::system::game_context::on_battery(std::path::Path::new("/sys")),
+    );
 
     // smooth motion only where it actually works (games/smooth_motion.rs)
     let smooth = smooth_motion_decision(command, proton, &profile, &gpus, &tools);
@@ -235,15 +286,7 @@ fn run(command: &[String]) -> ExitCode {
         mangohud_hides_logging = measure::hides_while_logging(version);
         let shown = version.map_or_else(|| "?".to_string(), |(a, b, c)| format!("{a}.{b}.{c}"));
         measure_line = Some(if measure::costly(&gpus, version) {
-            let game = launch::steam_app_id(|name| std::env::var(name).ok()).map_or_else(
-                || {
-                    std::path::Path::new(program)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                },
-                |id| id.to_string(),
-            );
+            let game = measure::turn_name(launch::steam_app_id(|name| std::env::var(name).ok()), command);
             skip_measure = !measure::take_turn(&last1_panel_core::paths::measure_turns_file(), &game);
             format!("{} (MangoHud {shown})", if skip_measure { "skipped" } else { "1-in-5" })
         } else {
@@ -267,7 +310,7 @@ fn run(command: &[String]) -> ExitCode {
     // game color profile, only in its own window (vkBasalt). If that fails the
     // game just gets the screen's colors
     if let Some(color) = profile.color_profile.as_deref().and_then(|id| settings.color_profile(id)) {
-        match last1_panel_core::color::lut::game_environment(&settings, color) {
+        match last1_panel_core::color::lut::game_environment(&settings, &outputs, color) {
             Ok(vars) => plan.env.extend(vars),
             Err(error) => eprintln!("last1-panel-cli: color profile: {error}"),
         }
@@ -323,13 +366,24 @@ fn run(command: &[String]) -> ExitCode {
         {
             fg_profile.frame_generation = Some(true);
         }
+        let mut refresh_hz = None;
         let decision = framegen::decide(
             &fg_profile,
             framegen::tester(std::path::Path::new("/var/lib/gtl")),
             framegen::installed(&data),
             framegen::lsfg_installed(&data) || smooth_motion::lsfg_env(|name| std::env::var(name).ok()),
             framegen::smooth_motion(&env, |name| std::env::var(name).ok()),
-        );
+        )
+        .and_then(|()| {
+            // no main screen (Hyprland): the game opens on the one in use
+            refresh_hz = framegen::screen_refresh_hz(&outputs, || {
+                use last1_panel_core::games::screen;
+                let desktop = last1_panel_core::system::desktop::Desktop::detect();
+                let exec = SystemExec { timeout: Duration::from_secs(2), ..SystemExec::default() };
+                Some(screen::find(&exec, desktop, std::path::Path::new("/proc"), &outputs)?.screen)
+            });
+            framegen::room_for_more(refresh_hz)
+        });
         let log = decision.ok().and_then(|()| {
             let game = std::env::var("SteamAppId").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| {
                 std::path::Path::new(program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -342,7 +396,7 @@ fn run(command: &[String]) -> ExitCode {
             decision,
             log.as_deref(),
             framegen::under_gamescope(command),
-            framegen::screen_refresh_hz(&outputs),
+            refresh_hz,
         );
         // the plan, read back from the game by the service, so the run report
         // can say if frame generation actually kicked in
@@ -434,7 +488,6 @@ fn smooth_motion_decision(
 /// closed. Prints how many options changed. Exits 0 when done or nothing to do,
 /// 3 if Steam is running (nothing written), 1 on error.
 fn wrap_games() -> ExitCode {
-    use last1_panel_core::games::steam;
     let proc_dir = std::path::Path::new("/proc");
     let nothing = |why: String| {
         eprintln!("{why}");
@@ -513,14 +566,14 @@ fn apply(args: &[String]) -> ExitCode {
     {
         std::thread::sleep(Duration::from_secs(seconds.min(60)));
     }
-    if apply_until_ready(10) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if apply_until_ready(10, false) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Reapplies settings. A screen the desktop hasn't turned on yet (right after
 /// login, or on wake) gets retried every 3s.
-fn apply_until_ready(tries: u32) -> bool {
+fn apply_until_ready(tries: u32, playing: bool) -> bool {
     for attempt in 1..=tries {
-        let problems = Panel::session().apply_saved();
+        let problems = Panel::session().apply_saved(playing);
         if problems.is_empty() {
             return true;
         }
@@ -534,11 +587,87 @@ fn apply_until_ready(tries: u32) -> bool {
     false
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Plugged {
     Screen,
     Input,
 }
+
+/// The player's screens and mice, kept as they were set. Whatever writes a file
+/// or redraws the screen waits for the end of the game.
+#[derive(Default)]
+struct Kept {
+    repaired: bool,
+    /// Something to do again once out of the game.
+    waiting: bool,
+    /// monitors.conf when we were last done with it: go-to-linux writes it at
+    /// login and Windows+P whenever, without the colors.
+    screens_file: Option<std::time::SystemTime>,
+}
+
+impl Kept {
+    fn screens_file() -> Option<std::time::SystemTime> {
+        let file = last1_panel_core::paths::user_config_dir().join("hypr/monitors.conf");
+        std::fs::metadata(file).and_then(|meta| meta.modified()).ok()
+    }
+
+    fn repair(&mut self) {
+        match Panel::session().repair_screens() {
+            Ok(()) => self.repaired = true,
+            Err(error) => eprintln!("last1-panel-cli watch: {error}"),
+        }
+    }
+
+    fn put_back(&mut self, what: Plugged, tries: u32) {
+        let playing = in_game();
+        if !playing && !self.repaired {
+            self.repair();
+        }
+        if what == Plugged::Screen {
+            // pointer gets reapplied with the rest
+            let ready = apply_until_ready(tries, playing);
+            // desktop not answering yet the first time
+            if ready && !playing && !self.repaired {
+                self.repair();
+            }
+            self.screens_file = Self::screens_file();
+        } else if let Err(error) = Panel::session().reapply_pointer(playing) {
+            eprintln!("last1-panel-cli watch: {error}");
+        }
+        self.waiting |= playing;
+    }
+
+    /// Every now and then: a change nobody answered (window and guard gone),
+    /// what waited for the end of the game, a monitors.conf written elsewhere.
+    fn catch_up(&mut self) {
+        if last1_panel_core::screen_trial::pending(&last1_panel_core::paths::config_dir()) {
+            if let Err(error) = Panel::session().watch_trial(std::time::SystemTime::now()) {
+                eprintln!("last1-panel-cli watch: {error}");
+            }
+            return;
+        }
+        let rewritten = self.screens_file != Self::screens_file();
+        if !(self.waiting || rewritten) || in_game() {
+            return;
+        }
+        if self.waiting {
+            self.waiting = false;
+            self.put_back(Plugged::Screen, 1);
+        } else {
+            for problem in Panel::session().restore_colors() {
+                eprintln!("last1-panel-cli watch: {problem}");
+            }
+            self.screens_file = Self::screens_file();
+        }
+    }
+}
+
+fn in_game() -> bool {
+    last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some()
+}
+
+/// Between two looks at what waits (`Kept::catch_up`).
+const CATCH_UP: Duration = Duration::from_secs(15);
 
 /// Background service (last1-panel-apply.service). NVIDIA vibrance gets lost on
 /// reboot and when a screen is replugged, so it's reapplied at login and on
@@ -570,6 +699,7 @@ fn watch() -> ExitCode {
         ));
     }
     std::thread::spawn(keep_hyprland_config);
+    std::thread::spawn(restart_fans);
     drop_shadowing_cli();
     std::thread::spawn(forget_shared_reports);
     std::thread::spawn(watch_updates);
@@ -579,7 +709,12 @@ fn watch() -> ExitCode {
     std::thread::spawn(clips);
     let tray = last1_panel_core::tray::spawn();
     std::thread::sleep(Duration::from_secs(3));
-    apply_until_ready(20);
+    // change left on screen by a power cut or a restart of this service
+    if let Err(error) = Panel::session().guard_trial() {
+        eprintln!("last1-panel-cli watch: {error}");
+    }
+    let mut kept = Kept::default();
+    kept.put_back(Plugged::Screen, 20);
 
     let child = Command::new("udevadm")
         .args(["monitor", "--kernel", "--subsystem-match=drm", "--subsystem-match=input"])
@@ -590,7 +725,8 @@ fn watch() -> ExitCode {
         eprintln!("last1-panel-cli watch: no udevadm, settings applied only once");
         // tray icon stays up
         loop {
-            std::thread::park();
+            std::thread::sleep(CATCH_UP);
+            kept.catch_up();
         }
     };
     let (events, received) = mpsc::channel();
@@ -610,18 +746,24 @@ fn watch() -> ExitCode {
             }
         }
     });
-    // one plug fires a bunch of events, wait until they settle
-    while let Ok(first) = received.recv() {
-        let mut screens = first == Plugged::Screen;
+    loop {
+        let mut plugged = match received.recv_timeout(CATCH_UP) {
+            Ok(first) => first,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kept.catch_up();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // one plug fires a bunch of events, wait until they settle
         while let Ok(event) = received.recv_timeout(Duration::from_secs(2)) {
-            screens |= event == Plugged::Screen;
+            if event == Plugged::Screen {
+                plugged = event;
+            }
         }
-        if screens {
-            // pointer gets reapplied with the rest
-            apply_until_ready(5);
+        kept.put_back(plugged, 5);
+        if plugged == Plugged::Screen {
             tray.screens_changed();
-        } else if let Err(error) = Panel::session().reapply_pointer() {
-            eprintln!("last1-panel-cli watch: {error}");
         }
     }
     let _ = child.kill();
@@ -665,25 +807,21 @@ fn clip_key(word: Option<&str>) -> ExitCode {
     }
 }
 
-/// F8 and F9 as desktop shortcuts (clip_keys.rs), once gpu-screen-recorder is
-/// there. Checked again every call: a Hyprland reload drops runtime binds, the
-/// desktop may come up after the service.
-fn bind_clip_keys() {
+/// F8 and F9 as desktop shortcuts (clip_keys.rs). Checked again every call: a Hyprland
+/// reload drops runtime binds, the desktop may come up after the service.
+fn bind_clip_keys(keys: &[last1_panel_core::clips::Key]) {
     use last1_panel_core::clip_keys::ClipKeys;
-    if !last1_panel_core::clips::installed() {
-        return;
-    }
     let session = desktop::session_env();
     let lookup = |name: &str| session.get(name).cloned().or_else(|| std::env::var(name).ok());
     let desktop = desktop::Desktop::from_env(lookup);
     let exec = SystemExec { timeout: Duration::from_secs(60), env: session.clone().into_iter().collect() };
-    let keys = ClipKeys {
+    let shortcuts = ClipKeys {
         exec: &exec,
         hypr_dir: last1_panel_core::paths::user_config_dir().join("hypr"),
         applications: last1_panel_core::paths::data_home().join("applications"),
         cli: last1_panel_core::paths::cli(),
     };
-    if let Err(error) = keys.ensure(desktop) {
+    if let Err(error) = shortcuts.ensure(desktop, keys) {
         eprintln!("last1-panel-cli watch: F8/F9: {error}");
     }
 }
@@ -692,8 +830,11 @@ fn bind_clip_keys() {
 /// game runs, F8 saves it, F9 starts or stops a recording. Stopped outside
 /// games so nothing from the desktop gets kept.
 fn clips() {
+    use last1_panel_core::clip_recorder::GameClips;
     use last1_panel_core::clips::{self, Key};
-    let home = last1_panel_core::paths::home_dir();
+    use last1_panel_core::games::{running, screen};
+    use std::path::Path;
+    use std::time::Instant;
     let (keys, pressed) = mpsc::channel();
     let socket = clips::socket_path(&clips::runtime_dir());
     // the recorder loop below keeps going even if the socket can't be set up
@@ -704,84 +845,68 @@ fn clips() {
         }
     });
     let script = last1_panel_core::paths::cache_dir().join("clip-saved.sh");
-    let mut recorder: Option<std::process::Child> = None;
-    let mut recording = false;
-    let mut retry_at = std::time::Instant::now();
-    let mut bind_at = std::time::Instant::now();
-    let signal = |child: &std::process::Child, signal: i32| {
-        // SAFETY: kill(2) on a process we spawned ourselves
-        unsafe { libc::kill(child.id() as i32, signal) };
-    };
+    write_clip_script(&script);
+    let mut game = GameClips::new(clips::dir(&last1_panel_core::paths::home_dir()), script);
+    // screens and their place on the desktop, asked once per game
+    let mut outputs = None;
+    let started = Instant::now();
+    let mut check_at = started;
+    let mut vice = false;
+    let mut bound: &[Key] = &[];
     loop {
-        match pressed.recv_timeout(Duration::from_secs(2)) {
-            Ok(Key::Clip) => {
-                if let Some(child) = &recorder {
-                    signal(child, libc::SIGUSR1);
-                }
-            }
+        match pressed.recv_timeout(Duration::from_secs(5)) {
+            Ok(Key::Clip) => game.save(),
             Ok(Key::Record) => {
-                if let Some(child) = &recorder {
-                    signal(child, libc::SIGRTMIN());
-                    recording = !recording;
-                    desktop::notify(&if recording {
-                        t("Enregistrement lancé (F9 pour l'arrêter).", "Recording started (F9 to stop it).")
-                    } else {
-                        t(
-                            "Enregistrement arrêté : la vidéo arrive dans Clips.",
-                            "Recording stopped: the video is coming to Clips.",
-                        )
-                    });
+                if let Some(video) = game.video() {
+                    desktop::notify(&video.text());
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if std::time::Instant::now() >= bind_at {
-            bind_clip_keys();
-            bind_at = std::time::Instant::now() + Duration::from_secs(15);
+        let enabled = Settings::load().clips != Some(false) && clips::installed();
+        let check = Instant::now() >= check_at;
+        if check {
+            vice = clips::vice_in_use();
         }
-        if let Some(child) = recorder.as_mut()
-            && child.try_wait().ok().flatten().is_some()
-        {
-            recorder = None;
-            recording = false;
-            retry_at = std::time::Instant::now() + Duration::from_secs(60);
+        let wanted = if vice && clips::vice_reads_keys(Path::new("/")) {
+            &[]
+        } else {
+            last1_panel_core::clip_keys::wanted(enabled, vice)
+        };
+        if check || wanted != bound {
+            bind_clip_keys(wanted);
+            bound = wanted;
+            // the desktop comes up in the first moments
+            let settling = started.elapsed() < Duration::from_secs(120);
+            check_at = Instant::now() + Duration::from_secs(if settling { 15 } else { 60 });
         }
-        let wanted = Settings::load().clips != Some(false)
-            && clips::installed()
-            && last1_panel_core::games::steam::game_running(std::path::Path::new("/proc"));
-        // Vice handles clips: it keeps its keys, we don't start anything
-        if wanted && recorder.is_none() && std::time::Instant::now() >= retry_at && clips::vice_in_use() {
-            retry_at = std::time::Instant::now() + Duration::from_secs(60);
-        } else if wanted && recorder.is_none() && std::time::Instant::now() >= retry_at {
-            let dir = clips::dir(&home);
-            let _ = std::fs::create_dir_all(&dir);
-            let cli = std::env::current_exe().unwrap_or_else(|_| "last1-panel-cli".into());
-            let _ = std::fs::write(&script, format!("#!/bin/sh\nexec '{}' clip-saved \"$@\"\n", cli.display()));
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-            }
-            let args = clips::command(&dir, &script);
-            let mut command = Command::new(&args[0]);
-            command
-                .args(&args[1..])
-                .envs(last1_panel_core::system::desktop::session_env())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            last1_panel_core::exec::without_appimage_env(&mut command);
-            recorder = command.spawn().ok();
-            if recorder.is_none() {
-                retry_at = std::time::Instant::now() + Duration::from_secs(60);
-            }
-        } else if !wanted && let Some(mut child) = recorder.take() {
-            // SIGINT so a recording in progress gets finished and kept
-            signal(&child, libc::SIGINT);
-            let _ = child.wait();
-            recording = false;
+        // Vice does the clips: nothing of ours
+        if enabled && !vice && running::find(Path::new("/proc")).is_some() {
+            game.follow(desktop::session_env, || {
+                if !screen::several(Path::new("/sys")) {
+                    return None;
+                }
+                let panel = Panel::session();
+                let outputs = outputs.get_or_insert_with(|| panel.outputs().unwrap_or_default());
+                screen::find(panel.exec.as_ref(), panel.desktop, Path::new("/proc"), outputs)
+            });
+        } else {
+            game.stop();
+            outputs = None;
         }
     }
+}
+
+/// What the recorder runs with each video it saves.
+fn write_clip_script(script: &std::path::Path) {
+    let cli = std::env::current_exe().unwrap_or_else(|_| "last1-panel-cli".into());
+    if let Some(dir) = script.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(script, format!("#!/bin/sh\nexec '{}' clip-saved \"$@\"\n", cli.display()));
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755));
 }
 
 /// A video was just saved: rename it after the game and tell the player.
@@ -806,8 +931,25 @@ fn clip_saved(args: &[String]) -> ExitCode {
 /// Waits for the current game to end, so background jobs hitting the disk or
 /// network never land mid-game.
 fn wait_for_no_game() {
-    while last1_panel_core::games::steam::game_running(std::path::Path::new("/proc")) {
+    while in_game() {
         std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// Fans an older version of ours let the player stop for good, handed back to
+/// the card. LACT can start after us.
+fn restart_fans() {
+    use last1_panel_core::tuning::lact::Lact;
+    for _ in 0..10 {
+        match Lact::connect().and_then(|lact| lact.restart_fans()) {
+            Ok(cards) => {
+                for card in cards {
+                    eprintln!("last1-panel-cli: {card}: fans were stopped, back to automatic");
+                }
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(30)),
+        }
     }
 }
 
@@ -836,17 +978,20 @@ fn drop_shadowing_cli() {
 /// if that version is running. The Signal desktop is go-to-linux's job.
 /// Deprecated settings from an older conversion get cleaned up at startup.
 fn keep_hyprland_config() {
-    use last1_panel_core::display::hypr_migrate;
+    use last1_panel_core::display::{hypr_migrate, hypr_overlay};
+    use std::path::Path;
+    use std::time::SystemTime;
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
     let hypr_dir = home.join(".config/hypr");
     let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
     let reload = || {
         // only a Hyprland that reads Lua, a 0.56 still running keeps
         // hyprland.conf until next login
-        let running = last1_panel_core::display::hypr_health::read(&exec);
-        let lua = running.is_some_and(|h| last1_panel_core::system::update_check::needs_lua(&h.version));
+        let running = last1_panel_core::display::hypr_health::running_version(&exec);
+        let lua = running.is_some_and(|version| last1_panel_core::system::update_check::needs_lua(&version));
         lua && last1_panel_core::exec::Exec::run(&exec, "hyprctl", &["reload".to_string()]).is_ok_and(|o| o.success())
     };
+    wait_for_no_game();
     let notes = hypr_migrate::tidy(&exec, &hypr_dir);
     if !notes.is_empty() {
         for note in &notes {
@@ -860,9 +1005,12 @@ fn keep_hyprland_config() {
     // Signal desktop: go-to-linux writes its own Lua, we only step in if
     // nothing showed up after 10 minutes
     let mut lost_since: Option<std::time::Instant> = None;
-    let failed = last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt");
-    let mut overlay_failed = false;
+    let failed = last1_panel_core::paths::hypr_restore_failed_file();
+    // files the player's Signal changes were last worked out from
+    let mut settled = None;
     loop {
+        // a desktop reload would stutter in a game
+        wait_for_no_game();
         // not during a pacman transaction, go-to-linux's hook sets up the Signal
         // desktop at the end of the one updating Hyprland
         let busy = std::path::Path::new("/var/lib/pacman/db.lck").exists();
@@ -906,7 +1054,7 @@ fn keep_hyprland_config() {
                     }
                     Err(errors) => {
                         eprintln!("last1-panel-cli: Hyprland: conversion rejected: {}", errors.join(" ; "));
-                        // attached to reports (hypr_health::desktop)
+                        // told on the Performance page (hypr_health::check)
                         let _ = std::fs::write(&failed, errors.join(" ; "));
                         tried = version;
                     }
@@ -914,15 +1062,17 @@ fn keep_hyprland_config() {
             }
         }
         // Signal desktop restored by go-to-linux: put the player's own settings
-        // (wallpaper, shortcuts…) back on top, once
-        if !busy && !overlay_failed {
-            match hypr_migrate::personal_overlay(&exec, &home) {
-                Some(Ok((start, skipped))) => {
-                    for line in &skipped {
+        // (wallpaper, shortcuts…) back on top, once go-to-linux is done
+        let (installed, model) = (Path::new(hypr_overlay::INSTALLED_STOCK), Path::new(hypr_overlay::MODEL));
+        let updating = hypr_overlay::updating(installed, Path::new(hypr_overlay::VERSION), SystemTime::now());
+        if !busy && !updating && settled != Some(hypr_migrate::overlay_stamp(&home)) {
+            match hypr_migrate::personal_overlay(&exec, &home, installed, model) {
+                Some(Ok(overlay)) => {
+                    for line in &overlay.skipped {
                         eprintln!("last1-panel-cli: Hyprland: personal setting not carried over: {line}");
                     }
-                    if reload() {
-                        for line in &start {
+                    if reload() && overlay.first {
+                        for line in &overlay.start {
                             let _ = last1_panel_core::exec::Exec::run(
                                 &exec,
                                 "hyprctl",
@@ -930,18 +1080,20 @@ fn keep_hyprland_config() {
                             );
                         }
                     }
-                    desktop::notify(&t(
-                        "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
-                        "Your desktop settings (wallpaper, shortcuts…) are back.",
-                    ));
+                    if overlay.first {
+                        desktop::notify(&t(
+                            "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
+                            "Your desktop settings (wallpaper, shortcuts…) are back.",
+                        ));
+                    }
                 }
                 Some(Err(errors)) => {
                     eprintln!("last1-panel-cli: Hyprland: personal settings rejected: {errors}");
                     let _ = std::fs::write(&failed, format!("réglages perso du bureau Signal : {errors}"));
-                    overlay_failed = true;
                 }
                 None => {}
             }
+            settled = Some(hypr_migrate::overlay_stamp(&home));
         }
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -980,8 +1132,10 @@ fn watch_own_update() {
     loop {
         std::thread::sleep(Duration::from_secs(30));
         if inode().is_some() && inode() != started {
-            // give the update time to finish writing its files
+            // give the update time to finish writing its files, and the game its
+            // time to end: restarting would cut its clips
             std::thread::sleep(Duration::from_secs(5));
+            wait_for_no_game();
             restart_after_update();
         }
     }
@@ -999,44 +1153,40 @@ fn restart_after_update() -> ! {
     std::process::exit(75);
 }
 
-/// During Steam games. Every 20s it reads the GPUs' PCIe link (the driver can
+/// What the running game gets from the pc: extra power, first place on the cpu
+/// (system/game_power.rs). Making one gives back what a game cut short left.
+fn game_power() -> last1_panel_core::system::game_power::GamePower {
+    use last1_panel_core::paths;
+    last1_panel_core::system::game_power::GamePower::new(
+        std::path::Path::new("/"),
+        &paths::game_logs_dir(),
+        &paths::cache_dir(),
+    )
+}
+
+/// During games. Every 20s it reads the GPUs' PCIe link (the driver can
 /// narrow it at idle, so the diagnostic goes by the widest one seen in game).
 /// Once a minute it records what MangoHud can't see around the game
 /// (system/game_context.rs), next to its log.
 fn watch_game() {
     use last1_panel_core::exec::SystemExec;
-    use last1_panel_core::games::steam;
     use last1_panel_core::system::diagnostic::link_now;
-    use last1_panel_core::system::game_context;
+    use last1_panel_core::system::{game_context, razer};
     let file = last1_panel_core::paths::pcie_in_game_file();
     let logs = last1_panel_core::paths::game_logs_dir();
     let sys = std::path::Path::new("/sys");
     let exec = SystemExec { timeout: Duration::from_secs(10), ..SystemExec::default() };
-    use last1_panel_core::system::power_limit;
-    let power_state = last1_panel_core::paths::power_limit_file();
-    // service stopped mid-game last time? put the old limits back
-    power_limit::restore(&power_state);
-    use last1_panel_core::system::razer;
-    let razer_state = last1_panel_core::paths::razer_mode_file();
-    let laptop = razer::find(sys, std::path::Path::new("/dev"));
-    // previous mode, in case the service stopped mid-game
-    let razer_restore = |laptop: &Option<razer::Laptop>| {
-        if let (Some(laptop), Ok(text)) = (laptop, std::fs::read_to_string(&razer_state)) {
-            let mode = text.trim().parse().unwrap_or(razer::BALANCED);
-            if razer::restore(laptop, mode).is_ok() {
-                let _ = std::fs::remove_file(&razer_state);
-            }
-        }
-    };
-    razer_restore(&laptop);
+    let mut power = game_power();
+    let gb = |bytes: u64| i18n::gb(format!("{:.1}", bytes as f64 / 1e9));
     use last1_panel_core::system::input_devices;
     let proc_dir = std::path::Path::new("/proc");
     let mut devices = input_devices::detect(proc_dir);
     let mut started = std::time::Instant::now();
     let mut playing = false;
-    let mut lifted = false;
     let mut tick: u32 = 0;
-    let mut razer_error: Option<String> = None;
+    // logs of finished matches: summed up once the PC has been out of games for a while
+    let testers = last1_panel_core::games::framegen::tester(std::path::Path::new("/var/lib/gtl"));
+    let (mut idle, mut logs_left) = (0u32, !testers);
     // what's eating the CPU during the game (system/cpu_users.rs)
     use last1_panel_core::system::cpu_users;
     let mut procs = cpu_users::snapshot(proc_dir);
@@ -1044,23 +1194,9 @@ fn watch_game() {
     // per program: highest 20s usage and most processes seen
     let mut cpu_peak: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
     let mut steam_shaders = false;
-    // Discord, browser… pushed to compressed memory when RAM fills up
-    // (system/background_memory.rs)
-    use last1_panel_core::system::background_memory;
-    let user_cgroup = background_memory::user_root(
-        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        std::path::Path::new("/sys/fs/cgroup"),
-    );
-    // those apps also get a lower CPU share than the game
-    // (system/background_cpu.rs), restored if the service died mid-game
-    use last1_panel_core::system::background_cpu;
-    let cpu_state = last1_panel_core::paths::background_cpu_file();
-    background_cpu::restore(&cpu_state);
     // current game log, so a new game started right after (Steam never seen
     // idle) starts from scratch
     let mut game_log: Option<std::path::PathBuf> = None;
-    let mut compressed_at: Option<std::time::Instant> = None;
-    let mut compressed: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
     let mut memory_peak: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     // per card: widest and fastest link
     let mut best: std::collections::BTreeMap<String, (u32, Option<f64>)> = std::collections::BTreeMap::new();
@@ -1069,51 +1205,20 @@ fn watch_game() {
         last1_panel_core::games::smooth_motion::generator_libraries(&last1_panel_core::paths::data_home());
     loop {
         std::thread::sleep(Duration::from_secs(20));
-        if !steam::game_running(std::path::Path::new("/proc")) {
+        if last1_panel_core::games::running::find(proc_dir).is_none() {
             // keep the CPU snapshot fresh so the first in-game one covers 20s
             (procs, procs_at) = (cpu_users::snapshot(proc_dir), std::time::Instant::now());
             playing = false;
-            razer_error = None;
             game_log = None;
-            if cpu_state.exists() {
-                background_cpu::restore(&cpu_state);
-            }
-            if lifted {
-                power_limit::restore(&power_state);
-                razer_restore(&laptop);
-                lifted = false;
+            power.give_back();
+            idle += 1;
+            if logs_left && idle > 6 {
+                logs_left = last1_panel_core::system::sessions::empty_one_log(&logs);
             }
             continue;
         }
-        // full CPU power while gaming on AC (system/power_limit.rs), given back
-        // on battery. Razer laptops get CPU Boost, GPU High and max fans, like
-        // Synapse does
-        let battery = game_context::on_battery(sys);
-        if !lifted && !battery {
-            // no extra power for a CPU that was already overheating last game,
-            // it'd just throttle harder
-            let hot = last1_panel_core::system::sessions::recent(&logs, 1)
-                .first()
-                .and_then(|s| s.context.as_ref())
-                .is_some_and(|c| c.cpu_thermal_throttles > 0);
-            let cpu = !hot && !power_limit::lift(sys, &power_state).is_empty();
-            let fans = laptop.as_ref().filter(|l| razer::writable(l)).is_some_and(|l| {
-                let before = razer::mode(l).unwrap_or(razer::BALANCED);
-                let _ = std::fs::write(&razer_state, before.to_string());
-                match razer::boost(l) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        razer_error = Some(e.to_string());
-                        false
-                    }
-                }
-            });
-            lifted = cpu || fans;
-        } else if lifted && battery {
-            power_limit::restore(&power_state);
-            razer_restore(&laptop);
-            lifted = false;
-        }
+        (idle, logs_left) = (0, !testers);
+        power.follow();
         // back-to-back games (ARC Raiders closed, Age of Empires IV started
         // within 20s) must not inherit the previous stats (ARC Raiders'
         // "GameThread 640 %" showed up in AoE IV's)
@@ -1126,8 +1231,7 @@ fn watch_game() {
             playing = true;
             cpu_peak.clear();
             steam_shaders = false;
-            compressed.clear();
-            compressed_at = None;
+            power.squeezed.clear();
             memory_peak.clear();
             best.clear();
             tick = 0;
@@ -1201,24 +1305,6 @@ fn watch_game() {
                 })
                 .collect();
             context.steam_shaders |= steam_shaders;
-            // RAM filling up: tuck the side apps away early, at most every
-            // 10 min
-            if let Some(root) = &user_cgroup
-                && compressed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
-                && background_memory::memory_tight(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default())
-            {
-                compressed_at = Some(std::time::Instant::now());
-                for (app, bytes) in background_memory::compress(&background_memory::groups(root, proc_dir)) {
-                    *compressed.entry(app).or_default() += bytes;
-                }
-            }
-            // the game gets CPU before Discord, the browser…
-            if let Some(root) = &user_cgroup
-                && let Some(game) = background_cpu::game_group(proc_dir, std::path::Path::new("/sys/fs/cgroup"))
-            {
-                let apps = background_memory::groups(root, proc_dir);
-                background_cpu::yield_to_game(root, &game, &apps, &cpu_state);
-            }
             let minute = game_context::minute_in(&log).unwrap_or(started.elapsed().as_secs_f64() / 60.0);
             if let Some(pages) = game_context::swap_ins(&std::fs::read_to_string("/proc/vmstat").unwrap_or_default()) {
                 context.add_swap_in(minute, pages);
@@ -1232,23 +1318,23 @@ fn watch_game() {
                 last1_panel_core::games::smooth_motion::observe(&mut context, &game, &framegen_libs);
             }
             let (zram, disk) = game_context::swap_used(&std::fs::read_to_string("/proc/swaps").unwrap_or_default());
-            for (name, bytes) in background_memory::memory_users(proc_dir) {
+            for (name, bytes) in last1_panel_core::system::background_memory::memory_users(proc_dir) {
                 let peak = memory_peak.entry(name).or_default();
                 *peak = (*peak).max(bytes);
             }
             let mut users: Vec<(&String, &u64)> = memory_peak.iter().collect();
             users.sort_by(|a, b| b.1.cmp(a.1));
             context.memory_users =
-                users.iter().take(6).map(|(name, bytes)| format!("{name} {:.1} Go", **bytes as f64 / 1e9)).collect();
+                users.iter().take(6).map(|(name, bytes)| format!("{name} {}", gb(**bytes))).collect();
             context.zram_used_max = Some(context.zram_used_max.unwrap_or(0.0).max(zram));
             context.swap_disk_max = Some(context.swap_disk_max.unwrap_or(0.0).max(disk));
             context.background_compressed =
-                compressed.iter().map(|(app, bytes)| format!("{app} {:.1} Go", *bytes as f64 / 1e9)).collect();
-            if let Some(l) = laptop.as_ref().filter(|_| !battery) {
-                context.razer = Some(match (&razer_error, razer::state(l)) {
-                    (Some(e), _) => format!("refusé : {e}"),
+                power.squeezed.iter().map(|(app, bytes)| format!("{app} {}", gb(*bytes))).collect();
+            if let Some(laptop) = power.laptop.as_ref().filter(|_| !game_context::on_battery(sys)) {
+                context.razer = Some(match (&power.razer_error, razer::state(laptop)) {
+                    (Some(e), _) => t(&format!("refusé : {e}"), &format!("refused: {e}")),
                     (None, Ok(state)) => state,
-                    (None, Err(e)) => format!("illisible : {e}"),
+                    (None, Err(e)) => t(&format!("illisible : {e}"), &format!("unreadable: {e}")),
                 });
             }
             game_context::save(&log, &context);
@@ -1399,78 +1485,108 @@ fn forget_shared_reports() {
 /// AppImage installs (update.rs). Looks for a newer version five minutes after
 /// login, as soon as one gets published (watch_releases), and every 3h as a
 /// fallback, like go-to-linux. It's offered through a notification with an
-/// Update button, nothing installs without that click, and never mid-game.
-///
-/// Dismissed notification? Offered again next time. While it's on screen there's
-/// no duplicate (desktop::ask waits for the answer). On failure (no internet)
-/// we retry an hour later. Once updated, the service exits with an error so
-/// systemd restarts it on the new binary.
+/// Update button. Only a critical fix (broken desktop…) installs without that click,
+/// never mid-game. Once updated, the service exits with an error so systemd restarts
+/// it on the new binary.
 fn propose_updates() {
-    let (published, received) = mpsc::channel();
+    let (wakes, received) = mpsc::channel();
+    let published = wakes.clone();
     std::thread::spawn(move || watch_releases(&published));
     std::thread::sleep(Duration::from_secs(300));
+    let current = update::RELEASE.unwrap_or(env!("CARGO_PKG_VERSION"));
+
+    let check = || {
+        let exec = SystemExec { timeout: Duration::from_secs(90), ..SystemExec::default() };
+        let found = update::check(&exec, update::now())?.map(|release| release.critical_for(current));
+        // the rest is go-to-linux's on its pcs: it updates us by itself and says so
+        Ok(found.filter(|critical| *critical || !update::go_to_linux_here()))
+    };
+    let ask = || {
+        // never on top of a game, offer it once the game ends
+        wait_for_no_game();
+        let message = t(
+            "Une mise à jour de Last1 Panel est disponible. « Mettre à jour » installe la dernière version.",
+            "A Last1 Panel update is available. \"Update\" installs the latest version.",
+        );
+        let answers = wakes.clone();
+        desktop::ask(&message, &t("Mettre à jour", "Update"), move |yes| {
+            let _ = answers.send(Wake::Answer(yes));
+        })
+    };
+    // the click can come days later, so ask for the online version again, never
+    // the one we saw back then (could be outdated, or older than what the window
+    // installed since)
+    let install = |critical: bool| {
+        if critical {
+            wait_for_no_game();
+        }
+        let version = update_appimage().inspect_err(|error| {
+            eprintln!("last1-panel-cli: update: {error}");
+            if !critical {
+                desktop::notify(&t(
+                    "La mise à jour n'a pas abouti : réessayez avec « Mettre à jour » dans la fenêtre.",
+                    "The update did not finish: try again with \"Update\" in the window.",
+                ));
+            }
+        })?;
+        let version = version.unwrap_or_else(|| current.to_string());
+        desktop::notify(&if critical {
+            t(
+                &format!("Last1 Panel s'est mis à jour tout seul (version {version}) : correction importante."),
+                &format!("Last1 Panel updated itself (version {version}): important fix."),
+            )
+        } else {
+            t(
+                &format!("Last1 Panel est à jour (version {version})."),
+                &format!("Last1 Panel is up to date (version {version})."),
+            )
+        });
+        Ok(())
+    };
+    until_updated(&received, check, ask, install);
+    // window and service restart on the new AppImage
+    wait_for_no_game();
+    restart_after_update();
+}
+
+/// What can't wait for the next look at the version online.
+enum Wake {
+    /// A release is out.
+    Release,
+    /// The bubble was answered: clicked, or closed.
+    Answer(bool),
+}
+
+/// propose_updates, until a version is installed. `check` tells if a newer one is
+/// online, and critical. The bubble can stay up for days: it never holds up a critical
+/// version, which takes it down.
+fn until_updated(
+    received: &mpsc::Receiver<Wake>,
+    check: impl Fn() -> CoreResult<Option<bool>>,
+    ask: impl Fn() -> desktop::Question,
+    install: impl Fn(bool) -> CoreResult<()>,
+) {
+    use std::time::Instant;
     const BACKUP: Duration = Duration::from_secs(3 * 3600);
+    let mut bubble: Option<desktop::Question> = None;
     // woken by a release: the signed list can lag behind the ping, so check
     // again two minutes later if nothing showed up
     let mut woken = false;
     loop {
-        let exec = SystemExec { timeout: Duration::from_secs(90), ..SystemExec::default() };
-        let wait = match update::check(&exec, update::now()) {
-            // critical fix (broken desktop…): install without waiting for a
-            // click, never mid-game
-            Ok(Some(release)) if release.critical_for(update::RELEASE.unwrap_or(env!("CARGO_PKG_VERSION"))) => {
-                wait_for_no_game();
-                match update_appimage() {
-                    Ok(version) => {
-                        let version = version.unwrap_or_else(|| release.version.clone());
-                        desktop::notify(&t(
-                            &format!(
-                                "Last1 Panel s'est mis à jour tout seul (version {version}) : correction importante."
-                            ),
-                            &format!("Last1 Panel updated itself (version {version}): important fix."),
-                        ));
-                        restart_after_update();
-                    }
-                    Err(error) => {
-                        eprintln!("last1-panel-cli: critical update: {error}");
-                        Duration::from_secs(1800)
-                    }
+        let wait = match check() {
+            Ok(Some(true)) => {
+                if let Some(bubble) = bubble.take() {
+                    bubble.close();
                 }
+                if install(true).is_ok() {
+                    return;
+                }
+                Duration::from_secs(1800)
             }
-            Ok(Some(_)) => {
-                // never on top of a game, offer it once the game ends
-                wait_for_no_game();
-                let message = t(
-                    "Une mise à jour de Last1 Panel est disponible. « Mettre à jour » installe la dernière version.",
-                    "A Last1 Panel update is available. \"Update\" installs the latest version.",
-                );
-                if !desktop::ask(&message, &t("Mettre à jour", "Update")) {
-                    BACKUP
-                } else {
-                    // the click can come days later, so ask for the online
-                    // version again, never the one we saw back then (could be
-                    // outdated, or older than what the window or go-to-linux
-                    // installed since)
-                    match update_appimage() {
-                        Ok(version) => {
-                            let version = version.unwrap_or_else(|| update::RELEASE.unwrap_or_default().to_string());
-                            desktop::notify(&t(
-                                &format!("Last1 Panel est à jour (version {version})."),
-                                &format!("Last1 Panel is up to date (version {version})."),
-                            ));
-                            // window and service restart on the new AppImage
-                            restart_after_update();
-                        }
-                        Err(error) => {
-                            eprintln!("last1-panel-cli: update: {error}");
-                            desktop::notify(&t(
-                                "La mise à jour n'a pas abouti : réessayez avec « Mettre à jour » dans la fenêtre.",
-                                "The update did not finish: try again with \"Update\" in the window.",
-                            ));
-                            Duration::from_secs(3600)
-                        }
-                    }
-                }
+            Ok(Some(false)) => {
+                // one bubble at a time
+                bubble = bubble.or_else(|| Some(ask()));
+                BACKUP
             }
             Ok(None) if woken => Duration::from_secs(120),
             Ok(None) => BACKUP,
@@ -1479,10 +1595,20 @@ fn propose_updates() {
                 Duration::from_secs(3600)
             }
         };
-        // a release wakes us right away, the ones that came in during the
-        // notification count once
-        woken = received.recv_timeout(wait).is_ok();
-        while received.try_recv().is_ok() {}
+        let mut next = Instant::now() + wait;
+        woken = loop {
+            match received.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Wake::Release) => break true,
+                // the bubble we took down ourselves
+                Ok(Wake::Answer(_)) if bubble.take().is_none() => {}
+                Ok(Wake::Answer(true)) if install(false).is_ok() => return,
+                // no internet: offered again in an hour
+                Ok(Wake::Answer(true)) => next = Instant::now() + Duration::from_secs(3600),
+                // closed: offered again next time
+                Ok(Wake::Answer(false)) => next = Instant::now() + BACKUP,
+                Err(_) => break false,
+            }
+        };
     }
 }
 
@@ -1490,12 +1616,12 @@ fn propose_updates() {
 /// (one connection kept open, update::stream_releases), else long polling (old
 /// server, the stream gets retried every hour). The first version is just
 /// noted, every change after that wakes propose_updates.
-fn watch_releases(published: &mpsc::Sender<()>) {
+fn watch_releases(published: &mpsc::Sender<Wake>) {
     let mut seen: Option<String> = None;
     let mut stop = false;
     let note = |version: String, seen: &mut Option<String>, stop: &mut bool| {
         if seen.as_deref() != Some(version.as_str()) {
-            *stop = seen.is_some() && published.send(()).is_err();
+            *stop = seen.is_some() && published.send(Wake::Release).is_err();
             *seen = Some(version);
         }
     };
@@ -1566,4 +1692,58 @@ fn update_appimage() -> CoreResult<Option<String>> {
     let Some(release) = update::check(&exec, update::now())? else { return Ok(None) };
     update::install(&release)?;
     Ok(Some(release.version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The bubble nobody answers doesn't hold up a critical version, nor does a click on it
+    /// get lost.
+    #[test]
+    fn a_critical_version_does_not_wait_for_the_bubble() {
+        let play = |online: &[Option<bool>], wakes: &[Wake], fails: usize| {
+            let (send, received) = mpsc::channel();
+            let online = RefCell::new(online.iter().rev().copied().collect::<Vec<_>>());
+            let done = RefCell::new(Vec::new());
+            for wake in wakes {
+                send.send(match wake {
+                    Wake::Release => Wake::Release,
+                    Wake::Answer(yes) => Wake::Answer(*yes),
+                })
+                .unwrap();
+            }
+            // nothing more to come: the next look says what's missing, no waiting
+            drop(send);
+            until_updated(
+                &received,
+                || Ok(online.borrow_mut().pop().expect("nothing more to look for")),
+                || {
+                    done.borrow_mut().push("asked");
+                    desktop::Question::default()
+                },
+                |critical| {
+                    done.borrow_mut().push(if critical { "critical" } else { "clicked" });
+                    let tries = done.borrow().iter().filter(|step| **step != "asked").count();
+                    if tries > fails { Ok(()) } else { Err(last1_panel_core::error::CoreError::message("offline")) }
+                },
+            );
+            done.into_inner()
+        };
+        // offered, no answer, then a critical version comes out
+        assert_eq!(play(&[Some(false), Some(true)], &[Wake::Release], 0), ["asked", "critical"]);
+        // other versions meanwhile: still one bubble, and its click counts
+        let wakes = [Wake::Release, Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false), Some(false)], &wakes, 0), ["asked", "clicked"]);
+        // closed: the next version is offered again
+        let wakes = [Wake::Answer(false), Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false)], &wakes, 0), ["asked", "asked", "clicked"]);
+        // critical, no internet: the bubble we closed isn't an answer
+        let wakes = [Wake::Release, Wake::Answer(false), Wake::Release];
+        assert_eq!(play(&[Some(false), Some(true), Some(true)], &wakes, 1), ["asked", "critical", "critical"]);
+        // the click fails: offered again with the next version
+        let wakes = [Wake::Answer(true), Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false)], &wakes, 1), ["asked", "clicked", "asked", "clicked"]);
+    }
 }

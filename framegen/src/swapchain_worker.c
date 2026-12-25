@@ -29,14 +29,15 @@ VkResult afmf_sc_frame_generate(struct afmf_device *dev, struct afmf_swapchain *
      * has for us; with none this frame simply gets no companion, the application never waits. */
     uint32_t count = 0;
     uint32_t js[AFMF_MAX_COMPANIONS] = {0};
+    VkPresentModeKHR mode = job->have_present_mode ? job->present_mode : sc->present_mode;
+    bool vsync = mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     pthread_mutex_lock(&sc->job_lock);
-    bool allowed = afmf_sc_governor_allows(sc, sc->last_delay_ms, job->ordinal);
-    uint32_t want = afmf_sc_governor_companions(sc);
+    uint32_t want = afmf_sc_companions_for(sc, sc->last_delay_ms, job->ordinal, vsync);
     bool have_history = sc->have_history;
     if (!have_history)
         sc->skipped_no_history++;
     pthread_mutex_unlock(&sc->job_lock);
-    if (have_history && allowed) {
+    if (have_history && want > 0) {
         count = afmf_sc_spare_take(dev, sc, js, want);
         if (count == 0) {
             pthread_mutex_lock(&sc->job_lock);
@@ -96,15 +97,6 @@ VkResult afmf_sc_frame_generate(struct afmf_device *dev, struct afmf_swapchain *
     job->companion_count = count;
     memcpy(job->companion_images, js, sizeof js);
     job->done = slot->fence;
-
-    /* Debug dumps block on the submission; only while AFMF_DUMP_DIR asks for frames. */
-    if (sc->fg != NULL)
-        afmf_framegen_dump_arm(sc->fg);
-    if (generate && sc->fg != NULL && afmf_framegen_dump_recorded(sc->fg)) {
-        (void)f->wait_for_fences(dev->handle, 1, &slot->fence, VK_TRUE, UINT64_MAX);
-        afmf_framegen_dump_write(dev, sc->fg);
-        (void)clock_gettime(CLOCK_MONOTONIC, &job->arrival); /* the pacing and the governor start after the stall */
-    }
 
     if (generate && threaded && afmf_config_get()->pacing) {
         pthread_mutex_lock(&sc->job_lock);

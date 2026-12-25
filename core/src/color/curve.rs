@@ -133,17 +133,21 @@ impl ColorAdjust {
 
     /// Red, green and blue curves, [`RAMP_SIZE`] 16-bit points each.
     pub fn ramps(&self) -> [Vec<u16>; 3] {
-        [ramp(&self.red), ramp(&self.green), ramp(&self.blue)]
+        self.ramps_after(|x| x)
     }
-}
 
-fn ramp(channel: &Channel) -> Vec<u16> {
-    (0..RAMP_SIZE)
-        .map(|i| {
-            let x = i as f64 / (RAMP_SIZE - 1) as f64;
-            (channel.apply(x) * 65535.0).round() as u16
+    /// Same curves for values something already changed on their way:
+    /// `original` gives back what they were.
+    pub fn ramps_after(&self, original: impl Fn(f64) -> f64) -> [Vec<u16>; 3] {
+        [self.red, self.green, self.blue].map(|channel| {
+            (0..RAMP_SIZE)
+                .map(|i| {
+                    let x = i as f64 / (RAMP_SIZE - 1) as f64;
+                    (channel.apply(original(x)) * 65535.0).round() as u16
+                })
+                .collect()
         })
-        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +229,7 @@ mod tests {
     #[test]
     fn curves_never_go_down() {
         for c in [channel(0.0, 100.0, 0.3), channel(100.0, 0.0, 2.8), channel(37.0, 81.0, 1.2)] {
-            let curve = ramp(&c);
+            let curve = ColorAdjust::all(c).ramps()[0].clone();
             assert!(curve.windows(2).all(|pair| pair[0] <= pair[1]), "{c:?}");
         }
     }

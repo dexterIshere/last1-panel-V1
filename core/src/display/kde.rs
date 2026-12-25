@@ -46,6 +46,8 @@ struct JsonOutput {
     rotation: u32,
     vrr_policy: Option<u32>,
     hdr: Option<bool>,
+    /// Wide gamut, only on screens that have it.
+    wcg: Option<bool>,
     max_bpc: Option<u32>,
     icc_profile_path: Option<String>,
 }
@@ -80,12 +82,16 @@ struct JsonPoint {
     y: i32,
 }
 
-/// kscreen-doctor id of each mode of an output (only good for the next
-/// command).
-type ModeIds = Vec<(Mode, String)>;
+/// What it takes to write the next command for an output.
+struct Known {
+    /// kscreen-doctor id of each mode (only good for the next command).
+    ids: Vec<(Mode, String)>,
+    /// Wide gamut, `None` if the screen can't.
+    wcg: Option<bool>,
+}
 
-/// Outputs from `kscreen-doctor -j`, with their mode ids.
-fn parse(json: &str) -> CoreResult<Vec<(Output, ModeIds)>> {
+/// Outputs from `kscreen-doctor -j`.
+fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
     let config: Config =
         serde_json::from_str(json).map_err(|error| CoreError::Unreadable(PROGRAM.into(), error.to_string()))?;
     Ok(config
@@ -93,7 +99,7 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, ModeIds)>> {
         .into_iter()
         .filter(|output| output.connected)
         .map(|json| {
-            let ids: ModeIds = json
+            let ids: Vec<(Mode, String)> = json
                 .modes
                 .iter()
                 .map(|mode| (Mode::new(mode.size.width, mode.size.height, mode.refresh_rate), mode.id.clone()))
@@ -127,16 +133,17 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, ModeIds)>> {
                 icc_profile: json.icc_profile_path,
                 name: json.name,
             };
-            (output, ids)
+            (output, Known { ids, wcg: json.wcg })
         })
         .collect())
 }
 
-/// kscreen-doctor args for these changes. `ids` are the mode ids we just read
-/// (an unknown mode gets asked by name).
-fn arguments(changes: &[OutputChange], ids: &[(String, ModeIds)]) -> Vec<String> {
+/// kscreen-doctor args for these changes, on the outputs we just read (an
+/// unknown mode gets asked by name).
+fn arguments(changes: &[OutputChange], outputs: &[(Output, Known)]) -> Vec<String> {
     let mut args = Vec::new();
     for change in changes {
+        let known = outputs.iter().find(|(output, _)| output.name == change.name).map(|(_, known)| known);
         let prefix = format!("output.{}", change.name);
         let mut push = |what: String| args.push(format!("{prefix}.{what}"));
         match change.enabled {
@@ -149,14 +156,10 @@ fn arguments(changes: &[OutputChange], ids: &[(String, ModeIds)]) -> Vec<String>
         }
 
         if let Some(mode) = &change.mode {
-            let known = ids
-                .iter()
-                .find(|(name, _)| *name == change.name)
-                .and_then(|(_, modes)| model::closest(modes, |(m, _)| m, mode))
-                .map(|(_, id)| id.clone());
+            let id = known.and_then(|known| model::closest(&known.ids, |(m, _)| m, mode)).map(|(_, id)| id.clone());
             push(format!(
                 "mode.{}",
-                known.unwrap_or_else(|| format!("{}x{}@{}", mode.width, mode.height, mode.refresh_hz().round()))
+                id.unwrap_or_else(|| format!("{}x{}@{}", mode.width, mode.height, mode.refresh_hz().round()))
             ));
         }
         if let Some(position) = change.position {
@@ -187,7 +190,13 @@ fn arguments(changes: &[OutputChange], ids: &[(String, ModeIds)]) -> Vec<String>
             ));
         }
         if let Some(hdr) = change.hdr {
-            push(format!("hdr.{}", if hdr { "enable" } else { "disable" }));
+            let switch = if hdr { "enable" } else { "disable" };
+            push(format!("hdr.{switch}"));
+            // both, like Plasma's own HDR switch: without it games don't get
+            // the wide colors, and left on it keeps color profiles off
+            if known.is_some_and(|known| known.wcg.is_some()) {
+                push(format!("wcg.{switch}"));
+            }
         }
         if let Some(bits) = change.bit_depth {
             push(if bits == 0 { "maxbpc.automatic".into() } else { format!("maxbpc.{bits}") });
@@ -266,7 +275,7 @@ impl Kde {
         Self { exec, sys }
     }
 
-    fn read(&self) -> CoreResult<Vec<(Output, ModeIds)>> {
+    fn read(&self) -> CoreResult<Vec<(Output, Known)>> {
         let output = self.exec.run_ok(PROGRAM, &["-j".into()])?;
         let mut outputs = parse(&output.stdout)?;
         for (output, _) in &mut outputs {
@@ -287,13 +296,11 @@ impl Kde {
 
 impl DisplayBackend for Kde {
     fn features(&self) -> Features {
-        Features {
-            primary: true,
-            bit_depths: vec![0, 8, 10],
-            live_color: true,
-            icc_transfer: Transfer::Gamma22,
-            read_only: None,
-        }
+        Features { primary: true, bit_depths: vec![0, 8, 10], live_color: true, read_only: None }
+    }
+
+    fn icc_transfer(&self) -> Transfer {
+        Transfer::Gamma22
     }
 
     fn outputs(&self) -> CoreResult<Vec<Output>> {
@@ -301,8 +308,20 @@ impl DisplayBackend for Kde {
     }
 
     fn apply(&self, changes: &[OutputChange]) -> CoreResult<()> {
-        let ids: Vec<(String, ModeIds)> = self.read()?.into_iter().map(|(output, ids)| (output.name, ids)).collect();
-        self.run(arguments(changes, &ids))
+        self.run(arguments(changes, &self.read()?))
+    }
+
+    /// HDR we turned on without the wide colors, or off leaving them on.
+    fn repair(&self) -> CoreResult<()> {
+        let outputs = self.read()?;
+        let odd = outputs
+            .iter()
+            .filter(|(output, known)| output.enabled && output.hdr.zip(known.wcg).is_some_and(|(hdr, wcg)| hdr != wcg));
+        let args = odd.map(|(output, _)| {
+            let switch = if output.hdr == Some(true) { "enable" } else { "disable" };
+            format!("output.{}.wcg.{switch}", output.name)
+        });
+        self.run(args.collect())
     }
 
     fn profile(&self, output: &str) -> CoreResult<ProfileState> {
@@ -341,7 +360,7 @@ mod tests {
         assert_eq!(laptop.hdr, None, "no HDR on this screen");
         assert_eq!(laptop.icc_profile.as_deref(), Some(""));
 
-        let (screen, ids) = &outputs[1];
+        let (screen, known) = &outputs[1];
         assert_eq!(screen.name, "DP-2");
         assert!(!screen.primary);
         assert_eq!(screen.current_mode, Some(Mode::new(3840, 2160, 143.981)));
@@ -352,13 +371,12 @@ mod tests {
         // 59.997 Hz and 60 Hz stay two separate modes
         assert_eq!(screen.modes.iter().filter(|m| m.width == 3840 && m.refresh_hz().round() == 60.0).count(), 2);
         assert_eq!(screen.modes[0], Mode::new(3840, 2160, 143.981));
-        assert_eq!(ids.len(), 4);
+        assert_eq!((known.ids.len(), known.wcg), (4, Some(false)));
     }
 
     #[test]
     fn builds_one_command_for_all_changes() {
         let outputs = parse(FIXTURE).unwrap();
-        let ids: Vec<_> = outputs.into_iter().map(|(o, ids)| (o.name, ids)).collect();
         let changes = vec![
             OutputChange {
                 name: "DP-2".into(),
@@ -378,12 +396,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            arguments(&changes, &ids),
+            arguments(&changes, &outputs),
             [
                 "output.DP-2.mode.7",
                 "output.DP-2.scale.1.25",
                 "output.DP-2.vrrpolicy.always",
                 "output.DP-2.hdr.enable",
+                "output.DP-2.wcg.enable",
                 "output.DP-2.maxbpc.10",
                 "output.DP-2.primary",
                 "output.eDP-1.position.0,360",
@@ -392,7 +411,7 @@ mod tests {
         );
         let off =
             vec![OutputChange { name: "eDP-1".into(), enabled: Some(false), scale: Some(2.0), ..Default::default() }];
-        assert_eq!(arguments(&off, &ids), ["output.eDP-1.disable"]);
+        assert_eq!(arguments(&off, &outputs), ["output.eDP-1.disable"]);
     }
 
     #[test]
@@ -429,6 +448,25 @@ mod tests {
             stderr: "kscreen.doctor: Wrong input: only allowed values…\n".into(),
         };
         assert!(check(&wrong).is_err());
+    }
+
+    #[test]
+    fn wide_colors_go_with_hdr() {
+        // no wide gamut on the laptop screen: never asked
+        let outputs = parse(FIXTURE).unwrap();
+        let hdr = |name: &str| [OutputChange { name: name.into(), hdr: Some(false), ..Default::default() }];
+        assert_eq!(arguments(&hdr("eDP-1"), &outputs), ["output.eDP-1.hdr.disable"]);
+        assert_eq!(arguments(&hdr("DP-2"), &outputs), ["output.DP-2.hdr.disable", "output.DP-2.wcg.disable"]);
+
+        // what an older version of ours left, put right once
+        let repair = |json: String| {
+            let fake = Arc::new(FakeExec::new().on("kscreen-doctor", &json));
+            Kde::new(fake.clone(), PathBuf::from("/nonexistent")).repair().unwrap();
+            fake.calls().into_iter().skip(1).flat_map(|(_, args)| args).collect::<Vec<_>>()
+        };
+        assert!(repair(FIXTURE.into()).is_empty());
+        assert_eq!(repair(FIXTURE.replace("\"hdr\": false", "\"hdr\": true")), ["output.DP-2.wcg.enable"]);
+        assert_eq!(repair(FIXTURE.replace("\"wcg\": false", "\"wcg\": true")), ["output.DP-2.wcg.disable"]);
     }
 
     #[test]
