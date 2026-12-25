@@ -106,6 +106,8 @@
   --text-xl: 1.25rem;
   --text-2xl: 1.625rem;
   --text-3xl: 2rem;
+  /* page title, same size as in the go-to-linux windows */
+  --text-title: 2.25rem;
 
   /* Last1 Panel only */
   /* backdrop behind an open dialog (85% opaque fill, no blur) */
@@ -141,8 +143,12 @@ body {
   margin: 0;
   overflow: hidden;
   background: var(--color-bg);
+}
+
+/* on body only: 1rem stays the browser's 16 px, sizes match the go-to-linux windows */
+body {
   color: var(--color-text);
-  font: var(--text-base) / 1.55 var(--font-body);
+  font: var(--text-base) / 1.5 var(--font-body);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
@@ -173,10 +179,6 @@ button {
   box-shadow: var(--focus-ring);
 }
 
-/* black focus on a Volt fill */
-.on-volt {
-  --focus-ring: var(--focus-ring-on-volt);
-}
 
 @media (forced-colors: active) {
   :focus-visible {
@@ -184,8 +186,9 @@ button {
     outline-offset: 2px;
   }
 
-  .pixel-pill {
-    border: 1px solid CanvasText;
+  button.tile,
+  .icon-btn {
+    border: 1px solid ButtonText;
   }
 }
 
@@ -195,11 +198,18 @@ a {
   text-underline-offset: 3px;
 }
 
-/* big screen title: uppercased by CSS, text stays normal case for screen readers */
+/* page title: uppercased by CSS, text stays normal case for screen readers */
 .display-title {
-  font-size: var(--text-3xl);
+  font-size: var(--text-title);
   line-height: var(--leading-display);
   text-transform: uppercase;
+}
+
+/* title of a block inside a page: normal case, body font */
+.block-title {
+  color: var(--color-heading);
+  font: 600 var(--text-lg) / 1.3 var(--font-body);
+  letter-spacing: 0;
 }
 
 .nowrap {
@@ -214,7 +224,46 @@ a {
   color: var(--color-text-muted);
 }
 
-/* buttons */
+.warn {
+  color: var(--color-warning);
+}
+
+/* read by screen readers only */
+.sr-only {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* tile: a flat fill, never an outline (docs/DA.md: no frame inside a frame) */
+.tile {
+  background: var(--color-surface);
+  border-radius: var(--radius-lg);
+}
+
+button.tile {
+  display: block;
+  padding: 0;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+button.tile:hover:not(:disabled) {
+  background: var(--color-surface-raised);
+}
+
+button.tile:disabled {
+  cursor: not-allowed;
+}
+
+/* buttons: flat fills, 40 px high, the same as in the go-to-linux windows */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -222,78 +271,98 @@ a {
   gap: var(--space-2);
   min-height: 2.5rem;
   padding: 0 var(--space-4);
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: var(--color-surface-raised);
-  color: var(--color-text);
-  font-weight: 700;
+  color: var(--color-heading);
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition:
     background var(--duration-fast) var(--ease-out),
-    border-color var(--duration-fast) var(--ease-out),
-    transform var(--duration-fast) var(--ease-out);
+    color var(--duration-fast) var(--ease-out);
 }
 
 .btn:hover:not(:disabled) {
   background: var(--color-surface-hover);
-  border-color: var(--color-border-input);
 }
 
-.btn:active:not(:disabled) {
-  transform: translateY(1px);
+/* a button on a raised fill (menu, selected tile) */
+.on-raised .btn:not(.btn--primary, .btn--danger, .btn--ghost) {
+  background: var(--color-border);
 }
 
 .btn:disabled {
-  border-color: var(--color-border);
-  background: var(--color-surface-raised);
   color: var(--color-text-muted);
   cursor: not-allowed;
 }
 
 .btn--primary {
-  border-color: var(--color-volt);
   background: var(--color-volt);
   color: var(--color-on-volt);
+  font-weight: 700;
 }
 
 .btn--primary:hover:not(:disabled) {
-  border-color: var(--color-volt-hover);
   background: var(--color-volt-hover);
 }
 
 .btn--danger {
-  border-color: var(--color-danger-line);
+  border-color: var(--color-danger);
   background: transparent;
   color: var(--color-danger);
 }
 
 .btn--danger:hover:not(:disabled) {
-  border-color: var(--color-danger);
   background: var(--color-danger-soft);
 }
 
 .btn--ghost {
-  border-color: transparent;
   background: transparent;
   color: var(--color-text-muted);
 }
 
-.btn--ghost:disabled {
-  border-color: transparent;
-  background: transparent;
-}
-
 .btn--ghost:hover:not(:disabled) {
-  border-color: transparent;
-  background: var(--color-surface-raised);
-  color: var(--color-text);
+  color: var(--color-heading);
 }
 
 .btn--lg {
-  min-height: 2.875rem;
+  min-height: 3rem;
   padding: 0 var(--space-5);
   font-size: var(--text-lg);
+}
+
+/* square button with only an icon (its name in aria-label) */
+.icon-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease-out);
+}
+
+.icon-btn:hover:not(:disabled),
+.icon-btn[aria-expanded="true"] {
+  background: var(--color-surface-hover);
+  color: var(--color-heading);
+}
+
+/* text button inside a sentence */
+.link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-link);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
 }
 
 /* badges */
@@ -302,13 +371,182 @@ a {
   align-items: center;
   gap: var(--space-1);
   padding: 0.125rem var(--space-2);
-  border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-pill);
-  color: var(--color-text-muted);
+  background: var(--color-border);
+  color: var(--color-heading);
   font: 700 var(--text-xs) / 1.5 var(--font-body);
   white-space: nowrap;
 }
 
+/* value label: small muted lowercase text, monospace stays for the data itself */
+.label {
+  color: var(--color-text-muted);
+  font: 500 var(--text-sm) / 1.4 var(--font-body);
+}
+
+/* low-key scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--color-border-strong) padding-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* inputs */
+.field {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.field__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.field__label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--color-heading);
+  font-weight: 600;
+}
+
+.field__value {
+  color: var(--color-heading);
+  font: 600 var(--text-lg) / 1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.field__hint {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+select,
+input[type="number"],
+input[type="search"],
+input[type="text"] {
+  min-height: 2.5rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-input);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-raised);
+  color: var(--color-heading);
+  font: inherit;
+  user-select: text;
+}
+
+input::placeholder {
+  color: var(--color-text-muted);
+}
+
+input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+
+select:disabled,
+input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* sliders: thin track drawn by Slider.svelte (white fill, flat), square white thumb */
+input[type="range"] {
+  width: 100%;
+  height: 2.5rem;
+  margin: 0;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  background: transparent;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-top: calc(2px - 0.625rem);
+  border: 2px solid var(--color-bg);
+  border-radius: var(--radius-sm);
+  background: var(--color-heading);
+  appearance: none;
+}
+
+input[type="range"]:focus-visible {
+  box-shadow: none;
+}
+
+input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--focus-ring);
+}
+
+input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* toggle: square, Volt once on (Toggle.qml in the go-to-linux windows) */
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 2.75rem;
+  height: 1.5rem;
+  border: 1px solid var(--color-border-input);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-raised);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+/* 40 px to click, whatever its size */
+.switch::before {
+  content: "";
+  position: absolute;
+  inset: -0.5rem -0.25rem;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--color-text-muted);
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.switch[aria-checked="true"] {
+  border-color: var(--color-volt);
+  background: var(--color-volt);
+}
+
+.switch[aria-checked="true"]::after {
+  background: var(--color-on-volt);
+  transform: translateX(1.25rem);
+}
+
+.switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* pages not redone yet */
 .badge--success {
   border-color: var(--color-volt);
   background: var(--color-volt);
@@ -339,129 +577,12 @@ a {
   color: var(--color-danger);
 }
 
-/* panels */
 .panel {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
 }
 
-/* value label: small muted lowercase text, monospace stays for the data itself */
-.label {
-  color: var(--color-text-muted);
-  font: 500 var(--text-xs) / 1.4 var(--font-body);
-}
-
-/* low-key scrollbars */
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: var(--radius-pill);
-  background: var(--color-border-strong) padding-box;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-/* inputs */
-.field {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.field__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.field__label {
-  color: var(--color-text);
-  font-weight: 600;
-}
-
-.field__value {
-  color: var(--color-text-muted);
-  font: 600 var(--text-sm) / 1.4 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.field__hint {
-  color: var(--color-text-faint);
-  font-size: var(--text-sm);
-}
-
-select,
-input[type="number"],
-input[type="search"],
-input[type="text"] {
-  min-height: 2.5rem;
-  padding: 0 var(--space-3);
-  border: 1px solid var(--color-border-input);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-raised);
-  color: var(--color-text);
-  font: inherit;
-  user-select: text;
-}
-
-/* native checkboxes and radios, checked in Volt */
-input[type="radio"],
-input[type="checkbox"] {
-  accent-color: var(--color-volt);
-}
-
-select:disabled,
-input:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
-
-/* sliders: thin track drawn by Slider.svelte (white fill, flat), square white thumb */
-input[type="range"] {
-  width: 100%;
-  height: 1.25rem;
-  margin: 0;
-  background: transparent;
-  appearance: none;
-  cursor: pointer;
-}
-
-input[type="range"]::-webkit-slider-runnable-track {
-  height: 4px;
-  background: transparent;
-}
-
-input[type="range"]::-webkit-slider-thumb {
-  width: 1rem;
-  height: 1rem;
-  margin-top: calc(2px - 0.5rem);
-  border: 2px solid var(--color-bg);
-  border-radius: var(--radius-sm);
-  background: var(--color-heading);
-  appearance: none;
-}
-
-input[type="range"]:focus-visible {
-  box-shadow: none;
-}
-
-input[type="range"]:focus-visible::-webkit-slider-thumb {
-  box-shadow: var(--focus-ring);
-}
-
-input[type="range"]:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
-/* segmented control (All / Red / Green / Blue...) */
 .segmented {
   display: inline-flex;
   padding: 3px;
@@ -493,49 +614,6 @@ input[type="range"]:disabled {
   opacity: 0.45;
 }
 
-/* toggle */
-.switch {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  width: 2.5rem;
-  height: 1.375rem;
-  border: 1px solid var(--color-border-input);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-raised);
-  cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out);
-}
-
-.switch::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 1rem;
-  height: 1rem;
-  border-radius: var(--radius-sm);
-  background: var(--color-text-muted);
-  transition: transform var(--duration-fast) var(--ease-out);
-}
-
-.switch[aria-checked="true"] {
-  border-color: var(--color-volt);
-  background: var(--color-volt);
-}
-
-.switch[aria-checked="true"]::after {
-  background: var(--color-on-volt);
-  transform: translateX(1.125rem);
-}
-
-.switch:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
-/* pixel pill: white capsule, crisp black icons (docs/DA.md). Only one, on the
-   first screen's title, always aria-hidden */
 .pixel-pill {
   display: inline-flex;
   align-items: center;

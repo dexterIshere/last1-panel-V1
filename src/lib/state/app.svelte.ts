@@ -8,7 +8,9 @@ export type Section = "colors" | "display" | "mouse" | "gpu" | "games" | "clips"
 
 class App {
   system = $state<SystemInfo | null>(null);
-  section = $state<Section>("colors");
+  section = $state<Section>("games");
+  /** Game opened on the Games page: "all" for every game, null for the covers. */
+  game = $state<number | "all" | null>(null);
   /** Startup error (the rest of the UI still works). */
   error = $state<string | null>(null);
   /** Newer version on last1.fun (AppImage install). */
@@ -23,6 +25,12 @@ class App {
     } catch (error) {
       this.error = errorMessage(error);
     }
+  }
+
+  /** Page picked in the sidebar: it starts from its beginning. */
+  open(section: Section): void {
+    this.section = section;
+    this.game = null;
   }
 
   async setLanguage(lang: Lang): Promise<void> {
@@ -52,9 +60,10 @@ class App {
     return this.nvidia ? "G-SYNC" : this.amd ? "FreeSync" : "VRR";
   }
 
-  /** The vendor app Last1 Panel replaces. */
-  get vendorPanel(): string {
-    return this.amd ? t("le logiciel AMD (Adrenalin)", "the AMD Software (Adrenalin)") : t("le panneau NVIDIA", "the NVIDIA Control Panel");
+  /** The player's desktop, by name. */
+  get desktop(): string {
+    const desktop = this.system?.desktop;
+    return desktop === "hyprland" ? "Hyprland" : desktop === "plasma" ? "KDE Plasma" : t("Bureau non pris en charge", "Unsupported desktop");
   }
 }
 

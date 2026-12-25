@@ -12,11 +12,13 @@
 //   ?maj=1                newer version on last1.fun
 //   ?nouveautes=1         release notes after an update
 //   ?ratbag=absent|vide   libratbag not installed, or no gaming mouse
+//   ?jeux=0|60            empty library, or a big one
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
   ColorAdjust,
   ColorProfile,
+  Game,
   GameProfile,
   GamingMouse,
   GamesSettings,
@@ -26,6 +28,16 @@ import type {
   Tuning,
 } from "$lib/api/types";
 import { app, type Section } from "$lib/state/app.svelte";
+
+/** A made-up picture: a sky, a sun, hills. Always the same one for a number. */
+function drawing(seed: number, width: number, height: number): string {
+  const hue = (seed * 47) % 360;
+  const at = (n: number) => ((seed * (n + 3) * 7919) % 1000) / 1000;
+  const hill = (y: number, light: number) =>
+    `<path d="M0 ${height} L0 ${height * y} L${width * at(1)} ${height * (y - 0.14 - at(light) * 0.1)} L${width * (0.55 + at(2) * 0.3)} ${height * (y + 0.05)} L${width} ${height * (y - 0.1)} L${width} ${height} Z" fill="hsl(${hue + light} 45% ${light}%)"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="hsl(${hue} 55% 38%)"/><circle cx="${width * (0.25 + at(4) * 0.5)}" cy="${height * (0.2 + at(5) * 0.15)}" r="${width * 0.13}" fill="hsl(${hue + 40} 90% 72%)"/>${hill(0.55, 28)}${hill(0.72, 18)}${hill(0.88, 10)}</svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -160,7 +172,7 @@ export function installMockBackend(): void {
     global: profile({ lowLatency: "on" }),
     perGame: { "1091500": profile({ dlssLatest: true, fpsLimit: 117 }) },
   };
-  const games = [
+  const games: Game[] = [
     { appId: 1091500, name: "Cyberpunk 2077", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/Cyberpunk 2077", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true },
     { appId: 570, name: "Dota 2", installDir: "~/.local/share/Steam/steamapps/common/dota 2 beta", launchOptions: "", wrapped: false },
     { appId: 1245620, name: "ELDEN RING", installDir: "/mnt/windows-d/SteamLibrary/steamapps/common/ELDEN RING", launchOptions: "PROTON_LOG=1 %command%", wrapped: false },
@@ -168,6 +180,20 @@ export function installMockBackend(): void {
     { appId: 553850, name: "HELLDIVERS 2", installDir: "", launchOptions: "", wrapped: false },
     { appId: 1172470, name: "Apex Legends", installDir: "", launchOptions: "", wrapped: false },
   ];
+
+  // more of them, already on: the covers fill the window like a real library
+  const more = ["Hades II", "Baldur's Gate 3", "Satisfactory", "Deep Rock Galactic", "Stardew Valley", "Factorio", "Balatro"];
+  for (const [i, name] of more.entries()) games.push({ appId: 9000 + i, name, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  // ?noms=longs: names that are hard to fit on a cover of ours
+  if (params.get("noms") === "longs")
+    for (const [i, name] of ["Counter-Strike 2", "Warhammer 40,000: Darktide", "PLAYERUNKNOWN'S BATTLEGROUNDS", "黑神话：悟空", "ファイナルファンタジーXVI", "鬼武者 Way of the Sword", "S.T.A.L.K.E.R. 2: Heart of Chornobyl", "Ведьмак 3: Дикая Охота"].entries())
+      games.unshift({ appId: 21_000 + i, name, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  const wantedGames = params.get("jeux");
+  if (wantedGames !== null) {
+    games.length = Math.min(games.length, Number(wantedGames));
+    while (games.length < Number(wantedGames)) games.push({ appId: 20_000 + games.length, name: `Jeu ${games.length + 1}`, installDir: "", launchOptions: "$(last1-panel-cli run) %command%", wrapped: true });
+  }
+  if (params.get("actifs") === "1") for (const game of games) game.wrapped = true;
 
   const stats = () => {
     const t = Date.now() / 1000;
@@ -364,6 +390,16 @@ export function installMockBackend(): void {
       lactRunning = true;
       system.tools.lact = true;
       system.tools.lactRunning = true;
+    },
+    game_cover: async (args) => {
+      await wait(40);
+      const id = args.appId as number;
+      // three games without a picture in Steam's cache
+      return [2694490, 9005, 9006].includes(id) || (id >= 20_000 && id < 30_000) ? null : drawing(id, 300, 450);
+    },
+    clip_picture: async (args) => {
+      await wait(120);
+      return drawing([...(args.path as string)].reduce((sum, c) => sum + c.charCodeAt(0), 0), 480, 270);
     },
     games: () => ({
       steam: true,

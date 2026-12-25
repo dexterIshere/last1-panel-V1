@@ -1,11 +1,16 @@
-<!-- Banner on every page while Steam compiles shaders (games stutter meanwhile):
-     which game, how far along, when it'll be done. Then "ready" for a few seconds. -->
+<!-- On every page while Steam compiles shaders (games stutter meanwhile): which game,
+     how far along, when it'll be done. Then "ready" for a few seconds. One line and a
+     bar, the rest behind the chevron. -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
+  import Callout from "$lib/components/ui/Callout.svelte";
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import Progress from "$lib/components/ui/Progress.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import type { Precache } from "$lib/api/types";
-  import { t } from "$lib/i18n.svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { num, t } from "$lib/i18n.svelte";
+  import { repeat } from "$lib/util/timer";
+  import { onMount } from "svelte";
 
   let precache = $state<Precache | null>(null);
   /** Compile that just stopped (shown 15 s): done, or paused by Steam (it
@@ -22,7 +27,7 @@
   let stalled = $state(false);
   let speeding = $state(false);
   let speedError = $state<string | null>(null);
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let open = $state(false);
   let stoppedTimer: ReturnType<typeof setTimeout> | undefined;
 
   const ratio = $derived(
@@ -108,219 +113,134 @@
     if (minutes <= 1) return t("moins d'une minute", "less than a minute");
     if (minutes < 60) return t(`environ ${minutes} min`, `about ${minutes} min`);
     const hours = Math.floor(minutes / 60);
-    const rest = minutes % 60;
-    return t(`environ ${hours} h ${rest.toString().padStart(2, "0")}`, `about ${hours} h ${rest.toString().padStart(2, "0")}`);
+    const rest = (minutes % 60).toString().padStart(2, "0");
+    return t(`environ ${hours} h ${rest}`, `about ${hours} h ${rest}`);
   }
 
+  const words = $derived(
+    stalled
+      ? t("Plus rien ne bouge depuis 2 minutes", "Nothing has moved for 2 minutes")
+      : remaining !== null
+        ? t(`Fini dans ${duration(remaining)}`, `Done in ${duration(remaining)}`)
+        : t("Mieux vaut attendre pour jouer", "Better wait before playing"),
+  );
+
   onMount(() => {
-    poll();
-    timer = setInterval(poll, 3_000);
-  });
-  onDestroy(() => {
-    clearInterval(timer);
-    clearTimeout(stoppedTimer);
+    // behind a game nothing is read, except to follow a compile already shown
+    const stop = repeat(poll, () => (precache ? { active: 3_000, behind: 10_000 } : { active: 5_000, behind: 0 }));
+    return () => {
+      stop();
+      clearTimeout(stoppedTimer);
+    };
   });
 </script>
 
 {#if precache}
-  <section class="banner" role="status" aria-live="polite">
+  <section class="banner tile" role="status">
     <div class="banner__head">
-      <strong class="banner__title">
-        {precache.game
-          ? t(`Steam compile les shaders de ${precache.game}`, `Steam is compiling the shaders of ${precache.game}`)
-          : t("Steam compile des shaders", "Steam is compiling shaders")}
-      </strong>
-      {#if ratio !== null}
-        <span class="banner__percent">{Math.floor(ratio * 100)} %</span>
-      {/if}
-    </div>
-    <div
-      class="gauge"
-      class:gauge--waiting={ratio === null}
-      role="progressbar"
-      aria-valuemin="0"
-      aria-valuemax="100"
-      aria-valuenow={ratio === null ? undefined : Math.floor(ratio * 100)}
-    >
-      <div class="gauge__fill" style:width={ratio === null ? undefined : `${ratio * 100}%`}></div>
-    </div>
-    <p class="banner__text">
-      {#if ratio === null && !precache.readable}
-        {t("Steam ne donne pas son avancement à Last1 Panel : la jauge attend la fin.", "Steam doesn't share its progress with Last1 Panel: the gauge waits for the end.")}
-      {:else if ratio === null}
-        {t("Steam prépare la compilation.", "Steam is getting the compilation ready.")}
-      {:else if remaining !== null}
-        {t(`Fini dans ${duration(remaining)}.`, `Done in ${duration(remaining)}.`)}
-      {:else}
-        {t("Calcul du temps restant…", "Working out the time left…")}
-      {/if}
-      {t(
-        "C'est Steam (« Traitement des shaders Vulkan »), après une mise à jour d'un jeu ou du pilote : pendant ce temps, les jeux peuvent saccader. Mieux vaut attendre la fin pour jouer ; ensuite, ils tournent mieux.",
-        "It's Steam (“Vulkan shader processing”), after a game or driver update: meanwhile, games may stutter. Better wait for the end to play; afterwards, they run better.",
-      )}
-    </p>
-    {#if precache.restartToSpeedUp}
-      <div class="banner__speed">
-        <p>
-          {precache.threads
-            ? t(
-                `Steam ne compile qu'avec ${precache.threads} cœur${precache.threads >= 2 ? "s" : ""} sur ${precache.cores} : relancé, il les prend tous et finit bien plus vite. La compilation reprend aussitôt, sans repartir de zéro.`,
-                `Steam compiles with only ${precache.threads} core${precache.threads >= 2 ? "s" : ""} out of ${precache.cores}: restarted, it takes them all and finishes much faster. The compilation resumes right away, without starting over.`,
-              )
-            : t(
-                `Steam compile avec peu de cœurs : relancé, il prend les ${precache.cores} du processeur et finit bien plus vite. La compilation reprend aussitôt, sans repartir de zéro.`,
-                `Steam compiles with few cores: restarted, it takes all ${precache.cores} of the processor and finishes much faster. The compilation resumes right away, without starting over.`,
-              )}
-        </p>
-        <button class="btn btn--primary" onclick={speedUp} disabled={speeding}>
+      <Icon name="horloge" />
+      <div class="banner__text">
+        <strong>
+          {precache.game ? t(`Steam prépare ${precache.game}`, `Steam is getting ${precache.game} ready`) : t("Steam prépare vos jeux", "Steam is getting your games ready")}
+        </strong>
+        <span class:warn={stalled} class:muted={!stalled}>{words}</span>
+      </div>
+      {#if ratio !== null}<span class="banner__percent">{Math.floor(ratio * 100)} %</span>{/if}
+      {#if precache.restartToSpeedUp}
+        <button class="btn" onclick={speedUp} disabled={speeding}>
           {#if speeding}<Spinner />{t("Relance de Steam…", "Restarting Steam…")}{:else}{t("Accélérer", "Speed up")}{/if}
         </button>
-      </div>
-      {#if speedError}<p class="banner__alive banner__alive--stalled">{speedError}</p>{/if}
-    {/if}
-    {#if stalled}
-      <p class="banner__alive banner__alive--stalled">
-        {t(
-          "Plus rien ne bouge depuis 2 minutes : Steam a peut-être mis la compilation en pause (un jeu lancé ?). Elle reprend d'elle-même ; si elle reste figée, fermez Steam et rouvrez-le.",
-          "Nothing has moved for 2 minutes: Steam may have paused the compilation (a game running?). It resumes on its own; if it stays frozen, close Steam and open it again.",
-        )}
-      </p>
-    {:else if precache.runningSecs !== null || cores !== null}
-      <p class="banner__alive">
-        {#if precache.runningSecs !== null}
-          {t(`En cours depuis ${since(precache.runningSecs)}`, `Running for ${since(precache.runningSecs)}`)}
-        {/if}
-        {#if cores !== null}
-          · {t(
-            `${cores.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} cœur${cores >= 2 ? "s" : ""} du processeur au travail : ça avance.`,
-            `${cores.toLocaleString("en-US", { maximumFractionDigits: 1 })} CPU core${cores >= 2 ? "s" : ""} at work: it's moving.`,
+      {/if}
+      <button class="icon-btn" aria-expanded={open} aria-label={t("Détails", "Details")} onclick={() => (open = !open)}>
+        <Icon name="chevron" size={18} turned={open} />
+      </button>
+    </div>
+    {#if speedError}<p class="banner__more warn">{speedError}</p>{/if}
+    {#if open}
+      <div class="banner__more">
+        <p>
+          {t(
+            "Après une mise à jour d'un jeu ou du pilote, Steam traite ses shaders Vulkan : pendant ce temps, les jeux peuvent saccader. Ensuite, ils tournent mieux.",
+            "After a game or driver update, Steam processes its Vulkan shaders: meanwhile, games may stutter. Afterwards, they run better.",
           )}
+        </p>
+        {#if precache.restartToSpeedUp}
+          <p>
+            {t(
+              `Steam ne prend que ${precache.threads ?? t("quelques", "a few")} cœurs sur ${precache.cores} : « Accélérer » le relance avec tous, sans repartir de zéro.`,
+              `Steam only uses ${precache.threads ?? "a few"} cores out of ${precache.cores}: “Speed up” restarts it with all of them, without starting over.`,
+            )}
+          </p>
         {/if}
-      </p>
+        {#if stalled}
+          <p>
+            {t(
+              "Steam met en pause la compilation pendant un jeu. Elle reprend d'elle-même ; si elle reste figée, fermez Steam et rouvrez-le.",
+              "Steam pauses the compilation during a game. It resumes on its own; if it stays frozen, close Steam and open it again.",
+            )}
+          </p>
+        {/if}
+        {#if ratio === null && !precache.readable}
+          <p>{t("Steam ne donne pas son avancement à Last1 Panel.", "Steam doesn't share its progress with Last1 Panel.")}</p>
+        {/if}
+        {#if precache.runningSecs !== null || cores !== null}
+          <p class="banner__facts">
+            {#if precache.runningSecs !== null}{t(`En cours depuis ${since(precache.runningSecs)}`, `Running for ${since(precache.runningSecs)}`)}{/if}
+            {#if cores !== null}{t(`${num(cores, 1)} cœurs au travail`, `${num(cores, 1)} cores at work`)}{/if}
+          </p>
+        {/if}
+      </div>
     {/if}
+    <Progress {ratio} label={t("Avancement", "Progress")} />
   </section>
 {:else if stopped && stopped.ratio !== null && stopped.ratio < 0.95}
-  <section class="banner" role="status" aria-live="polite">
-    <strong class="banner__title">
-      {t(`Compilation interrompue à ${Math.floor(stopped.ratio * 100)} %`, `Compilation paused at ${Math.floor(stopped.ratio * 100)} %`)}
-    </strong>
-    <p class="banner__text">
-      {stopped.game
-        ? t(`Steam a arrêté de compiler les shaders de ${stopped.game} : il reprendra plus tard, la jauge reviendra ici.`, `Steam stopped compiling the shaders of ${stopped.game}: it will resume later, the gauge will come back here.`)
-        : t("Steam a arrêté de compiler : il reprendra plus tard, la jauge reviendra ici.", "Steam stopped compiling: it will resume later, the gauge will come back here.")}
-    </p>
-  </section>
+  <Callout icon="horloge" title={t(`En pause à ${Math.floor(stopped.ratio * 100)} %`, `Paused at ${Math.floor(stopped.ratio * 100)} %`)}>
+    {t("Steam reprendra plus tard.", "Steam will resume later.")}
+  </Callout>
 {:else if stopped}
-  <section class="banner banner--done" role="status" aria-live="polite">
-    <strong class="banner__title">
-      {stopped.game ? t(`Shaders de ${stopped.game} prêts`, `${stopped.game} shaders ready`) : t("Shaders prêts", "Shaders ready")}
-    </strong>
-    <p class="banner__text">{t("Steam a fini : les jeux ne saccadent plus à cause de lui.", "Steam is done: games no longer stutter because of it.")}</p>
-  </section>
+  <Callout kind="success" title={stopped.game ? t(`${stopped.game} est prêt`, `${stopped.game} is ready`) : t("Vos jeux sont prêts", "Your games are ready")} />
 {/if}
 
 <style>
-  .banner {
-    display: grid;
-    gap: var(--space-2);
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--color-warning-line);
-    border-radius: var(--radius-md);
-    background: var(--color-warning-soft);
-  }
-
-  .banner--done {
-    border-color: var(--color-volt-line);
-    background: var(--color-volt-soft);
-  }
-
   .banner__head {
     display: flex;
-    gap: var(--space-3);
-    align-items: baseline;
-    justify-content: space-between;
-  }
-
-  .banner__title {
-    color: var(--color-warning);
-    font-weight: 700;
-  }
-
-  .banner--done .banner__title {
-    color: var(--color-volt);
-  }
-
-  .banner__percent {
-    color: var(--color-warning);
-    font-size: 1.25rem;
-    font-variant-numeric: tabular-nums;
-    font-weight: 700;
+    align-items: center;
+    gap: 0.875rem;
+    min-height: 4rem;
+    padding: var(--space-2) var(--space-3) var(--space-2) 1.125rem;
+    color: var(--color-heading);
   }
 
   .banner__text {
-    margin: 0;
-    color: var(--color-text-muted);
+    display: grid;
+    flex: 1;
+    min-width: 0;
   }
 
-  .banner__speed {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-  }
-
-  .banner__speed p {
-    margin: 0;
-    color: var(--color-text);
+  .banner__text strong {
+    overflow: hidden;
+    font-size: 0.9375rem;
     font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .banner__speed .btn {
-    flex: none;
-  }
-
-  .banner__alive {
-    margin: 0;
-    color: var(--color-text);
+  .banner__percent {
+    font: var(--weight-display) var(--text-2xl) / 1 var(--font-display);
     font-variant-numeric: tabular-nums;
   }
 
-  .banner__alive--stalled {
-    color: var(--color-warning);
-    font-weight: 600;
+  .banner__more {
+    display: grid;
+    gap: var(--space-2);
+    max-width: 46rem;
+    padding: 0 1.125rem var(--space-4) 3.5rem;
+    color: var(--color-text-muted);
   }
 
-  .gauge {
-    overflow: hidden;
-    height: 10px;
-    background: var(--color-warning-line);
-  }
-
-  .gauge__fill {
-    height: 100%;
-    background: var(--color-warning);
-    transition: width 0.6s ease;
-  }
-
-  .gauge--waiting .gauge__fill {
-    width: 30%;
-    animation: waiting 1.6s ease-in-out infinite;
-  }
-
-  @keyframes waiting {
-    from {
-      transform: translateX(-100%);
-    }
-    to {
-      transform: translateX(340%);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .gauge--waiting .gauge__fill {
-      animation: none;
-      width: 100%;
-      opacity: 0.4;
-    }
+  .banner__facts {
+    display: flex;
+    gap: var(--space-5);
+    font-variant-numeric: tabular-nums;
   }
 </style>

@@ -1,12 +1,14 @@
-<!-- What's new in the version that just got installed, until the player closes it. -->
+<!-- What's new in the version that just got installed: one line, opened by a click,
+     until the player closes it. -->
 <script lang="ts">
   import { api } from "$lib/api/ipc";
+  import Icon from "$lib/components/ui/Icon.svelte";
   import type { News } from "$lib/api/types";
   import { t } from "$lib/i18n.svelte";
-  import { Sparkles, X } from "@lucide/svelte";
   import { onMount } from "svelte";
 
   let news = $state<News | null>(null);
+  let open = $state(false);
 
   onMount(() => {
     api.news().then((next) => (news = next), () => undefined);
@@ -19,54 +21,47 @@
 </script>
 
 {#if news}
-  <section class="news" aria-label={t("Nouveautés", "What's new")}>
+  <section class="news tile" aria-label={t("Nouveautés", "What's new")}>
     <div class="news__head">
-      <strong><Sparkles size={16} />{t(`Nouveautés de la version ${news.version}`, `What's new in version ${news.version}`)}</strong>
-      <button class="news__close" onclick={close} aria-label={t("Fermer", "Close")}><X size={16} /></button>
+      <button class="tile news__open" aria-expanded={open} onclick={() => (open = !open)}>
+        <Icon name="signal" />
+        <strong>{t("Nouveautés", "What's new")}</strong>
+        <span class="muted">{t(`version ${news.version}`, `version ${news.version}`)}</span>
+        <Icon name="chevron" size={18} turned={open} />
+      </button>
+      <button class="icon-btn" onclick={close} aria-label={t("Fermer", "Close")}><Icon name="croix" size={18} /></button>
     </div>
-    <ul>
-      {#each news.notes as note, i (i)}<li>{note}</li>{/each}
-    </ul>
+    {#if open}
+      <ul>
+        {#each news.notes as note, i (i)}<li>{note}</li>{/each}
+      </ul>
+    {/if}
   </section>
 {/if}
 
 <style>
-  .news {
-    display: grid;
-    gap: var(--space-2);
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--color-border-input);
-    border-radius: var(--radius-md);
-    background: var(--color-surface);
-  }
-
   .news__head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
+    padding-right: var(--space-3);
   }
 
-  .news__head strong {
-    display: inline-flex;
+  .news__open {
+    display: flex;
+    flex: 1;
     align-items: center;
-    gap: var(--space-2);
+    gap: 0.875rem;
+    min-height: 3.5rem;
+    padding: 0 1.125rem;
     color: var(--color-heading);
-  }
-
-  .news__close {
-    padding: var(--space-1);
-    border: 0;
-    background: transparent;
-    color: var(--color-text-muted);
-    cursor: pointer;
   }
 
   ul {
     display: grid;
-    gap: var(--space-1);
+    gap: var(--space-2);
     margin: 0;
-    padding-left: var(--space-5);
+    padding: var(--space-1) 1.125rem 1.125rem 3.5rem;
     color: var(--color-text);
+    list-style: none;
   }
 </style>

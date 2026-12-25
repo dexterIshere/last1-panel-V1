@@ -78,6 +78,9 @@ export const api = {
   /** Adds (or removes) the Steam launch option, with Steam closed. */
   setWrapped: (appIds: number[], wrapped: boolean) => invoke<number>("set_wrapped", { appIds, wrapped }),
 
+  /** Cover Steam keeps on this PC for a game (data: URL), null without one. */
+  gameCover: (appId: number) => invoke<string | null>("game_cover", { appId }),
+
   mouseState: () => invoke<MouseState>("mouse_state"),
   /** Acceleration and sensitivity (libinput speed, -1 to 1), saved and reapplied at login. */
   setPointer: (acceleration: boolean, speed: number) => invoke<void>("set_pointer", { acceleration, speed }),
@@ -97,6 +100,8 @@ export const api = {
   installClips: () => invoke<void>("install_clips"),
   /** Opens a video or folder with the desktop's default app. */
   openClip: (path: string) => invoke<void>("open_clip", { path }),
+  /** A frame of a clip (data: URL), null if it can't be read. */
+  clipPicture: (path: string) => invoke<string | null>("clip_picture", { path }),
   openVice: () => invoke<void>("open_vice"),
   deleteClip: (path: string) => invoke<void>("delete_clip", { path }),
 };
