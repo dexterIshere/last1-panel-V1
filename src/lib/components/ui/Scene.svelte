@@ -2,20 +2,14 @@
      windows (docs/DA.md over there): a screen, pixel icons, bands in Volt or in the
      teal of Last1 Panel. Decorative: the title next to it says it. -->
 <script lang="ts" module>
+  import { BANDS, SPARK, cut } from "$lib/shapes";
+
   export type SceneName = "ready" | "todo" | "clips";
 
   // pixel icons, 9 × 9 cells
   const CHECK = "M7 2h2v1h-2zM6 3h2v1h-2zM0 4h2v1h-2zM5 4h2v1h-2zM1 5h2v1h-2zM4 5h2v1h-2zM2 6h3v1h-3zM3 7h1v1h-1z";
   const PAD = "M1 2h7v1h-7zM0 3h2v1h-2zM3 3h4v1h-4zM8 3h1v1h-1zM0 4h1v1h-1zM4 4h5v1h-5zM0 5h2v1h-2zM3 5h3v1h-3zM7 5h2v1h-2zM0 6h9v1h-9zM0 7h3v1h-3zM6 7h3v1h-3zM1 8h1v1h-1zM7 8h1v1h-1z";
   const PLAY = "M2 0h2v1h-2zM2 1h4v1h-4zM2 2h5v1h-5zM2 3h6v1h-6zM2 4h7v1h-7zM2 5h6v1h-6zM2 6h5v1h-5zM2 7h4v1h-4zM2 8h2v1h-2z";
-  const SPARK = "M1 0h1v1h-1zM0 1h3v1h-3zM1 2h1v1h-1z";
-  // big corner piece, 62 × 62
-  const BANDS =
-    "M62 62 41 62 41 62 62 41 62 41zM38 62 18 62 18 62 30 50 50 50zM50 50 50 30 62 18 62 18 62 38zM57 20 57 10 62 5 62 5 62 15zM15 62 0 62 0 62 4.5 57.5 19.5 57.5z";
-
-  /** Rectangle with its top-left and bottom-right corners cut at 45°. */
-  const cut = (x: number, y: number, w: number, h: number, c: number) =>
-    `M${x + c} ${y}H${x + w}V${y + h - c}L${x + w - c} ${y + h}H${x}V${y + c}Z`;
 </script>
 
 <script lang="ts">
