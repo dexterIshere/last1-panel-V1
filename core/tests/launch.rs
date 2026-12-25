@@ -63,6 +63,25 @@ fn game_gets_every_working_aid() {
 }
 
 #[test]
+fn steam_launch_option_goes_through_us() {
+    let pc = Pc::new();
+    let home = pc.home.path();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_last1-panel-cli"), home.join("bin/last1-panel-cli")).unwrap();
+    // Steam puts the game's command in place of %command%, then /bin/sh runs the lot
+    let option = last1_panel_core::games::steam::wrap("%command% -novid");
+    let line = option.replace(&last1_panel_core::paths::cli().display().to_string(), "last1-panel-cli");
+    let status = Command::new("/bin/sh")
+        .args(["-c", &line.replace("%command%", "game -dx12")])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", home.join("bin"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read_to_string(home.join("started")).unwrap(), "-dx12 -novid|111|0\n");
+}
+
+#[test]
 fn game_starts_without_the_performance_profile() {
     let pc = Pc::new().tool("powerprofilesctl", NO_PERFORMANCE);
     // still kept awake and measured

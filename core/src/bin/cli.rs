@@ -1,8 +1,8 @@
 //! last1-panel-cli: everything that runs without the window.
 //!
 //!   last1-panel-cli run <game command…>      game launcher (Steam launch option
-//!                                            "$(command -v last1-panel-cli
-//!                                            && echo run) %command%")
+//!                                            "$(last1-panel-cli run) %command%",
+//!                                            where it first answers its own name)
 //!   last1-panel-cli apply [--delay S]        reapply settings now
 //!                                            (vibrance, color profiles)
 //!   last1-panel-cli watch                    background service: reapplies
@@ -24,7 +24,7 @@
 use last1_panel_core::error::CoreResult;
 use last1_panel_core::exec::SystemExec;
 use last1_panel_core::games::launch::{self, Context};
-use last1_panel_core::games::smooth_motion;
+use last1_panel_core::games::{smooth_motion, steam};
 use last1_panel_core::i18n::{self, t};
 use last1_panel_core::panel::Panel;
 use last1_panel_core::settings::Settings;
@@ -228,8 +228,11 @@ const READY_WITHIN: Duration = Duration::from_secs(10);
 /// settings can't be read it just runs as is.
 fn run(command: &[String]) -> ExitCode {
     let Some((program, rest)) = command.split_first() else {
-        eprintln!("last1-panel-cli run : {}", t("commande du jeu manquante", "missing game command"));
-        return ExitCode::from(2);
+        // the launch option asks who starts the game (games/steam.rs)
+        if let Some(answer) = std::env::args().next().and_then(|name| steam::answer(&name)) {
+            println!("{answer}");
+        }
+        return ExitCode::SUCCESS;
     };
 
     let settings = Settings::load();
@@ -463,7 +466,6 @@ fn smooth_motion_decision(
 /// closed. Prints how many options changed. Exits 0 when done or nothing to do,
 /// 3 if Steam is running (nothing written), 1 on error.
 fn wrap_games() -> ExitCode {
-    use last1_panel_core::games::steam;
     let proc_dir = std::path::Path::new("/proc");
     let nothing = |why: String| {
         eprintln!("{why}");
@@ -1034,7 +1036,6 @@ fn restart_after_update() -> ! {
 /// (system/game_context.rs), next to its log.
 fn watch_game() {
     use last1_panel_core::exec::SystemExec;
-    use last1_panel_core::games::steam;
     use last1_panel_core::system::diagnostic::link_now;
     use last1_panel_core::system::game_context;
     let file = last1_panel_core::paths::pcie_in_game_file();

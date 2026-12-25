@@ -1,4 +1,4 @@
-//! Game launcher: `$(command -v last1-panel-cli && echo run) %command%` in the
+//! Game launcher: `$(last1-panel-cli run) %command%` in the
 //! Steam launch options (games/steam.rs). Reads our settings, sets the vars
 //! Proton, DXVK, VKD3D-Proton, dxvk-nvapi, the drivers and MangoHud read,
 //! chains performance mode (power-profiles-daemon) and CachyOS's dlss-swapper,

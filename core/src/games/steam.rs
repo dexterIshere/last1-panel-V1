@@ -1,10 +1,9 @@
 //! Steam: installed games and launch options.
 //!
-//! Our settings go through the launch option
-//! `$(command -v last1-panel-cli && echo run) %command%` (full path to the tool
-//! when it comes from the AppImage, since it's not in PATH then), written in
-//! localconfig.vdf for every Steam account on the PC. Steam rewrites that file
-//! when it quits, so we only touch it with Steam closed.
+//! Our settings go through the launch option `$(last1-panel-cli run) %command%`
+//! (full path to the tool when it comes from the AppImage, since it's not in PATH
+//! then), written in localconfig.vdf for every Steam account on the PC. Steam
+//! rewrites that file when it quits, so we only touch it with Steam closed.
 
 use super::vdf;
 use crate::error::{CoreError, CoreResult};
@@ -20,22 +19,24 @@ const CLI: &str = "last1-panel-cli";
 const COMMAND: &str = "%command%";
 
 /// What our launch option puts in front of the game command. Steam hands it to
-/// /bin/sh, so `$(command -v last1-panel-cli && echo run)` turns into
-/// `/usr/bin/last1-panel-cli run`, or nothing at all if the tool is gone
-/// (Last1 Panel uninstalled) and the game just starts as is.
-/// Full tool path when the AppImage installed it.
+/// /bin/sh, so `$(last1-panel-cli run)` turns into what the tool answers
+/// ([`answer`]), `last1-panel-cli run`, or nothing at all if it can't answer
+/// (uninstalled, or broken by an update cut halfway) and the game just starts
+/// as is. Full tool path when the AppImage installed it.
 pub fn wrapper() -> String {
     wrapper_for(&paths::cli())
 }
 
-const GUARD: (&str, &str) = ("$(command -v ", " && echo run)");
+const GUARD: (&str, &str) = ("$(", " run)");
+/// Before, only checked the tool was there: a broken one kept every game from starting.
+const OLD_GUARD: (&str, &str) = ("$(command -v ", " && echo run)");
 
 fn wrapper_for(cli: &Path) -> String {
     if cli == Path::new(paths::SYSTEM_CLI) {
         return format!("{}{CLI}{}", GUARD.0, GUARD.1);
     }
     let text = cli.to_string_lossy();
-    if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) {
+    if plain(&text) {
         format!("{}{text}{}", GUARD.0, GUARD.1)
     } else {
         // the shell would split a path with a space coming out of $(...), so
@@ -44,23 +45,36 @@ fn wrapper_for(cli: &Path) -> String {
     }
 }
 
+/// Nothing the shell would split or expand.
+fn plain(path: &str) -> bool {
+    path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+}
+
+/// What `last1-panel-cli run` answers to the launch option: itself, the way the
+/// option called it.
+pub fn answer(called_as: &str) -> Option<String> {
+    plain(called_as).then(|| format!("{called_as} run"))
+}
+
 /// Where our tool sits in the options (start and end, "run" included),
-/// whatever its path: `$(command -v last1-panel-cli && echo run)`,
-/// `$(command -v /path/last1-panel-cli && echo run)`, and the older forms
+/// whatever its path: `$(last1-panel-cli run)`, `$(/path/last1-panel-cli run)`,
+/// and the older forms `$(command -v last1-panel-cli && echo run)`,
 /// `last1-panel-cli run`, `/path/last1-panel-cli run` or
 /// `'/path with space/last1-panel-cli' run`.
 fn wrapper_span(options: &str) -> Option<(usize, usize)> {
     let ends_word = |tail: &str| tail.is_empty() || tail.starts_with(char::is_whitespace);
-    for (start, _) in options.match_indices(GUARD.0) {
-        let after = &options[start + GUARD.0.len()..];
-        let Some(length) = after.find(GUARD.1) else { continue };
-        let tool = &after[..length];
-        let end = start + GUARD.0.len() + length + GUARD.1.len();
-        if (tool == CLI || tool.ends_with(&format!("/{CLI}")))
-            && !tool.contains(char::is_whitespace)
-            && ends_word(&options[end..])
-        {
-            return Some((start, end));
+    for guard in [GUARD, OLD_GUARD] {
+        for (start, _) in options.match_indices(guard.0) {
+            let after = &options[start + guard.0.len()..];
+            let Some(length) = after.find(guard.1) else { continue };
+            let tool = &after[..length];
+            let end = start + guard.0.len() + length + guard.1.len();
+            if (tool == CLI || tool.ends_with(&format!("/{CLI}")))
+                && !tool.contains(char::is_whitespace)
+                && ends_word(&options[end..])
+            {
+                return Some((start, end));
+            }
         }
     }
 
@@ -588,9 +602,9 @@ mod tests {
     #[test]
     fn wrap_keeps_existing_options() {
         let package = wrapper_for(Path::new(paths::SYSTEM_CLI));
-        assert_eq!(package, "$(command -v last1-panel-cli && echo run)");
+        assert_eq!(package, "$(last1-panel-cli run)");
         let wrap = |options: &str| wrap_with(options, &package);
-        let tool = "$(command -v last1-panel-cli && echo run) %command%";
+        let tool = "$(last1-panel-cli run) %command%";
         assert_eq!(wrap(""), tool);
         assert_eq!(wrap("PROTON_LOG=1 %command% -dx12"), format!("PROTON_LOG=1 {tool} -dx12"));
         assert_eq!(wrap("-novid -high"), format!("{tool} -novid -high"));
@@ -603,16 +617,20 @@ mod tests {
         assert_eq!(unwrap(&wrap(r#"%command% -name "a  b""#)), r#"%command% -name "a  b""#);
         // another tool with the same ending isn't ours
         assert!(!is_wrapped("my-last1-panel-cli run %command%"));
+        assert!(!is_wrapped("$(my-last1-panel-cli run) %command%"));
         assert!(!is_wrapped("$(command -v my-last1-panel-cli && echo run) %command%"));
-        // old form (no fallback): recognized and replaced
-        assert!(is_wrapped("PROTON_LOG=1 last1-panel-cli run %command% -dx12"));
-        assert_eq!(wrap("PROTON_LOG=1 last1-panel-cli run %command% -dx12"), format!("PROTON_LOG=1 {tool} -dx12"));
+        // older forms (no fallback, or none for a broken tool): recognized and replaced
+        for old in ["last1-panel-cli run", "$(command -v last1-panel-cli && echo run)"] {
+            let options = format!("PROTON_LOG=1 {old} %command% -dx12");
+            assert!(is_wrapped(&options), "{old}");
+            assert_eq!(wrap(&options), format!("PROTON_LOG=1 {tool} -dx12"));
+        }
     }
 
     #[test]
     fn appimage_tool_is_called_by_its_full_path() {
         let appimage = wrapper_for(Path::new("/home/player/.local/lib/last1-panel/last1-panel-cli"));
-        assert_eq!(appimage, "$(command -v /home/player/.local/lib/last1-panel/last1-panel-cli && echo run)");
+        assert_eq!(appimage, "$(/home/player/.local/lib/last1-panel/last1-panel-cli run)");
         let options = wrap_with("PROTON_LOG=1 %command% -dx12", &appimage);
         assert_eq!(options, format!("PROTON_LOG=1 {appimage} %command% -dx12"));
         assert!(is_wrapped(&options));
@@ -633,20 +651,31 @@ mod tests {
 
     #[test]
     fn game_starts_even_without_the_tool() {
-        // what /bin/sh does with Steam's option, tool there then gone
+        // what /bin/sh does with Steam's option, whatever state the tool is in
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let options = format!("FOO=1 {} echo jeu -dx12", wrapper_for(&bin.join(CLI)));
-        let shell = |options: &str| {
-            let output = std::process::Command::new("/bin/sh").args(["-c", options]).output().unwrap();
+        let shell = || {
+            let output = std::process::Command::new("/bin/sh").args(["-c", &options]).output().unwrap();
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
-        assert_eq!(shell(&options), "jeu -dx12");
-        let tool = bin.join(CLI);
-        fs::write(&tool, "#!/bin/sh\necho \"outil $* FOO=$FOO\"\n").unwrap();
-        fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert_eq!(shell(&options), "outil run echo jeu -dx12 FOO=1");
+        let tool = |content: &[u8]| {
+            fs::write(bin.join(CLI), content).unwrap();
+            fs::set_permissions(bin.join(CLI), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        assert_eq!(shell(), "jeu -dx12");
+        // update cut halfway (empty file, half a program), library missing
+        for broken in [&b""[..], b"\x7fELF\x02\x01\x01", b"#!/bin/sh\necho 'cannot open shared object' >&2; exit 127\n"]
+        {
+            tool(broken);
+            assert_eq!(shell(), "jeu -dx12");
+        }
+        let answer = answer(&bin.join(CLI).to_string_lossy()).unwrap();
+        tool(format!("#!/bin/sh\n[ $# = 1 ] && echo '{answer}' || echo \"outil $* FOO=$FOO\"\n").as_bytes());
+        assert_eq!(shell(), "outil run echo jeu -dx12 FOO=1");
+        // a path the shell would split: no answer, the game starts as is
+        assert_eq!(super::answer("/home/N l/last1-panel-cli"), None);
     }
 
     #[test]

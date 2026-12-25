@@ -49,12 +49,12 @@ LACT (system service, asks your password). If the Arch package is installed
 ## Per-game 3D settings
 
 Every Steam game set up in Last1 Panel launches through
-`$(command -v last1-panel-cli && echo run) %command%` (launch option written by
-Last1 Panel, Steam closed). Steam hands it to `/bin/sh`, so if Last1 Panel gets
-uninstalled only `%command%` is left and the game starts as usual. On
-go-to-linux, `last1-panel-cli fix wrap-games` puts it on every installed game,
-Steam closed (exit code 3 if Steam's running: nothing gets written). The exact
-variables are listed in
+`$(last1-panel-cli run) %command%` (launch option written by Last1 Panel, Steam
+closed). Steam hands it to `/bin/sh`, so if Last1 Panel gets uninstalled, or
+broken by an update cut halfway, only `%command%` is left and the game starts as
+usual. On go-to-linux, `last1-panel-cli fix wrap-games` puts it on every
+installed game, Steam closed (exit code 3 if Steam's running: nothing gets
+written). The exact variables are listed in
 [docs/DESIGN.md](docs/DESIGN.md#3d-settings-what-the-launcher-sets).
 
 "DLSS: latest version" makes the game use another DLSS than its own. Some online
