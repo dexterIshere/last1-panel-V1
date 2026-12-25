@@ -218,18 +218,26 @@ pub fn local_configs(root: &Path) -> Vec<PathBuf> {
 
 const APPS_PATH: [&str; 5] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"];
 
-/// Launch options of each game, per account (same order as [`local_configs`],
+/// Every account's settings. One whose file is damaged (power cut) is left out, the others
+/// don't have to wait for it.
+fn accounts(root: &Path) -> Vec<(PathBuf, vdf::Block)> {
+    let read = |path: PathBuf| {
+        let file = vdf::parse(&fs::read_to_string(&path).ok()?).ok()?;
+        Some((path, file))
+    };
+    local_configs(root).into_iter().filter_map(read).collect()
+}
+
+/// Launch options of each game, per account (same order as [`accounts`],
 /// empty if the account has none).
 fn launch_options(root: &Path) -> BTreeMap<u32, Vec<String>> {
     let mut found: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let configs = local_configs(root);
-    for (index, path) in configs.iter().enumerate() {
-        let Ok(text) = fs::read_to_string(path) else { continue };
-        let Ok(file) = vdf::parse(&text) else { continue };
+    let accounts = accounts(root);
+    for (index, (_, file)) in accounts.iter().enumerate() {
         let Some(apps) = file.path(&APPS_PATH) else { continue };
         for (key, value) in &apps.entries {
             let (Ok(app_id), vdf::Value::Block(app)) = (key.parse::<u32>(), value) else { continue };
-            let slot = found.entry(app_id).or_insert_with(|| vec![String::new(); configs.len()]);
+            let slot = found.entry(app_id).or_insert_with(|| vec![String::new(); accounts.len()]);
             slot[index] = app.text("LaunchOptions").unwrap_or_default().to_string();
         }
     }
@@ -401,8 +409,7 @@ fn unreal_config(root: &Path, program: &str) -> Option<PathBuf> {
 /// account on the PC). Never played: left out.
 pub fn recently_played(root: &Path) -> Vec<Game> {
     let mut last: BTreeMap<u32, u64> = BTreeMap::new();
-    for path in local_configs(root) {
-        let Some(file) = fs::read_to_string(&path).ok().and_then(|text| vdf::parse(&text).ok()) else { continue };
+    for (_, file) in accounts(root) {
         let Some(apps) = file.path(&APPS_PATH) else { continue };
         for (key, value) in &apps.entries {
             let (Ok(app_id), vdf::Value::Block(app)) = (key.parse::<u32>(), value) else { continue };
@@ -443,14 +450,19 @@ pub fn set_wrapped(root: &Path, proc_dir: &Path, app_ids: &[u32], wrapped: bool)
         )));
     }
 
-    let configs = local_configs(root);
-    let mut changed = 0;
-    for path in configs {
-        let text = fs::read_to_string(&path)?;
-        let mut file =
-            vdf::parse(&text).map_err(|error| CoreError::Unreadable("localconfig.vdf".into(), error.to_string()))?;
+    let accounts = accounts(root);
+    if accounts.is_empty() {
+        return Err(CoreError::message(t(
+            "Les réglages de Steam sont illisibles : ouvrez Steam, connectez-vous, quittez-le (menu Steam > Quitter), puis réessayez.",
+            "Steam's settings can't be read: open Steam, sign in, quit it (Steam menu > Exit), then try again.",
+        )));
+    }
+
+    let mut total = 0;
+    let mut failed = None;
+    for (path, mut file) in accounts {
         let apps = file.path_mut(&APPS_PATH);
-        let before = changed;
+        let mut changed = 0;
         for app_id in app_ids {
             let app = apps.block_mut(&app_id.to_string());
             let current = app.text("LaunchOptions").unwrap_or_default().to_string();
@@ -461,11 +473,18 @@ pub fn set_wrapped(root: &Path, proc_dir: &Path, app_ids: &[u32], wrapped: bool)
             }
         }
         // nothing changed for this account: leave the file alone
-        if changed > before {
-            write_atomic(&path, &vdf::serialize(&file))?;
+        if changed == 0 {
+            continue;
+        }
+        match write_atomic(&path, &vdf::serialize(&file)) {
+            Ok(()) => total += changed,
+            Err(error) => failed = Some(error),
         }
     }
-    Ok(changed)
+    match failed {
+        Some(error) if total == 0 => Err(error),
+        _ => Ok(total),
+    }
 }
 
 /// Writes next to it then renames, so never a half written file, even on a
@@ -710,6 +729,24 @@ mod tests {
         let cyberpunk = games.iter().find(|game| game.app_id == 1091500).unwrap();
         assert_eq!(cyberpunk.launch_options, "PROTON_LOG=1 %command% -dx12");
         assert!(!cyberpunk.wrapped);
+    }
+
+    #[test]
+    fn damaged_account_does_not_hold_back_the_others() {
+        let home = steam();
+        let root = find_root(home.path()).unwrap();
+        let proc_dir = proc_without_steam();
+        let [first, second] =
+            ["12345678", "87654321"].map(|id| root.join(format!("userdata/{id}/config/localconfig.vdf")));
+        // left by a power cut: half a file, the next account is fine
+        fs::write(&first, "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Val").unwrap();
+        assert_eq!(set_wrapped(&root, proc_dir.path(), &[1091500, 570], true).unwrap(), 2);
+        assert!(installed_games(&root).iter().find(|game| game.app_id == 570).unwrap().wrapped);
+        assert!(fs::read_to_string(&first).unwrap().ends_with("Val"), "Steam's own file, left alone");
+
+        fs::write(&second, [0; 64]).unwrap();
+        let error = set_wrapped(&root, proc_dir.path(), &[570], true).unwrap_err().to_string();
+        assert!(error.contains("ouvrez Steam"), "{error}");
     }
 
     #[test]
