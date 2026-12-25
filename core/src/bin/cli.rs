@@ -1068,6 +1068,9 @@ fn watch_game() {
     let mut started = std::time::Instant::now();
     let mut playing = false;
     let mut tick: u32 = 0;
+    // logs of finished matches: summed up once the PC has been out of games for a while
+    let testers = last1_panel_core::games::framegen::tester(std::path::Path::new("/var/lib/gtl"));
+    let (mut idle, mut logs_left) = (0u32, !testers);
     // what's eating the CPU during the game (system/cpu_users.rs)
     use last1_panel_core::system::cpu_users;
     let mut procs = cpu_users::snapshot(proc_dir);
@@ -1092,8 +1095,13 @@ fn watch_game() {
             playing = false;
             game_log = None;
             power.give_back();
+            idle += 1;
+            if logs_left && idle > 6 {
+                logs_left = last1_panel_core::system::sessions::empty_one_log(&logs);
+            }
             continue;
         }
+        (idle, logs_left) = (0, !testers);
         power.follow();
         // back-to-back games (ARC Raiders closed, Age of Empires IV started
         // within 20s) must not inherit the previous stats (ARC Raiders'

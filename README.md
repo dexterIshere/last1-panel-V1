@@ -104,10 +104,12 @@ files (`/etc/…/last1-panel…`). The rest (BIOS, which slot the card is in) is
 explained. "Copy the report" gives you all of it as text, same as
 `last1-panel-cli diagnostic`.
 
-Every game launched through Last1 Panel is measured by MangoHud, hidden: FPS
-(average and 1% lows), CPU and GPU load, and what's holding the game back. The
-last 30 sessions stay in `~/.local/share/last1-panel/parties` and the page sums
-up the latest ones. If MangoHud is missing, or some games don't go through
+Games launched through Last1 Panel are measured by MangoHud, hidden: FPS
+(average and 1% lows), CPU and GPU load, and what's holding the game back. One
+in five where measuring would slow the game (NVIDIA, MangoHud before 0.8.5).
+The page shows the latest ones and what to change. It all stays on the PC, in
+`~/.local/share/last1-panel/parties`: a summary per game, the last 30. The log
+of every frame is emptied once summed up (testers' PCs keep it). If MangoHud is missing, or some games don't go through
 Last1 Panel, the page offers to fix it in one click.
 
 ## Nothing leaves your PC
