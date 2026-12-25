@@ -51,6 +51,14 @@ fn main() -> ExitCode {
         Some("run") => run(&args[1..]),
         Some("apply") => apply(&args[1..]),
         Some("watch") => watch(),
+        // screens back as they were if nobody keeps the change (screen_trial.rs)
+        Some("screens-guard") => match Panel::system().guard_trial() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("last1-panel-cli: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some("give-back") => {
             game_power();
             ExitCode::SUCCESS
@@ -597,27 +605,67 @@ enum Plugged {
 /// or redraws the screen waits for the end of the game.
 #[derive(Default)]
 struct Kept {
+    repaired: bool,
     /// Something to do again once out of the game.
     waiting: bool,
+    /// monitors.conf when we were last done with it: go-to-linux writes it at
+    /// login and Windows+P whenever, without the colors.
+    screens_file: Option<std::time::SystemTime>,
 }
 
 impl Kept {
+    fn screens_file() -> Option<std::time::SystemTime> {
+        let file = last1_panel_core::paths::user_config_dir().join("hypr/monitors.conf");
+        std::fs::metadata(file).and_then(|meta| meta.modified()).ok()
+    }
+
+    fn repair(&mut self) {
+        match Panel::session().repair_screens() {
+            Ok(()) => self.repaired = true,
+            Err(error) => eprintln!("last1-panel-cli watch: {error}"),
+        }
+    }
+
     fn put_back(&mut self, what: Plugged, tries: u32) {
         let playing = in_game();
+        if !playing && !self.repaired {
+            self.repair();
+        }
         if what == Plugged::Screen {
             // pointer gets reapplied with the rest
-            apply_until_ready(tries, playing);
+            let ready = apply_until_ready(tries, playing);
+            // desktop not answering yet the first time
+            if ready && !playing && !self.repaired {
+                self.repair();
+            }
+            self.screens_file = Self::screens_file();
         } else if let Err(error) = Panel::session().reapply_pointer(playing) {
             eprintln!("last1-panel-cli watch: {error}");
         }
         self.waiting |= playing;
     }
 
-    /// Every now and then: what waited for the end of the game.
+    /// Every now and then: a change nobody answered (window and guard gone),
+    /// what waited for the end of the game, a monitors.conf written elsewhere.
     fn catch_up(&mut self) {
-        if self.waiting && !in_game() {
+        if last1_panel_core::screen_trial::pending(&last1_panel_core::paths::config_dir()) {
+            if let Err(error) = Panel::session().watch_trial(std::time::SystemTime::now()) {
+                eprintln!("last1-panel-cli watch: {error}");
+            }
+            return;
+        }
+        let rewritten = self.screens_file != Self::screens_file();
+        if !(self.waiting || rewritten) || in_game() {
+            return;
+        }
+        if self.waiting {
             self.waiting = false;
             self.put_back(Plugged::Screen, 1);
+        } else {
+            for problem in Panel::session().restore_colors() {
+                eprintln!("last1-panel-cli watch: {problem}");
+            }
+            self.screens_file = Self::screens_file();
         }
     }
 }
@@ -668,6 +716,10 @@ fn watch() -> ExitCode {
     std::thread::spawn(clips);
     let tray = last1_panel_core::tray::spawn();
     std::thread::sleep(Duration::from_secs(3));
+    // change left on screen by a power cut or a restart of this service
+    if let Err(error) = Panel::session().guard_trial() {
+        eprintln!("last1-panel-cli watch: {error}");
+    }
     let mut kept = Kept::default();
     kept.put_back(Plugged::Screen, 20);
 

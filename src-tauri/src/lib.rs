@@ -60,6 +60,8 @@ pub fn run() {
             commands::set_language,
             commands::outputs,
             commands::apply_outputs,
+            commands::try_outputs,
+            commands::confirm_outputs,
             commands::color_state,
             commands::set_color,
             commands::set_vibrance,

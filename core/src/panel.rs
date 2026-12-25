@@ -198,12 +198,10 @@ impl Panel {
         self.display()?.outputs()
     }
 
-    /// Applies these changes. Neighbor screens get lined back up side by side if
-    /// a size changes (resolution, scale, rotation).
-    pub fn apply_outputs(&self, changes: &[OutputChange]) -> CoreResult<()> {
+    /// These changes and what comes with them: neighbor screens get lined back up
+    /// side by side if a size changes (resolution, scale, rotation).
+    pub(crate) fn whole_change(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Vec<OutputChange>> {
         let display = self.display()?;
-        let before = display.outputs()?;
-
         let mut after: Vec<Output> = before
             .iter()
             .map(|output| match changes.iter().find(|c| c.name == output.name) {
@@ -216,9 +214,11 @@ impl Panel {
             })
             .collect();
 
-        crate::display::model::relayout(&before, &mut after);
-        let all = crate::display::model::diff(&before, &after);
-        if all.is_empty() { Ok(()) } else { display.apply(&all) }
+        if !after.is_empty() && after.iter().all(|output| !output.enabled) {
+            return Err(CoreError::message(t("Gardez au moins un écran allumé.", "Keep at least one screen on.")));
+        }
+        crate::display::model::relayout(before, &mut after);
+        Ok(crate::display::model::diff(before, &after))
     }
 
     fn is_ours(&self, path: &str) -> bool {
@@ -732,11 +732,23 @@ impl Panel {
         Ok(())
     }
 
+    /// Puts right what an older version of ours left wrong on the screens.
+    pub fn repair_screens(&self) -> CoreResult<()> {
+        match &self.display {
+            Some(display) if !self.trial_pending() => display.repair(),
+            _ => Ok(()),
+        }
+    }
+
     /// At login and when a screen comes: reapply vibrance (lost on reboot), put
     /// ICC profiles back if they vanished (monitors.conf rewritten by
-    /// nwg-displays...). `playing`: only what doesn't reload or redraw anything,
-    /// call it again once the game is over.
+    /// go-to-linux, nwg-displays...). `playing`: only what doesn't reload or
+    /// redraw anything, call it again once the game is over.
     pub fn apply_saved(&self, playing: bool) -> Vec<String> {
+        // the screens are being changed right now
+        if self.trial_pending() {
+            return Vec::new();
+        }
         let mut problems = Vec::new();
         let settings = self.settings();
 
@@ -759,20 +771,26 @@ impl Panel {
             }
         }
 
-        if let Some(display) = self.display.as_ref().filter(|_| !playing) {
-            let connected: Vec<String> = display.outputs().unwrap_or_default().into_iter().map(|o| o.name).collect();
-            for (name, saved) in &settings.outputs {
-                if saved.color.is_neutral() || !connected.contains(name) {
-                    continue;
-                }
-                let Ok(current) = display.profile(name) else { continue };
-                let ok = current.icc.as_deref().is_some_and(|p| self.is_ours(p) && Path::new(p).exists());
-                if !ok && let Err(error) = self.set_color(name, &saved.color) {
-                    problems.push(format!("{name}{}{error}", colon()));
-                }
+        if !playing {
+            problems.extend(self.restore_colors());
+        }
+        problems
+    }
+
+    /// The ICC profiles that vanished, back on their screens.
+    pub fn restore_colors(&self) -> Vec<String> {
+        let (Some(display), false) = (&self.display, self.trial_pending()) else { return Vec::new() };
+        let mut problems = Vec::new();
+        let settings = self.settings();
+        let screens = display.outputs().unwrap_or_default();
+        for name in screens.iter().filter(|screen| screen.enabled).map(|screen| &screen.name) {
+            let Some(saved) = settings.outputs.get(name).filter(|saved| !saved.color.is_neutral()) else { continue };
+            let Ok(current) = display.profile(name) else { continue };
+            let ok = current.icc.as_deref().is_some_and(|p| self.is_ours(p) && Path::new(p).exists());
+            if !ok && let Err(error) = self.set_color(name, &saved.color) {
+                problems.push(format!("{name}{}{error}", colon()));
             }
         }
-
         problems
     }
 }

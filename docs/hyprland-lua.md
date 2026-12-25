@@ -507,6 +507,9 @@ A Lua function action fires once at gesture end, like the legacy dispatcher gest
   - `NAME, disable` → `disabled = true`.
   - `NAME, transform, N` → `transform = N` (merges with an existing rule, :1098-1100).
   - `NAME, addreserved, T, B, L, R` (note the legacy order T,B,L,R, L:1323) → `reserved = { top=T, right=R, bottom=B, left=L }`.
+  - **`hl.monitor` adds to the rule already loaded under that name** (`parser.rule() = *existing`, :1098): through `hyprctl eval`, a field left out keeps its value, and `icc = ""` is refused ("invalid icc"). Only a reload clears the rules first (M `ConfigManager.cpp:677`, then `ensureMonitorStatus`), so Last1 Panel writes its files and asks for `hyprctl reload` (`hypr_screens.lua`).
+  - Only the main file and what it `require`s are watched, not a file read with `io.open` (monitors.conf).
+  - With an `icc`, `cm` is ignored (M `Monitor.cpp:603-625`): HDR needs a rule without one.
   - `monitorv2 { output=… }` keys map 1:1, except `addreserved` → `reserved`. `sdr_eotf` is an int in legacy and a string in Lua (UNVERIFIED value names).
 
 ### 4.7 Options (`hl.config`) and value formats

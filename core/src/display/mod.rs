@@ -19,6 +19,7 @@ use crate::color::icc::Transfer;
 use crate::error::CoreResult;
 use model::{Output, OutputChange};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 /// Color profile of an output: ICC file and, on Plasma, the picked source
 /// ("sRGB", "ICC", "EDID").
@@ -54,8 +55,26 @@ pub trait DisplayBackend: Send + Sync {
     }
     /// Plugged-in outputs.
     fn outputs(&self) -> CoreResult<Vec<Output>>;
-    /// Applies every change in one go.
+    /// Applies every change in one go, for good.
     fn apply(&self, changes: &[OutputChange]) -> CoreResult<()>;
+    /// Shows these changes. A desktop that can doesn't write them anywhere, and
+    /// goes back by itself once `until` is past (whatever reloads it).
+    fn show(&self, changes: &[OutputChange], _until: SystemTime) -> CoreResult<()> {
+        self.apply(changes)
+    }
+    /// The player keeps what `show` put up, on screens that were `before`.
+    fn keep(&self, _before: &[Output], _changes: &[OutputChange]) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Screens back to what they were `before` `show`.
+    fn undo(&self, before: &[Output]) -> CoreResult<()> {
+        self.apply(&before.iter().map(OutputChange::restore).collect::<Vec<_>>())
+    }
+    /// Puts right what an older version of ours left wrong (once per login,
+    /// never during a game).
+    fn repair(&self) -> CoreResult<()> {
+        Ok(())
+    }
     /// Current color profile of an output.
     fn profile(&self, output: &str) -> CoreResult<ProfileState>;
     fn set_profile(&self, output: &str, state: &ProfileState) -> CoreResult<()>;
