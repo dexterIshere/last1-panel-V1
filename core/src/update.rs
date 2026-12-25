@@ -587,7 +587,7 @@ mod tests {
         let target = dir.path().join("last1-panel");
         fs::write(&target, b"old").unwrap();
         let name = "Last1Panel_0.1.0.r30_amd64.AppImage";
-        let temporary = target.with_extension("download").to_string_lossy().into_owned();
+        let temporary = target.with_extension("update").to_string_lossy().into_owned();
         let url = format!("{SITE}/api/public/{PRODUCT}/files/{name}?ask=1");
         let refused = crate::exec::Output {
             status: 22,
