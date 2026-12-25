@@ -855,7 +855,7 @@ fn with_steam_closed<T>(
     let proc_dir = Path::new("/proc");
     let was_running = steam::is_running(proc_dir);
     if was_running {
-        if steam::game_running(proc_dir) {
+        if last1_panel_core::games::running::in_steam(proc_dir) {
             return Err(CoreError::message(t(
                 "Un jeu est lancé : quittez-le, puis réessayez (fermer Steam le fermerait aussi).",
                 "A game is running: quit it, then try again (closing Steam would close it too).",

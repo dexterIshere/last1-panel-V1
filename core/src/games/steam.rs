@@ -292,17 +292,6 @@ pub fn is_running(proc_dir: &Path) -> bool {
     })
 }
 
-/// Is a Steam game running? (its "reaper SteamLaunch"). Closing Steam would
-/// kill it too.
-pub fn game_running(proc_dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(proc_dir) else { return false };
-    entries.flatten().any(|entry| {
-        entry.file_name().to_str().is_some_and(|name| name.chars().all(|c| c.is_ascii_digit()))
-            && fs::read(entry.path().join("cmdline"))
-                .is_ok_and(|cmdline| cmdline.split(|&b| b == 0).any(|arg| arg == b"SteamLaunch"))
-    })
-}
-
 /// Can the launch option be written? Checked before closing Steam, so a
 /// refusal doesn't close it for nothing.
 pub fn check_writable(root: &Path, wrapped: bool) -> CoreResult<()> {
@@ -751,15 +740,6 @@ mod tests {
         assert!(is_running(proc_dir.path()));
         assert!(set_wrapped(&root, proc_dir.path(), &[570], true).is_err());
         assert!(!wait_closed(proc_dir.path(), Duration::ZERO));
-        // Steam open, no game: fine to close it
-        assert!(!game_running(proc_dir.path()));
-        fs::create_dir_all(proc_dir.path().join("4300")).unwrap();
-        fs::write(
-            proc_dir.path().join("4300/cmdline"),
-            b"/home/j/.local/share/Steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=570\0--\0dota2\0",
-        )
-        .unwrap();
-        assert!(game_running(proc_dir.path()));
         fs::remove_dir_all(proc_dir.path().join("4242")).unwrap();
         assert!(wait_closed(proc_dir.path(), Duration::ZERO));
         assert!(!installed_games(&root).iter().any(|game| game.wrapped));

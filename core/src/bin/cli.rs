@@ -721,7 +721,7 @@ fn bind_clip_keys(keys: &[last1_panel_core::clips::Key]) {
 fn clips() {
     use last1_panel_core::clip_recorder::GameClips;
     use last1_panel_core::clips::{self, Key};
-    use last1_panel_core::games::{screen, steam};
+    use last1_panel_core::games::{running, screen};
     use std::path::Path;
     use std::time::Instant;
     let (keys, pressed) = mpsc::channel();
@@ -771,7 +771,7 @@ fn clips() {
             check_at = Instant::now() + Duration::from_secs(if settling { 15 } else { 60 });
         }
         // Vice does the clips: nothing of ours
-        if enabled && !vice && steam::game_running(Path::new("/proc")) {
+        if enabled && !vice && running::find(Path::new("/proc")).is_some() {
             game.follow(desktop::session_env, || {
                 if !screen::several(Path::new("/sys")) {
                     return None;
@@ -820,7 +820,7 @@ fn clip_saved(args: &[String]) -> ExitCode {
 /// Waits for the current game to end, so background jobs hitting the disk or
 /// network never land mid-game.
 fn wait_for_no_game() {
-    while last1_panel_core::games::steam::game_running(std::path::Path::new("/proc")) {
+    while last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
 }
@@ -994,8 +994,10 @@ fn watch_own_update() {
     loop {
         std::thread::sleep(Duration::from_secs(30));
         if inode().is_some() && inode() != started {
-            // give the update time to finish writing its files
+            // give the update time to finish writing its files, and the game its
+            // time to end: restarting would cut its clips
             std::thread::sleep(Duration::from_secs(5));
+            wait_for_no_game();
             restart_after_update();
         }
     }
@@ -1013,7 +1015,7 @@ fn restart_after_update() -> ! {
     std::process::exit(75);
 }
 
-/// During Steam games. Every 20s it reads the GPUs' PCIe link (the driver can
+/// During games. Every 20s it reads the GPUs' PCIe link (the driver can
 /// narrow it at idle, so the diagnostic goes by the widest one seen in game).
 /// Once a minute it records what MangoHud can't see around the game
 /// (system/game_context.rs), next to its log.
@@ -1071,7 +1073,7 @@ fn watch_game() {
         last1_panel_core::games::smooth_motion::generator_libraries(&last1_panel_core::paths::data_home());
     loop {
         std::thread::sleep(Duration::from_secs(20));
-        if !steam::game_running(std::path::Path::new("/proc")) {
+        if last1_panel_core::games::running::find(proc_dir).is_none() {
             // keep the CPU snapshot fresh so the first in-game one covers 20s
             (procs, procs_at) = (cpu_users::snapshot(proc_dir), std::time::Instant::now());
             playing = false;

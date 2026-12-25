@@ -378,7 +378,7 @@ impl Panel {
         let root = crate::games::steam::find_root(&crate::paths::home_dir())
             .ok_or_else(|| CoreError::message(t("Steam n'est pas installé.", "Steam is not installed.")))?;
 
-        if crate::games::steam::game_running(Path::new("/proc")) {
+        if crate::games::running::in_steam(Path::new("/proc")) {
             return Err(CoreError::message(t(
                 "Un jeu est ouvert : il réécrirait ses réglages en quittant. Rien n'a changé ; à refaire jeu fermé.",
                 "A game is open: it would rewrite its settings when quitting. Nothing changed; do it again with the game closed.",

@@ -3,17 +3,24 @@
 //! - Hyprland gives each window's process and monitor.
 //! - KDE Plasma: KWin's own D-Bus calls (the ones KRunner finds windows with), nothing gets
 //!   loaded into KWin. It doesn't say which process a window belongs to, so games are told
-//!   by the window class Proton gives them all, `steam_app_<id>`.
+//!   by the window class of a Windows program.
 
 use crate::display::model::Output;
 use crate::exec::Exec;
+use crate::games::running;
 use crate::system::desktop::Desktop;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-/// Class of every Proton window, Steam or not (umu: `steam_app_default`).
+/// Class of a Windows game's window: `steam_app_<id>` with Proton, Steam or not (umu:
+/// `steam_app_default`), the program's name with plain Wine (`game.exe`).
 const PROTON_WINDOW: &str = "steam_app_";
+const WINE_WINDOW: &str = ".exe";
+
+fn windows_game(class: &str) -> bool {
+    class.starts_with(PROTON_WINDOW) || class.to_lowercase().ends_with(WINE_WINDOW)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spot {
@@ -49,7 +56,7 @@ fn hyprland(exec: &dyn Exec, proc_dir: &Path) -> Option<Spot> {
         .as_array()?
         .iter()
         .filter(|window| {
-            window["class"].as_str().is_some_and(|class| class.starts_with(PROTON_WINDOW))
+            window["class"].as_str().is_some_and(windows_game)
                 || window["pid"].as_u64().is_some_and(|pid| launched_by_steam(proc_dir, pid))
         })
         // launcher and game open at once: the biggest one is the game
@@ -67,8 +74,7 @@ fn launched_by_steam(proc_dir: &Path, mut pid: u64) -> bool {
     // a game sits a dozen processes below Steam at most, a loop in there can't happen
     for _ in 0..64 {
         let process = proc_dir.join(pid.to_string());
-        if fs::read(process.join("cmdline")).is_ok_and(|args| args.split(|&b| b == 0).any(|arg| arg == b"SteamLaunch"))
-        {
+        if running::launched_by_steam(&process) {
             return true;
         }
         let status = fs::read_to_string(process.join("status")).unwrap_or_default();
@@ -87,27 +93,27 @@ fn plasma(exec: &dyn Exec, outputs: &[Output]) -> Option<Spot> {
         let answer = exec.run_ok("busctl", &args).ok()?;
         serde_json::from_str::<Value>(&answer.stdout).ok()?.get_mut("data")?.get_mut(0).map(Value::take)
     };
-    let windows = call(&["/WindowsRunner", "org.kde.krunner1", "Match", "s", PROTON_WINDOW]).unwrap_or_default();
-    let game = windows
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|window| {
+    let biggest = |class: &str| {
+        let windows = call(&["/WindowsRunner", "org.kde.krunner1", "Match", "s", class]).unwrap_or_default();
+        let place = |window: &Value| {
             // "0_{uuid}": KRunner's action, then the window
             let (_, uuid) = window[0].as_str()?.split_once('_')?;
             let info = call(&["/KWin", "org.kde.KWin", "getWindowInfo", "s", uuid])?;
+            // KRunner looks in titles too
+            info["resourceClass"]["data"].as_str().filter(|class| windows_game(class))?;
             let number = |name: &str| info[name]["data"].as_f64();
             let (width, height) = (number("width")?, number("height")?);
             Some((width * height, number("x")? + width / 2.0, number("y")? + height / 2.0))
+        };
+        windows.as_array()?.iter().filter_map(place).max_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let game = [PROTON_WINDOW, WINE_WINDOW].into_iter().find_map(biggest).and_then(|(_, x, y)| {
+        outputs.iter().filter(|output| output.enabled).find(|output| {
+            let (left, top) = (f64::from(output.position.x), f64::from(output.position.y));
+            let (width, height) = output.logical_size();
+            (left..left + f64::from(width)).contains(&x) && (top..top + f64::from(height)).contains(&y)
         })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .and_then(|(_, x, y)| {
-            outputs.iter().filter(|output| output.enabled).find(|output| {
-                let (left, top) = (f64::from(output.position.x), f64::from(output.position.y));
-                let (width, height) = output.logical_size();
-                (left..left + f64::from(width)).contains(&x) && (top..top + f64::from(height)).contains(&y)
-            })
-        });
+    });
     match game {
         Some(output) => Some(Spot { screen: output.name.clone(), seen: true }),
         None => {
@@ -169,6 +175,11 @@ mod tests {
             {"class": "vesktop", "monitor": 0, "pid": 900, "size": [2560, 1440]},
             {"class": "cs2", "monitor": 1, "pid": 4002, "size": [1280, 960]}]"#;
         assert_eq!(find(windows), spot("HDMI-A-1", true));
+        // Lutris with plain Wine: the program's name
+        let windows = r#"[
+            {"class": "vesktop", "monitor": 0, "pid": 900, "size": [2560, 1440]},
+            {"class": "Overwatch.exe", "monitor": 1, "pid": 6000, "size": [1280, 960]}]"#;
+        assert_eq!(find(windows), spot("HDMI-A-1", true));
         // still loading: the screen in use, and we say it's not the game yet
         assert_eq!(find(r#"[{"class": "steam", "monitor": 1, "pid": 700, "size": [900, 700]}]"#), spot("DP-1", false));
         assert_eq!(find("not json"), None);
@@ -178,28 +189,44 @@ mod tests {
     #[test]
     fn plasma_tells_the_games_monitor() {
         let outputs = [output("DP-1", 0, 2560, 1440, 1.0), output("DP-2", 2560, 3840, 2160, 1.5)];
-        let info = |x: f64, width: f64, height: f64| {
+        let info = |class: &str, x: f64, width: f64, height: f64| {
             ok(&format!(
-                r#"{{"type":"a{{sv}}","data":[{{"resourceClass":{{"type":"s","data":"steam_app_1808500"}},"x":{{"type":"d","data":{x:e}}},"y":{{"type":"d","data":0.000000000000000000000e+00}},"width":{{"type":"d","data":{width:e}}},"height":{{"type":"d","data":{height:e}}},"fullscreen":{{"type":"b","data":true}}}}]}}"#
+                r#"{{"type":"a{{sv}}","data":[{{"resourceClass":{{"type":"s","data":"{class}"}},"x":{{"type":"d","data":{x:e}}},"y":{{"type":"d","data":0.000000000000000000000e+00}},"width":{{"type":"d","data":{width:e}}},"height":{{"type":"d","data":{height:e}}},"fullscreen":{{"type":"b","data":true}}}}]}}"#
             ))
         };
-        let kwin = |found: &str| {
+        // what each search finds: Proton's windows, plain Wine's
+        let kwin = |proton: &str, wine: &str| {
             let call = |args: &[&'static str]| [&["--user", "--json=short", "call", "org.kde.KWin"], args].concat();
             FakeExec::new()
                 .on_args(
                     "busctl",
                     &call(&["/WindowsRunner", "org.kde.krunner1", "Match", "s", "steam_app_"]),
-                    ok(&format!(r#"{{"type":"a(sssida{{sv}})","data":[[{found}]]}}"#)),
+                    ok(&format!(r#"{{"type":"a(sssida{{sv}})","data":[[{proton}]]}}"#)),
+                )
+                .on_args(
+                    "busctl",
+                    &call(&["/WindowsRunner", "org.kde.krunner1", "Match", "s", ".exe"]),
+                    ok(&format!(r#"{{"type":"a(sssida{{sv}})","data":[[{wine}]]}}"#)),
                 )
                 .on_args(
                     "busctl",
                     &call(&["/KWin", "org.kde.KWin", "getWindowInfo", "s", "{launcher}"]),
-                    info(100.0, 800.0, 600.0),
+                    info("steam_app_1808500", 100.0, 800.0, 600.0),
+                )
+                .on_args(
+                    "busctl",
+                    &call(&["/KWin", "org.kde.KWin", "getWindowInfo", "s", "{browser}"]),
+                    info("firefox", 100.0, 2400.0, 1400.0),
+                )
+                .on_args(
+                    "busctl",
+                    &call(&["/KWin", "org.kde.KWin", "getWindowInfo", "s", "{wine}"]),
+                    info("overwatch.exe", 2560.0, 1280.0, 960.0),
                 )
                 .on_args(
                     "busctl",
                     &call(&["/KWin", "org.kde.KWin", "getWindowInfo", "s", "{game}"]),
-                    info(2560.0, 2560.0, 1440.0),
+                    info("steam_app_1808500", 2560.0, 2560.0, 1440.0),
                 )
                 .on_args(
                     "busctl",
@@ -214,10 +241,13 @@ mod tests {
             )
         };
         // the scaled 4K screen (2560x1440 on the desktop) starts at x = 2560
-        assert_eq!(find(kwin(&format!("{},{}", window("launcher"), window("game")))), spot("DP-2", true));
-        assert_eq!(find(kwin(&window("launcher"))), spot("DP-1", true));
-        // no Proton window: the screen in use
-        assert_eq!(find(kwin("")), spot("DP-1", false));
+        assert_eq!(find(kwin(&format!("{},{}", window("launcher"), window("game")), "")), spot("DP-2", true));
+        assert_eq!(find(kwin(&window("launcher"), "")), spot("DP-1", true));
+        // plain Wine, next to a web page with ".exe" in its title
+        assert_eq!(find(kwin("", &format!("{},{}", window("browser"), window("wine")))), spot("DP-2", true));
+        // no game window: the screen in use
+        assert_eq!(find(kwin("", &window("browser"))), spot("DP-1", false));
+        assert_eq!(find(kwin("", "")), spot("DP-1", false));
         // no KWin answering
         assert_eq!(find(FakeExec::new().without("busctl")), None);
     }
