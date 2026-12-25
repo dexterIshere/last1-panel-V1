@@ -8,7 +8,9 @@ use crate::color::curve::ColorAdjust;
 use crate::display::ProfileState;
 use crate::error::CoreResult;
 use crate::games::profile::GameProfile;
+use crate::player_file;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -176,32 +178,40 @@ impl Settings {
         crate::paths::config_dir().join("settings.json")
     }
 
-    /// Saved settings, or defaults if the file is missing or broken. Never errors,
-    /// the game launcher depends on it.
+    /// Saved settings: what still reads of a damaged file, defaults without one.
+    /// Never errors, the game launcher depends on it.
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        player_file::read(path).map(|text| Self::parse(&text).0).unwrap_or_default()
+    }
+
+    /// Settings in this text, and whether something in it couldn't be read. One
+    /// bad value (a newer version's, a slip by hand) only loses itself.
+    fn parse(text: &str) -> (Self, bool) {
+        if text.trim().is_empty() {
+            return (Self::default(), false);
+        }
+        if let Ok(settings) = serde_json::from_str(text) {
+            return (settings, false);
+        }
+        let read = |value: &Value| serde_json::from_value::<Settings>(value.clone()).ok();
+        let kept = serde_json::from_str(text).ok().and_then(|value| salvage(value, &|part| read(part).is_some()));
+        (kept.as_ref().and_then(read).unwrap_or_default(), true)
     }
 
     pub fn load() -> Self {
         Self::load_from(&Self::path())
     }
 
-    /// Write next to it then rename, so a game launching at the same time reads the
-    /// old or new file, never a half-written one. Temp file is per process
-    /// (window and service both write).
+    /// Whole or not at all: a game launching at the same time reads the old or
+    /// the new file, never a half-written one.
     fn save_to(&self, path: &Path) -> CoreResult<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-
-        let temporary = path.with_extension(format!("json.{}.new", std::process::id()));
-        fs::write(&temporary, serde_json::to_string_pretty(self).expect("settings serialize") + "\n")?;
-        fs::rename(&temporary, path)?;
-        Ok(())
+        let text = serde_json::to_string_pretty(self).expect("settings serialize") + "\n";
+        player_file::write(path, &text).map(|_| ())
     }
 
     /// Read, change and write back under a file lock, so two writes at once
-    /// (colors + vibrance, window + session service) never wipe each other.
+    /// (colors + vibrance, window + session service) never wipe each other. A
+    /// damaged file is copied first, one that can't be read is left alone.
     pub fn update<T>(path: &Path, change: impl FnOnce(&mut Settings) -> T) -> CoreResult<T> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -210,11 +220,49 @@ impl Settings {
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
         lock.lock()?;
 
-        let mut settings = Self::load_from(path);
+        let (mut settings, damaged) = Self::parse(&player_file::read(path)?);
+        if damaged {
+            player_file::keep_copy(path)?;
+        }
         let result = change(&mut settings);
         settings.save_to(path)?;
         Ok(result)
     }
+}
+
+/// Biggest part of `value` that `reads`, leaving out what doesn't.
+fn salvage(value: Value, reads: &dyn Fn(&Value) -> bool) -> Option<Value> {
+    if reads(&value) {
+        return Some(value);
+    }
+    let kept = match value {
+        Value::Object(fields) => {
+            let mut kept = serde_json::Map::new();
+            for (key, field) in fields {
+                let with = |part: &Value| {
+                    let mut whole = kept.clone();
+                    whole.insert(key.clone(), part.clone());
+                    Value::Object(whole)
+                };
+                if let Some(field) = salvage(field, &|part| reads(&with(part))) {
+                    kept.insert(key, field);
+                }
+            }
+            Value::Object(kept)
+        }
+        Value::Array(items) => {
+            let mut kept: Vec<Value> = Vec::new();
+            for item in items {
+                let with = |part: &Value| Value::Array(kept.iter().chain([part]).cloned().collect());
+                if let Some(item) = salvage(item, &|part| reads(&with(part))) {
+                    kept.push(item);
+                }
+            }
+            Value::Array(kept)
+        }
+        _ => return None,
+    };
+    reads(&kept).then_some(kept)
 }
 
 #[cfg(test)]
@@ -318,5 +366,39 @@ mod tests {
         let settings = Settings::load_from(&path);
         assert_eq!(settings.outputs["HDMI-A-1"].vibrance, Some(60.0));
         assert_eq!(settings.outputs["HDMI-A-1"].color, ColorAdjust::default());
+    }
+
+    #[test]
+    fn damaged_settings_only_lose_what_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let damaged = r#"{"version": 1, "tray": "maybe", "mouse": {"acceleration": false, "speed": 0.2},
+            "outputs": {"DP-1": {"vibrance": "strong"}, "DP-2": {"vibrance": 70, "description": 3}},
+            "colorProfiles": [{"id": "p1"}, {"id": "p2", "name": "Night", "color": COLOR, "vibrance": 60}]}"#
+            .replace("COLOR", &serde_json::to_string(&ColorAdjust::default()).unwrap());
+        fs::write(&path, &damaged).unwrap();
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.mouse.speed, Some(0.2));
+        assert_eq!(settings.outputs["DP-2"].vibrance, Some(70.0));
+        assert_eq!(settings.color_profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p2"]);
+        assert!(settings.tray);
+
+        // the next change keeps the rest, and a copy of the damaged file
+        Settings::update(&path, |s| s.tray = false).unwrap();
+        let saved = Settings::load_from(&path);
+        assert!(!saved.tray && saved.outputs["DP-2"].vibrance == Some(70.0) && saved.mouse.speed == Some(0.2));
+        let copy = dir.path().join("settings.json.last1-panel.bak");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), damaged);
+
+        // cut short: nothing left to read, but never without a copy
+        fs::write(&path, "{\"version\": 1, \"outp").unwrap();
+        Settings::update(&path, |s| s.tray = false).unwrap();
+        assert!(dir.path().join("settings.json.last1-panel.2.bak").exists());
+
+        // unreadable (here a folder): refused, never replaced
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(Settings::update(&path, |s| s.tray = false).is_err());
+        assert!(path.is_dir());
     }
 }

@@ -13,9 +13,9 @@ use crate::color::icc::Transfer;
 use crate::error::{CoreError, CoreResult};
 use crate::exec::Exec;
 use crate::i18n::t;
+use crate::player_file;
 use serde::Deserialize;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const PROGRAM: &str = "hyprctl";
@@ -311,8 +311,8 @@ impl Hyprland {
         self.config_dir.join("monitors.conf")
     }
 
-    fn file(&self) -> MonitorsFile {
-        MonitorsFile::parse(&fs::read_to_string(self.monitors_conf()).unwrap_or_default())
+    fn file(&self) -> CoreResult<MonitorsFile> {
+        Ok(MonitorsFile::parse(&player_file::read(&self.monitors_conf())?))
     }
 
     /// Lua config (Hyprland 0.57+): hyprland.conf and monitors.conf aren't read
@@ -471,28 +471,18 @@ impl Hyprland {
     }
 
     fn save(&self, file: &MonitorsFile) -> CoreResult<()> {
-        write_atomic(&self.monitors_conf(), &file.text())?;
+        player_file::write(&self.monitors_conf(), &file.text())?;
         if self.lua() {
             let rules: Vec<String> = file.rules().iter().map(Rule::lua).collect();
             let text = format!(
                 "-- Écrans réglés avec Last1 Panel (repris de monitors.conf à chaque réglage).\n{}\n",
                 rules.join("\n")
             );
-            write_atomic(&self.config_dir.join("last1-panel-monitors.lua"), &text)?;
+            player_file::write(&self.config_dir.join("last1-panel-monitors.lua"), &text)?;
             super::hypr_lua::ensure_required(&self.config_dir, "last1-panel-monitors.lua")?;
         }
         Ok(())
     }
-}
-
-fn write_atomic(path: &Path, text: &str) -> CoreResult<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let temporary = path.with_extension("conf.last1-panel.new");
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
 }
 
 impl DisplayBackend for Hyprland {
@@ -507,7 +497,7 @@ impl DisplayBackend for Hyprland {
     }
 
     fn outputs(&self) -> CoreResult<Vec<Output>> {
-        let file = self.file();
+        let file = self.file()?;
         let default_vrr = self.default_vrr();
         Ok(self.monitors()?.iter().map(|monitor| self.to_output(monitor, &file, default_vrr)).collect())
     }
@@ -520,7 +510,7 @@ impl DisplayBackend for Hyprland {
     /// monitors.conf (it would come back on every login).
     fn apply(&self, changes: &[OutputChange]) -> CoreResult<()> {
         let current = self.outputs()?;
-        let mut file = self.file();
+        let mut file = self.file()?;
         let mut rules = Vec::new();
 
         for change in changes {
@@ -536,7 +526,7 @@ impl DisplayBackend for Hyprland {
 
     fn profile(&self, output: &str) -> CoreResult<ProfileState> {
         Ok(ProfileState {
-            icc: self.file().rule(output).and_then(|rule| rule.extra("icc").map(str::to_string)),
+            icc: self.file()?.rule(output).and_then(|rule| rule.extra("icc").map(str::to_string)),
             source: None,
         })
     }
@@ -548,7 +538,7 @@ impl DisplayBackend for Hyprland {
             .find(|o| o.name == output)
             .ok_or_else(|| CoreError::message(format!("{output} : {}", t("écran introuvable", "screen not found"))))?;
 
-        let mut file = self.file();
+        let mut file = self.file()?;
         let mut rule = self.rule_for(screen, screen, &file);
         rule.set_extra("icc", state.icc.clone().filter(|path| !path.is_empty()));
         file.set_rule(&rule);
@@ -567,6 +557,7 @@ impl DisplayBackend for Hyprland {
 mod tests {
     use super::*;
     use crate::exec::{FakeExec, Output as Out};
+    use std::fs;
 
     const MONITORS: &str = include_str!("../../tests/fixtures/hyprctl-monitors.json");
 

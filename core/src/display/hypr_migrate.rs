@@ -6,7 +6,9 @@
 //! the reason goes into the reports.
 
 use super::{hypr_conf, hypr_convert, hypr_lua, hypr_scripts};
+use crate::error::CoreResult;
 use crate::exec::Exec;
+use crate::player_file;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,26 +23,28 @@ pub struct Done {
     pub read_by_installed: bool,
     /// Login launches (`hl.exec_cmd(...)`).
     pub start: Vec<String>,
+    /// Every file replaced and the copy of what it held (none: it's new).
+    replaced: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
-/// Puts everything back (update cancelled after the conversion).
-pub fn rollback(done: &Done) {
-    let restore = |path: &Path| {
-        let backup = PathBuf::from(format!("{}.last1-panel.bak", path.display()));
-        if backup.exists() {
-            let _ = fs::rename(&backup, path);
-        }
-    };
-
-    let lua_backup = done.lua.with_file_name("hyprland.lua.last1-panel.bak");
-    if lua_backup.exists() {
-        let _ = fs::rename(&lua_backup, &done.lua);
-    } else {
-        let _ = fs::remove_file(&done.lua);
+impl Done {
+    /// Puts `text` in `path`, what was there copied first.
+    fn replace(&mut self, path: &Path, text: &str) -> CoreResult<()> {
+        let copy = player_file::keep_copy(path)?;
+        self.replaced.push((path.to_path_buf(), copy));
+        player_file::write(path, text)?;
+        Ok(())
     }
+}
 
-    for script in &done.scripts {
-        restore(script);
+/// Puts everything back (update cancelled after the conversion, or stopped
+/// halfway). The copies stay.
+pub fn rollback(done: &Done) {
+    for (path, copy) in done.replaced.iter().rev() {
+        let _ = match copy {
+            Some(copy) => player_file::read(copy).and_then(|text| player_file::write(path, &text)).map(|_| ()),
+            None => fs::remove_file(path).map_err(Into::into),
+        };
     }
 }
 
@@ -128,12 +132,12 @@ pub fn write_verified(
     file: &Path,
     lua: &str,
 ) -> Result<(String, Vec<String>), String> {
-    fs::write(file, lua).map_err(|e| e.to_string())?;
+    player_file::write(file, lua).map_err(|e| e.to_string())?;
     match verify(exec, root, file) {
         Ok(()) => Ok((lua.to_string(), Vec::new())),
         Err(errors) => {
             let (fixed, notes) = drop_unknown_keys(lua, &errors).ok_or(errors)?;
-            fs::write(file, &fixed).map_err(|e| e.to_string())?;
+            player_file::write(file, &fixed).map_err(|e| e.to_string())?;
             verify(exec, root, file).map(|()| (fixed, notes))
         }
     }
@@ -195,27 +199,20 @@ pub fn clean_deprecated(lua: &str) -> Option<(String, Vec<String>)> {
 /// Returns what changed, empty if nothing.
 pub fn tidy(exec: &dyn Exec, hypr_dir: &Path) -> Vec<String> {
     let main = hypr_dir.join("hyprland.lua");
-    let Ok(text) = fs::read_to_string(&main) else { return Vec::new() };
+    let Ok(text) = player_file::read(&main) else { return Vec::new() };
     if !text.starts_with(CONVERTED) {
         return Vec::new();
     }
     let Some((clean, notes)) = clean_deprecated(&text) else { return Vec::new() };
 
     let staged = hypr_dir.join("hyprland.lua.last1-panel.new");
-    if fs::write(&staged, &clean).is_err() || verify(exec, None, &staged).is_err() {
-        let _ = fs::remove_file(&staged);
-        return Vec::new();
+    let checked = player_file::write(&staged, &clean).is_ok() && verify(exec, None, &staged).is_ok();
+    let _ = fs::remove_file(&staged);
+    if checked && player_file::keep_copy(&main).is_ok() && player_file::write(&main, &clean).is_ok() {
+        notes
+    } else {
+        Vec::new()
     }
-
-    let backup = hypr_dir.join("hyprland.lua.last1-panel.bak");
-    if !backup.exists() && fs::copy(&main, &backup).is_err() {
-        let _ = fs::remove_file(&staged);
-        return Vec::new();
-    }
-    if fs::rename(&staged, &main).is_err() {
-        return Vec::new();
-    }
-    notes
 }
 
 /// Things to launch right now, and lines that didn't carry over.
@@ -241,23 +238,23 @@ pub fn personal_overlay(exec: &dyn Exec, home: &Path) -> Option<Result<Overlay, 
         conversion.lua
     );
     let target = hypr_dir.join(hypr_overlay::FILE);
-    if fs::read_to_string(&target).is_ok_and(|old| old == text) {
+    if player_file::read(&target).is_ok_and(|old| old == text) {
         return None;
     }
 
-    let main = fs::read_to_string(hypr_dir.join("hyprland.lua")).ok()?;
+    let main = player_file::read(&hypr_dir.join("hyprland.lua")).ok()?;
     let check = hypr_dir.join("hyprland.lua.last1-panel.check");
-    let checked = fs::write(&check, format!("{main}\n{text}"))
+    let checked = player_file::write(&check, &format!("{main}\n{text}"))
         .map_err(|e| e.to_string())
-        .and_then(|()| verify(exec, None, &check));
+        .and_then(|_| verify(exec, None, &check));
     let _ = fs::remove_file(&check);
     if let Err(errors) = checked {
         return Some(Err(errors));
     }
 
-    let placed = fs::write(&target, &text)
+    let placed = player_file::write(&target, &text)
         .map_err(|e| e.to_string())
-        .and_then(|()| hypr_lua::ensure_required(&hypr_dir, hypr_overlay::FILE).map_err(|e| e.to_string()));
+        .and_then(|_| hypr_lua::ensure_required(&hypr_dir, hypr_overlay::FILE).map_err(|e| e.to_string()));
     Some(placed.map(|()| (conversion.start, conversion.skipped)))
 }
 
@@ -300,6 +297,11 @@ pub fn migrate(exec: &dyn Exec, home: &Path, root: Option<&Path>) -> Result<Done
 /// commented in the file), way better than Hyprland's example. The installed
 /// Hyprland has to read the file.
 pub fn restore(exec: &dyn Exec, home: &Path) -> Result<Done, Vec<String>> {
+    // nothing in it (emptied, unreadable): the example at least has shortcuts
+    let conf = home.join(".config/hypr/hyprland.conf");
+    if player_file::read(&conf).map_err(|e| vec![e.to_string()])?.trim().is_empty() {
+        return Err(vec![format!("{} : vide", conf.display())]);
+    }
     let (conversion, changes, missing) = convert_all(home);
     let left = missing.into_iter().map(|m| format!("non repris : {m}")).collect();
     place(exec, home, None, conversion, changes, left)
@@ -326,22 +328,28 @@ fn place(
         Some(root) => write_verified(exec, Some(root), &staged, &lua),
         None => Err(local),
     });
-    match checked {
-        Ok((_, more)) => notes.extend(more),
-        Err(error) => {
-            let _ = fs::remove_file(&staged);
-            return Err(vec![format!("Hyprland refuse la conversion : {error}")]);
+    let _ = fs::remove_file(&staged);
+    let text = match checked {
+        Ok((text, more)) => {
+            notes.extend(more);
+            text
         }
-    }
+        Err(error) => return Err(vec![format!("Hyprland refuse la conversion : {error}")]),
+    };
 
+    // all of it or nothing: scripts in Lua with a desktop still on its old
+    // config (or the other way round) would stop working
     let main = hypr_dir.join("hyprland.lua");
-    if main.exists() {
-        let backup = hypr_dir.join("hyprland.lua.last1-panel.bak");
-        fs::rename(&main, &backup).map_err(|e| vec![e.to_string()])?;
+    let mut done = Done { lua: main.clone(), notes, read_by_installed, start, ..Done::default() };
+    let placed = done
+        .replace(&main, &text)
+        .and_then(|()| changes.iter().try_for_each(|change| done.replace(&change.path, &change.text)));
+    if let Err(error) = placed {
+        rollback(&done);
+        return Err(vec![error.to_string()]);
     }
-    fs::rename(&staged, &main).map_err(|e| vec![e.to_string()])?;
-    hypr_scripts::apply(&changes).map_err(|e| vec![e.to_string()])?;
-    Ok(Done { lua: main, scripts: changes.into_iter().map(|c| c.path).collect(), notes, read_by_installed, start })
+    done.scripts = changes.into_iter().map(|c| c.path).collect();
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -382,6 +390,59 @@ mod tests {
         rollback(&done);
         assert!(fs::read_to_string(hypr.join("hyprland.lua")).unwrap().contains("AUTOGENERATED"));
         assert_eq!(fs::read_to_string(waybar.join("config.jsonc")).unwrap(), bar);
+    }
+
+    fn accepted() -> FakeExec {
+        let ok = Output { status: 0, stdout: "Config parsing result:\n\nconfig ok\n".into(), stderr: String::new() };
+        FakeExec::new().on_output("env", ok)
+    }
+
+    #[test]
+    fn stopped_halfway_puts_everything_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let hypr = home.join(".config/hypr");
+        fs::create_dir_all(&hypr).unwrap();
+        fs::write(hypr.join("hyprland.conf"), "bind = SUPER, Q, killactive,\n").unwrap();
+        fs::write(hypr.join("hyprland.lua"), "-- mine\n").unwrap();
+        fs::write(hypr.join("a.sh"), "hyprctl dispatch exit # newer\n").unwrap();
+        // copy of an earlier conversion: not the one to bring back
+        fs::write(hypr.join("a.sh.last1-panel.bak"), "older\n").unwrap();
+        let (conversion, mut changes, _) = convert_all(home);
+        assert_eq!(changes.len(), 1);
+        let nowhere = hypr.join("a.sh/nowhere.sh");
+        changes.push(hypr_scripts::Change { path: nowhere, text: "x".into(), left: Vec::new() });
+        assert!(place(&accepted(), home, None, conversion, changes, Vec::new()).is_err());
+        assert_eq!(fs::read_to_string(hypr.join("hyprland.lua")).unwrap(), "-- mine\n");
+        assert_eq!(fs::read_to_string(hypr.join("a.sh")).unwrap(), "hyprctl dispatch exit # newer\n");
+        assert!(!hypr.join("hyprland.lua.last1-panel.new").exists());
+
+        // undone after the fact: today's script, not the older copy
+        let done = migrate(&accepted(), home, None).unwrap();
+        assert!(fs::read_to_string(hypr.join("a.sh")).unwrap().contains("hl.dsp.exit()"));
+        rollback(&done);
+        assert_eq!(fs::read_to_string(hypr.join("a.sh")).unwrap(), "hyprctl dispatch exit # newer\n");
+        assert_eq!(fs::read_to_string(hypr.join("a.sh.last1-panel.bak")).unwrap(), "older\n");
+    }
+
+    #[test]
+    fn accents_survive_and_an_empty_config_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let hypr = home.join(".config/hypr");
+        fs::create_dir_all(&hypr).unwrap();
+        let example = "-- AUTOGENERATED HYPRLAND CONFIG.\n";
+        fs::write(hypr.join("hyprland.lua"), example).unwrap();
+        fs::write(hypr.join("hyprland.conf"), "").unwrap();
+        assert!(restore(&accepted(), home).is_err());
+        assert_eq!(fs::read_to_string(hypr.join("hyprland.lua")).unwrap(), example);
+
+        let conf = b"# r\xe9glages\nexec-once = swaybg -i ~/\xe9t\xe9.png\nbind = SUPER, Q, killactive,\n";
+        fs::write(hypr.join("hyprland.conf"), conf).unwrap();
+        restore(&accepted(), home).unwrap();
+        let lua = fs::read(hypr.join("hyprland.lua")).unwrap();
+        assert!(lua.windows(7).any(|bytes| bytes == b"\xe9t\xe9.png"), "same bytes");
+        assert!(String::from_utf8_lossy(&lua).contains("hl.dsp.window.close()"));
     }
 
     #[test]

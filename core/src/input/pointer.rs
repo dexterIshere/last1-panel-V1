@@ -13,10 +13,10 @@ use crate::display::hypr_lua;
 use crate::error::{CoreError, CoreResult};
 use crate::exec::Exec;
 use crate::i18n::t;
+use crate::player_file;
 use crate::settings::MouseSettings;
 use crate::system::desktop::Desktop;
 use serde::Serialize;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// What the Mouse page shows about the pointer.
@@ -179,7 +179,7 @@ impl Pointer<'_> {
                 "-- Souris réglées avec Last1 Panel (accélération, sensibilité).\n-- Last1 Panel réécrit ce fichier à chaque réglage de sa page Souris.\n{}\n",
                 devices.join("\n")
             );
-            fs::write(self.hypr_dir.join("last1-panel-mouse.lua"), text)?;
+            player_file::write(&self.hypr_dir.join("last1-panel-mouse.lua"), &text)?;
             hypr_lua::ensure_required(&self.hypr_dir, "last1-panel-mouse.lua")?;
             for device in devices {
                 self.exec.run_ok("hyprctl", &["eval".into(), device])?;
@@ -197,8 +197,7 @@ impl Pointer<'_> {
                 mouse.id
             ));
         }
-        fs::create_dir_all(&self.hypr_dir)?;
-        fs::write(self.hyprland_conf(), text)?;
+        player_file::write(&self.hyprland_conf(), &text)?;
         ensure_sourced(&self.hypr_dir.join("hyprland.conf"), "~/.config/hypr/last1-panel-mouse.conf")?;
 
         // and right now, no desktop reload
@@ -260,10 +259,13 @@ impl Pointer<'_> {
     }
 }
 
-/// Adds `source = <file>` to hyprland.conf if it's not there yet.
+/// Adds `source = <file>` to hyprland.conf if it's not there yet. Never creates
+/// one: a config kept elsewhere would be replaced by our single line.
 fn ensure_sourced(conf: &Path, file: &str) -> CoreResult<()> {
-    let text = fs::read_to_string(conf).unwrap_or_default();
-    if text.lines().any(|line| line.trim_start().starts_with("source") && line.contains("last1-panel-mouse.conf")) {
+    let text = player_file::read(conf)?;
+    if text.trim().is_empty()
+        || text.lines().any(|line| line.trim_start().starts_with("source") && line.contains("last1-panel-mouse.conf"))
+    {
         return Ok(());
     }
 
@@ -272,7 +274,7 @@ fn ensure_sourced(conf: &Path, file: &str) -> CoreResult<()> {
         text.push('\n');
     }
     text.push_str(&format!("\n# Souris réglées avec Last1 Panel\nsource = {file}\n"));
-    fs::write(conf, text)?;
+    player_file::write(conf, &text)?;
     Ok(())
 }
 
@@ -280,6 +282,7 @@ fn ensure_sourced(conf: &Path, file: &str) -> CoreResult<()> {
 mod tests {
     use super::*;
     use crate::exec::{FakeExec, Output};
+    use std::fs;
 
     fn ok(stdout: &str) -> Output {
         Output { status: 0, stdout: stdout.into(), ..Default::default() }
@@ -323,6 +326,16 @@ mod tests {
             vec!["keyword".into(), "device[logitech-g-pro-x-superlight]:sensitivity".into(), "-0.250".into()]
         )));
         assert_eq!(pointer.state(&settings).speed, -0.25);
+
+        // an old Latin-1 accent in hyprland.conf: nothing of it is lost
+        let accent = b"# r\xe9glages\nbind = SUPER, Q, killactive\n";
+        fs::write(dir.path().join("hyprland.conf"), accent).unwrap();
+        pointer.apply(&settings).unwrap();
+        assert!(fs::read(dir.path().join("hyprland.conf")).unwrap().starts_with(accent));
+        // kept elsewhere: ours alone would replace it
+        fs::remove_file(dir.path().join("hyprland.conf")).unwrap();
+        pointer.apply(&settings).unwrap();
+        assert!(!dir.path().join("hyprland.conf").exists());
     }
 
     #[test]
