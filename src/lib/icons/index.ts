@@ -5,12 +5,12 @@
 const files = import.meta.glob<string>("./*.svg", { query: "?raw", import: "default", eager: true });
 
 export type IconName =
-  | "alimentation" | "attention" | "bureau" | "cadenas" | "carte" | "chevron" | "clips" | "coche"
+  | "alimentation" | "attention" | "bureau" | "carte" | "chevron" | "clips" | "coche"
   | "compteur" | "copier" | "couleurs" | "croix" | "dossier" | "ecran" | "erreur"
-  | "eteindre" | "fleche" | "fluide" | "frequence" | "hdr" | "horloge" | "info" | "jeux"
-  | "latence" | "lecture" | "loupe" | "maj" | "memoire" | "menu" | "ouvrir"
+  | "eteindre" | "fluide" | "frequence" | "hdr" | "horloge" | "info" | "jeux"
+  | "latence" | "lecture" | "loupe" | "maj" | "memoire" | "menu"
   | "performances" | "plus" | "poubelle" | "processeur" | "puissance" | "redemarrer"
-  | "reglages" | "relancer" | "retour" | "signal" | "souris" | "telecharger"
+  | "reglages" | "relancer" | "retour" | "signal" | "souris"
   | "temperature" | "tout" | "ventilateur";
 
 /** SVG of an icon (our own files, safe to inline). */

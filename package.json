@@ -16,7 +16,6 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.57.0",
     "@tauri-apps/api": "^2"
   },
   "devDependencies": {
