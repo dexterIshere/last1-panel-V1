@@ -256,12 +256,12 @@ impl Panel {
             _ => self.features().and_then(|f| f.read_only),
         };
 
+        // set aside only while ours is in its place
         let current = self.display()?.profile(output).unwrap_or_default();
         let replaced = saved
             .previous_profile
-            .as_ref()
-            .and_then(|p| p.icc.clone())
-            .or_else(|| current.icc.clone().filter(|path| !path.is_empty() && !self.is_ours(path)));
+            .and_then(|previous| previous.icc)
+            .filter(|path| !path.is_empty() && current.icc.is_some_and(|icc| self.is_ours(&icc)));
 
         Ok(ColorState {
             output: output.to_string(),
@@ -306,10 +306,12 @@ impl Panel {
         // and never comes back
         let current = display.profile(output)?;
         let previous = self.settings().outputs.get(output).and_then(|o| o.previous_profile.clone());
+        // picked by the player since: it's the one to keep, not the one before
+        let theirs = current.icc.as_deref().is_some_and(|path| !self.is_ours(path));
 
         if adjust.is_neutral() {
-            if let Some(previous) = &previous {
-                display.set_profile(output, previous)?;
+            if let Some(previous) = previous.filter(|_| !theirs) {
+                display.set_profile(output, &previous)?;
             } else if current.icc.as_deref().is_some_and(|path| self.is_ours(path)) {
                 display.set_profile(output, &ProfileState { icc: None, source: current_source_default(&current) })?;
             }
@@ -322,8 +324,7 @@ impl Panel {
             return Ok(());
         }
 
-        let transfer = display.features().icc_transfer;
-        let bytes = icc::build_profile(&format!("Last1 Panel {output}"), adjust, transfer)?;
+        let bytes = icc::build_profile(&format!("Last1 Panel {output}"), adjust, display.icc_transfer())?;
         fs::create_dir_all(&self.icc_dir)?;
         let path = self.icc_dir.join(format!("{ICC_PREFIX}{}-{:016x}.icc", safe_name(output), fnv1a(&bytes)));
         if !path.exists() {
@@ -332,8 +333,7 @@ impl Panel {
             fs::rename(&temporary, &path)?;
         }
 
-        let record =
-            (previous.is_none() && !current.icc.as_deref().is_some_and(|p| self.is_ours(p))).then(|| current.clone());
+        let record = (theirs || previous.is_none() && current.icc.is_none()).then(|| current.clone());
         display.set_profile(
             output,
             &ProfileState {
@@ -345,7 +345,7 @@ impl Panel {
         self.update(|settings| {
             let entry = settings.outputs.entry(output.to_string()).or_default();
             entry.color = *adjust;
-            if entry.previous_profile.is_none() {
+            if record.is_some() {
                 entry.previous_profile = record;
             }
         })?;
@@ -777,17 +777,27 @@ impl Panel {
         problems
     }
 
-    /// The ICC profiles that vanished, back on their screens.
+    /// The ICC profiles that vanished, back on their screens, and ours made again
+    /// if the desktop's new version doesn't show them the same way.
     pub fn restore_colors(&self) -> Vec<String> {
         let (Some(display), false) = (&self.display, self.trial_pending()) else { return Vec::new() };
         let mut problems = Vec::new();
         let settings = self.settings();
+        // off or in HDR, a screen has no use for them
+        let ready = |screen: &Output| screen.enabled && screen.hdr != Some(true);
         let screens = display.outputs().unwrap_or_default();
-        for name in screens.iter().filter(|screen| screen.enabled).map(|screen| &screen.name) {
+        for name in screens.iter().filter(|screen| ready(screen)).map(|screen| &screen.name) {
             let Some(saved) = settings.outputs.get(name).filter(|saved| !saved.color.is_neutral()) else { continue };
             let Ok(current) = display.profile(name) else { continue };
-            let ok = current.icc.as_deref().is_some_and(|p| self.is_ours(p) && Path::new(p).exists());
-            if !ok && let Err(error) = self.set_color(name, &saved.color) {
+            let lost = match current.icc.as_deref() {
+                Some(path) if self.is_ours(path) => {
+                    !fs::read(path).is_ok_and(|bytes| icc::carries(&bytes, &saved.color, display.icc_transfer()))
+                }
+                // the player picked another profile since
+                Some(_) => false,
+                None => true,
+            };
+            if lost && let Err(error) = self.set_color(name, &saved.color) {
                 problems.push(format!("{name}{}{error}", colon()));
             }
         }
@@ -910,17 +920,15 @@ mod tests {
     struct FakeDisplay {
         profiles: Mutex<BTreeMap<String, ProfileState>>,
         hdr: bool,
+        transfer: icc::Transfer,
     }
 
     impl DisplayBackend for FakeDisplay {
         fn features(&self) -> Features {
-            Features {
-                primary: true,
-                bit_depths: vec![0, 8, 10],
-                live_color: true,
-                icc_transfer: icc::Transfer::Gamma22,
-                read_only: None,
-            }
+            Features { primary: true, bit_depths: vec![0, 8, 10], live_color: true, read_only: None }
+        }
+        fn icc_transfer(&self) -> icc::Transfer {
+            self.transfer
         }
         fn outputs(&self) -> CoreResult<Vec<Output>> {
             let mut screen = output("DP-1", 0, 2560, 1440, 1.0);
@@ -942,15 +950,19 @@ mod tests {
     }
 
     fn panel(dir: &Path, start: ProfileState, hdr: bool) -> Panel {
-        let display = FakeDisplay { profiles: Mutex::new(BTreeMap::from([("DP-1".to_string(), start)])), hdr };
         Panel::with(
             Arc::new(crate::exec::FakeExec::new().without("nvibrant")),
             Desktop::Plasma,
             SysPaths { sys: dir.join("sys"), pci_ids: vec![] },
             dir.join("settings.json"),
             dir.join("icc"),
-            Some(Box::new(display)),
+            Some(screen(start, hdr, icc::Transfer::Gamma22)),
         )
+    }
+
+    fn screen(profile: ProfileState, hdr: bool, transfer: icc::Transfer) -> Box<dyn DisplayBackend> {
+        let profiles = Mutex::new(BTreeMap::from([("DP-1".to_string(), profile)]));
+        Box::new(FakeDisplay { profiles, hdr, transfer })
     }
 
     fn icc_files(dir: &Path) -> Vec<String> {
@@ -1015,6 +1027,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let panel = panel(dir.path(), ProfileState::default(), true);
         assert!(panel.color_state("DP-1").unwrap().color_unavailable.unwrap().contains("HDR"));
+    }
+
+    #[test]
+    fn colors_stay_off_an_hdr_screen_and_the_players_own_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = panel(dir.path(), ProfileState::default(), false);
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        let screen = |icc: Option<&str>, hdr| {
+            let state = ProfileState { icc: icc.map(str::to_string), source: None };
+            Some(screen(state, hdr, icc::Transfer::Gamma22))
+        };
+        let profile = |panel: &Panel| panel.display().unwrap().profile("DP-1").unwrap().icc;
+
+        // a profile would turn HDR off
+        panel.display = screen(None, true);
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(profile(&panel), None);
+        // picked in Plasma since: it stays, and nothing says it was set aside
+        panel.display = screen(Some("/home/j/calibration.icc"), false);
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(profile(&panel).as_deref(), Some("/home/j/calibration.icc"));
+        assert_eq!(panel.color_state("DP-1").unwrap().replaced_profile, None);
+        // new colors on top of it, then none: it's the one that comes back
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.3, ..Default::default() })).unwrap();
+        assert!(profile(&panel).is_some_and(|path| panel.is_ours(&path)));
+        panel.set_color("DP-1", &ColorAdjust::default()).unwrap();
+        assert_eq!(profile(&panel).as_deref(), Some("/home/j/calibration.icc"));
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        // lost: back, but never during a game (the screen gets redrawn)
+        panel.display = screen(None, false);
+        assert!(panel.apply_saved(true).is_empty());
+        assert_eq!(profile(&panel), None);
+        assert!(panel.apply_saved(false).is_empty());
+        assert!(profile(&panel).is_some_and(|path| panel.is_ours(&path)));
+    }
+
+    #[test]
+    fn colors_are_made_again_for_a_new_desktop_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = panel(dir.path(), ProfileState::default(), false);
+        panel.set_color("DP-1", &ColorAdjust::all(Channel { gamma: 1.2, ..Default::default() })).unwrap();
+        let state = panel.display().unwrap().profile("DP-1").unwrap();
+        assert!(panel.apply_saved(false).is_empty());
+        assert_eq!(panel.display().unwrap().profile("DP-1").unwrap(), state, "still right: the screen isn't redrawn");
+
+        panel.display = Some(screen(state.clone(), false, icc::Transfer::SrgbTable));
+        assert!(panel.apply_saved(false).is_empty());
+        let remade = panel.display().unwrap().profile("DP-1").unwrap();
+        assert!(remade != state && panel.is_ours(remade.icc.as_deref().unwrap()));
+        assert_eq!(icc_files(dir.path()).len(), 1);
     }
 
     #[test]

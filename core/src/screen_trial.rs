@@ -236,13 +236,10 @@ mod tests {
 
     impl DisplayBackend for Screens {
         fn features(&self) -> Features {
-            Features {
-                primary: false,
-                bit_depths: vec![],
-                live_color: false,
-                icc_transfer: Transfer::Srgb,
-                read_only: None,
-            }
+            Features { primary: false, bit_depths: vec![], live_color: false, read_only: None }
+        }
+        fn icc_transfer(&self) -> Transfer {
+            Transfer::Srgb
         }
         fn outputs(&self) -> CoreResult<Vec<Output>> {
             let shown = self.shown.lock().unwrap();

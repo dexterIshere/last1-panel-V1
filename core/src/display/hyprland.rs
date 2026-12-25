@@ -741,12 +741,17 @@ fn place_disabled(outputs: &mut [Output], places: &BTreeMap<String, Position>) {
 
 impl DisplayBackend for Hyprland {
     fn features(&self) -> Features {
-        Features {
-            primary: false,
-            bit_depths: vec![8, 10],
-            live_color: false,
-            icc_transfer: Transfer::Srgb,
-            read_only: None,
+        Features { primary: false, bit_depths: vec![8, 10], live_color: false, read_only: None }
+    }
+
+    fn icc_transfer(&self) -> Transfer {
+        // Hyprland's main branch has a better table since, whichever release
+        // comes next: only those known for the old one
+        let release = super::hypr_health::running_release(self.exec.as_ref());
+        if release.is_some_and(|release| ([0, 55, 0]..=[0, 57, 2]).contains(&release)) {
+            Transfer::SrgbTable
+        } else {
+            Transfer::Srgb
         }
     }
 
@@ -1356,6 +1361,22 @@ mod tests {
         let (dir, fake, hypr) = setup_lua(Some(GTL_AUTO_FILE));
         hypr.repair().unwrap();
         assert!(orders(&fake).is_empty() && !dir.path().join(SCRIPT).exists());
+    }
+
+    #[test]
+    fn the_table_of_old_releases_is_known() {
+        let transfer = |version: &str, tag: &str| {
+            let json = format!(r#"{{"tag": "{tag}", "version": "{version}"}}"#);
+            let args = ["-i", "0", "-j", "version"];
+            let fake = FakeExec::new().on_args(PROGRAM, &args, Out { stdout: json, ..Default::default() });
+            Hyprland::new(Arc::new(fake), PathBuf::new(), PathBuf::new()).icc_transfer()
+        };
+        assert_eq!(transfer("0.57.2", "v0.57.2"), Transfer::SrgbTable);
+        assert_eq!(transfer("0.55.0", "v0.55.0"), Transfer::SrgbTable);
+        // better table on the main branch, or maybe there
+        assert_eq!(transfer("0.57.0", "v0.57.0-123-gabcdef1"), Transfer::Srgb);
+        assert_eq!(transfer("0.57.3", "v0.57.3"), Transfer::Srgb);
+        assert_eq!(transfer("0.58.0", "v0.58.0"), Transfer::Srgb);
     }
 
     #[test]

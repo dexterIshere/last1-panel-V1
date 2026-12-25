@@ -40,15 +40,14 @@ pub struct Features {
     pub bit_depths: Vec<u32>,
     /// Colors applied live while dragging the slider (otherwise on click).
     pub live_color: bool,
-    /// Transfer function the compositor assumes with an ICC profile.
-    #[serde(skip)]
-    pub icc_transfer: Transfer,
     /// Settings we can't write, and why.
     pub read_only: Option<String>,
 }
 
 pub trait DisplayBackend: Send + Sync {
     fn features(&self) -> Features;
+    /// Transfer function the compositor assumes with an ICC profile.
+    fn icc_transfer(&self) -> Transfer;
     /// The scale the desktop will really apply for this mode.
     fn normalize_scale(&self, _mode: Option<&model::Mode>, scale: f64) -> f64 {
         scale
