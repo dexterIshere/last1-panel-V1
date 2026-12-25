@@ -412,7 +412,8 @@ pub fn wait_for_release(exec: &dyn Exec, seen: &str) -> CoreResult<Option<String
 /// Downloads `release`'s AppImage and swaps `target` in one go. Nothing gets
 /// replaced if size or hash is off.
 pub fn download(exec: &dyn Exec, release: &Release, target: &Path) -> CoreResult<()> {
-    let temporary = target.with_extension("download");
+    // go-to-linux downloads to `.download`: never both in one file
+    let temporary = target.with_extension("update");
 
     // ask=1 means the user clicked. last1.fun stopped serving the AppImage to old
     // versions that installed it without asking
