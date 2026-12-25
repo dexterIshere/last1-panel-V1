@@ -3,6 +3,7 @@
 import { api, errorMessage } from "$lib/api/ipc";
 import type { Gpu, SystemInfo } from "$lib/api/types";
 import { i18n, saveLang, savedLang, t, type Lang } from "$lib/i18n.svelte";
+import { start } from "./start";
 
 export type Section = "colors" | "display" | "mouse" | "gpu" | "games" | "clips" | "perf";
 
@@ -18,9 +19,9 @@ class App {
 
   async init(): Promise<void> {
     try {
-      this.system = await api.systemInfo();
-      i18n.lang = savedLang() ?? this.system.lang;
-      await api.setLanguage(i18n.lang);
+      const { system, lang } = await start(savedLang(), api);
+      this.system = system;
+      i18n.lang = lang;
       api.updateAvailable().then((version) => (this.update = version), () => undefined);
     } catch (error) {
       this.error = errorMessage(error);
