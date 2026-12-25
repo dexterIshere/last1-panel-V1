@@ -315,18 +315,27 @@ fn read(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// On battery: no charger online (`Mains`, or `USB` for USB-C). Never with no charger at
-/// all (desktop). Not the battery status, a plugged laptop drawing more than its charger
-/// drains it too.
+/// Laptop running on its battery, same rule as go-to-linux (gtl_on_battery). The charger
+/// decides, not the battery status: a plugged laptop drawing more than its charger drains it
+/// too. Never without a battery of its own: a desktop's USB-C port is a `USB` supply that's
+/// offline (ucsi-source-psy-*), and a wireless mouse has a battery too (scope `Device`).
+/// Charger unknown to the kernel: a draining battery.
 pub fn on_battery(sys: &Path) -> bool {
-    let chargers: Vec<bool> = fs::read_dir(sys.join("class/power_supply"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| matches!(read(&entry.path().join("type")).as_deref(), Some("Mains" | "USB")))
-        .map(|entry| read(&entry.path().join("online")).as_deref() == Some("1"))
-        .collect();
-    !chargers.is_empty() && !chargers.iter().any(|online| *online)
+    let (mut battery, mut mains, mut draining) = (false, false, false);
+    for entry in fs::read_dir(sys.join("class/power_supply")).into_iter().flatten().flatten() {
+        let value = |name: &str| read(&entry.path().join(name)).unwrap_or_default();
+        let kind = value("type");
+        if kind == "Battery" && value("scope") != "Device" {
+            battery = true;
+            draining |= value("status") == "Discharging";
+        } else if kind == "Mains" || kind.starts_with("USB") {
+            if value("online") == "1" {
+                return false;
+            }
+            mains |= kind == "Mains";
+        }
+    }
+    battery && (mains || draining)
 }
 
 /// One sample, right now. `sys` is /sys. nvidia-smi only runs for an NVIDIA games gpu.
@@ -533,6 +542,39 @@ mod tests {
         let (limit, _, reasons) = parse_nvidia_power("00000000:01:00.0, [N/A], 140.00, 0x0\n", "0000:01:00.0").unwrap();
         assert_eq!((limit, reasons.len()), (None, 0));
         assert!(parse_nvidia_power(stdout, "0000:02:00.0").is_none());
+    }
+
+    #[test]
+    fn only_a_laptop_without_its_charger_is_on_battery() {
+        let pc = |supplies: &[(&str, &[(&str, &str)])]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, values) in supplies {
+                for (file, value) in *values {
+                    write(dir.path().join("class/power_supply").join(name).join(file), &format!("{value}\n"));
+                }
+            }
+            on_battery(dir.path())
+        };
+        // desktop: USB-C ports only (nothing plugged there), a gamepad's own battery
+        let port = ("ucsi-source-psy-USBC000:001", [("type", "USB"), ("online", "0")].as_slice());
+        let gamepad =
+            ("ps-controller-battery", [("type", "Battery"), ("scope", "Device"), ("status", "Discharging")].as_slice());
+        assert!(!pc(&[]));
+        assert!(!pc(&[port]));
+        assert!(!pc(&[port, gamepad]));
+
+        // laptop: the charger decides, a battery draining while plugged in changes nothing
+        let battery = |status: &'static str| -> [(&str, &str); 2] { [("type", "Battery"), ("status", status)] };
+        let (draining, full) = (battery("Discharging"), battery("Full"));
+        let charger = |online: &'static str| -> [(&str, &str); 2] { [("type", "Mains"), ("online", online)] };
+        let (unplugged, plugged) = (charger("0"), charger("1"));
+        assert!(pc(&[("BAT0", &full), ("ACAD", &unplugged)]));
+        assert!(!pc(&[("BAT0", &draining), ("ACAD", &plugged)]));
+        assert!(!pc(&[("BAT0", &draining), ("ACAD", &unplugged), ("usbc", &[("type", "USB_PD"), ("online", "1")])]));
+
+        // charger unknown to the kernel: the battery tells
+        assert!(pc(&[("BAT0", &draining), port]));
+        assert!(!pc(&[("BAT0", &full), port]));
     }
 
     #[test]
