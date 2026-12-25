@@ -15,7 +15,6 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const VENDOR: &str = "1532";
-pub const UDEV_RULE: &str = "/etc/udev/rules.d/70-last1-panel-razer.rules";
 
 /// Laptops razer-laptop-control knows: product id and max fan speed (rpm).
 pub const LAPTOPS: [(u16, u16); 37] = [

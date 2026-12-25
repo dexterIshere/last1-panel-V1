@@ -46,16 +46,6 @@ fn liftable(sys: &Path) -> Vec<(PathBuf, u64, u64)> {
         .collect()
 }
 
-/// A long-term limit sits below the short one, worth lifting for games.
-pub fn held_back(sys: &Path) -> bool {
-    ZONES.iter().any(|zone| {
-        let zone = sys.join("class/powercap").join(zone);
-        let long = constraint(&zone, "long_term").and_then(|f| read(&f));
-        let short = constraint(&zone, "short_term").and_then(|f| read(&f));
-        matches!((long, short), (Some(long), Some(short)) if long > 0 && short > long)
-    })
-}
-
 /// Can this user write them (button already done)?
 pub fn writable(sys: &Path) -> bool {
     ZONES.iter().any(|zone| {
@@ -112,15 +102,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sys = dir.path();
         let state = dir.path().join("state/power-limit.txt");
-        assert!(!held_back(sys));
         // capped laptop: 45 W long term, 90 W peak, MMIO already high
         let msr = zone(sys, "intel-rapl:0", 45_000_000, 90_000_000);
         zone(sys, "intel-rapl-mmio:0", 90_000_000, 90_000_000);
-        assert!(held_back(sys) && writable(sys));
+        assert!(writable(sys));
         let lifted = lift(sys, &state);
         assert_eq!(lifted, [Lifted { file: msr.join("constraint_0_power_limit_uw"), before: 45_000_000 }]);
         assert_eq!(read(&msr.join("constraint_0_power_limit_uw")), Some(90_000_000));
-        assert!(!held_back(sys));
         // match over (or service restarted): old limit comes back
         restore(&state);
         assert_eq!(read(&msr.join("constraint_0_power_limit_uw")), Some(45_000_000));
