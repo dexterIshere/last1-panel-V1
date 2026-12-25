@@ -64,24 +64,22 @@ pub fn writable(sys: &Path) -> bool {
     })
 }
 
-/// Lifts the limits. Returns what to put back, also saved in `state` (restored on the
-/// next service start if it stopped before that).
+/// Lifts the limits. Returns what to put back, saved in `state` first: if it can't be, the
+/// limits don't move, nothing would bring them back once the service is gone.
 pub fn lift(sys: &Path, state: &Path) -> Vec<Lifted> {
-    let mut lifted = Vec::new();
-    for (file, before, short) in liftable(sys) {
-        if fs::write(&file, short.to_string()).is_ok() {
-            lifted.push(Lifted { file, before });
-        }
+    let limits = liftable(sys);
+    let text: String = limits.iter().map(|(file, before, _)| format!("{} {before}\n", file.display())).collect();
+    if let Some(dir) = state.parent() {
+        let _ = fs::create_dir_all(dir);
     }
-
-    if !lifted.is_empty() {
-        let text: String = lifted.iter().map(|l| format!("{} {}\n", l.file.display(), l.before)).collect();
-        if let Some(dir) = state.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let _ = fs::write(state, text);
+    if limits.is_empty() || fs::write(state, text).is_err() {
+        return Vec::new();
     }
-    lifted
+    limits
+        .into_iter()
+        .filter(|(file, _, short)| fs::write(file, short.to_string()).is_ok())
+        .map(|(file, before, _)| Lifted { file, before })
+        .collect()
 }
 
 /// Puts the old limits back (from `state`, after the service stopped).

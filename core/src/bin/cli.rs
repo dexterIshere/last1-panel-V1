@@ -1037,36 +1037,25 @@ fn restart_after_update() -> ! {
 fn watch_game() {
     use last1_panel_core::exec::SystemExec;
     use last1_panel_core::system::diagnostic::link_now;
-    use last1_panel_core::system::game_context;
+    use last1_panel_core::system::{game_context, razer};
     let file = last1_panel_core::paths::pcie_in_game_file();
     let logs = last1_panel_core::paths::game_logs_dir();
     let sys = std::path::Path::new("/sys");
     let exec = SystemExec { timeout: Duration::from_secs(10), ..SystemExec::default() };
-    use last1_panel_core::system::power_limit;
-    let power_state = last1_panel_core::paths::power_limit_file();
-    // service stopped mid-game last time? put the old limits back
-    power_limit::restore(&power_state);
-    use last1_panel_core::system::razer;
-    let razer_state = last1_panel_core::paths::razer_mode_file();
-    let laptop = razer::find(sys, std::path::Path::new("/dev"));
-    // previous mode, in case the service stopped mid-game
-    let razer_restore = |laptop: &Option<razer::Laptop>| {
-        if let (Some(laptop), Ok(text)) = (laptop, std::fs::read_to_string(&razer_state)) {
-            let mode = text.trim().parse().unwrap_or(razer::BALANCED);
-            if razer::restore(laptop, mode).is_ok() {
-                let _ = std::fs::remove_file(&razer_state);
-            }
-        }
-    };
-    razer_restore(&laptop);
+    // full power on AC, given back when the game ends (system/game_power.rs)
+    let mut power = last1_panel_core::system::game_power::GamePower::new(
+        sys,
+        std::path::Path::new("/dev"),
+        &logs,
+        &last1_panel_core::paths::power_limit_file(),
+        &last1_panel_core::paths::razer_mode_file(),
+    );
     use last1_panel_core::system::input_devices;
     let proc_dir = std::path::Path::new("/proc");
     let mut devices = input_devices::detect(proc_dir);
     let mut started = std::time::Instant::now();
     let mut playing = false;
-    let mut lifted = false;
     let mut tick: u32 = 0;
-    let mut razer_error: Option<String> = None;
     // what's eating the CPU during the game (system/cpu_users.rs)
     use last1_panel_core::system::cpu_users;
     let mut procs = cpu_users::snapshot(proc_dir);
@@ -1103,47 +1092,14 @@ fn watch_game() {
             // keep the CPU snapshot fresh so the first in-game one covers 20s
             (procs, procs_at) = (cpu_users::snapshot(proc_dir), std::time::Instant::now());
             playing = false;
-            razer_error = None;
             game_log = None;
             if cpu_state.exists() {
                 background_cpu::restore(&cpu_state);
             }
-            if lifted {
-                power_limit::restore(&power_state);
-                razer_restore(&laptop);
-                lifted = false;
-            }
+            power.give_back();
             continue;
         }
-        // full CPU power while gaming on AC (system/power_limit.rs), given back
-        // on battery. Razer laptops get CPU Boost, GPU High and max fans, like
-        // Synapse does
-        let battery = game_context::on_battery(sys);
-        if !lifted && !battery {
-            // no extra power for a CPU that was already overheating last game,
-            // it'd just throttle harder
-            let hot = last1_panel_core::system::sessions::recent(&logs, 1)
-                .first()
-                .and_then(|s| s.context.as_ref())
-                .is_some_and(|c| c.cpu_thermal_throttles > 0);
-            let cpu = !hot && !power_limit::lift(sys, &power_state).is_empty();
-            let fans = laptop.as_ref().filter(|l| razer::writable(l)).is_some_and(|l| {
-                let before = razer::mode(l).unwrap_or(razer::BALANCED);
-                let _ = std::fs::write(&razer_state, before.to_string());
-                match razer::boost(l) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        razer_error = Some(e.to_string());
-                        false
-                    }
-                }
-            });
-            lifted = cpu || fans;
-        } else if lifted && battery {
-            power_limit::restore(&power_state);
-            razer_restore(&laptop);
-            lifted = false;
-        }
+        power.follow();
         // back-to-back games (ARC Raiders closed, Age of Empires IV started
         // within 20s) must not inherit the previous stats (ARC Raiders'
         // "GameThread 640 %" showed up in AoE IV's)
@@ -1274,8 +1230,8 @@ fn watch_game() {
             context.swap_disk_max = Some(context.swap_disk_max.unwrap_or(0.0).max(disk));
             context.background_compressed =
                 compressed.iter().map(|(app, bytes)| format!("{app} {:.1} Go", *bytes as f64 / 1e9)).collect();
-            if let Some(l) = laptop.as_ref().filter(|_| !battery) {
-                context.razer = Some(match (&razer_error, razer::state(l)) {
+            if let Some(laptop) = power.laptop.as_ref().filter(|_| !game_context::on_battery(sys)) {
+                context.razer = Some(match (&power.razer_error, razer::state(laptop)) {
                     (Some(e), _) => format!("refusé : {e}"),
                     (None, Ok(state)) => state,
                     (None, Err(e)) => format!("illisible : {e}"),

@@ -292,6 +292,28 @@ pub fn save(log: &Path, context: &GameContext) {
     }
 }
 
+/// Was the cpu overheating in the last match? Asked when a game starts, before it has a
+/// context of its own. Only reads these small files, never the logs next to them: 100 MB
+/// per hour of play, rereading one mid-game made the game stutter.
+pub fn overheated_last_time(dir: &Path) -> bool {
+    let mut contexts: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".context.json"))
+        .filter_map(|path| Some((fs::metadata(&path).and_then(|m| m.modified()).ok()?, path)))
+        .collect();
+    contexts.sort();
+    contexts
+        .iter()
+        .rev()
+        .filter_map(|(_, path)| serde_json::from_str::<GameContext>(&fs::read_to_string(path).ok()?).ok())
+        // throttles are counted from the first sample, a single one tells nothing
+        .find(|context| context.samples > 1)
+        .is_some_and(|context| context.cpu_thermal_throttles > 0)
+}
+
 /// Log of the match in progress: the newest one, written to in the last 2 min (MangoHud
 /// keeps writing it the whole match).
 pub fn current_log(dir: &Path) -> Option<PathBuf> {
@@ -717,6 +739,31 @@ mod tests {
         assert!(game.ends_with("30"));
         let (rss, swap) = game_memory(&game).unwrap();
         assert_eq!(((rss * 10.0).round() / 10.0, swap), (12.0, 4.0));
+    }
+
+    #[test]
+    fn overheating_is_read_from_the_last_followed_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+        assert!(!overheated_last_time(logs));
+        let add = |name: &str, samples: u32, throttles: u64, age: u64| {
+            let log = logs.join(name);
+            save(&log, &GameContext { samples, cpu_thermal_throttles: throttles, ..Default::default() });
+            let file = fs::File::options().write(true).open(file_for(&log)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        add("ARC_2026-12-23_21-04-33.csv", 50, 0, 7200);
+        assert!(!overheated_last_time(logs));
+        // whatever the name, the newest one
+        add("Zelda_2026-12-24_21-04-33.csv", 40, 812, 3600);
+        assert!(overheated_last_time(logs));
+        // game closed after a minute: it says nothing about heat
+        add("ARC_2026-12-24_23-04-33.csv", 1, 0, 60);
+        assert!(overheated_last_time(logs));
+        fs::write(logs.join("half.context.json"), "{\"samples\":").unwrap();
+        assert!(overheated_last_time(logs));
+        add("ARC_2026-12-25_10-04-33.csv", 30, 0, 0);
+        assert!(!overheated_last_time(logs));
     }
 
     #[test]
