@@ -252,21 +252,22 @@ pub async fn quit(app: tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// Installs LACT if missing (pacman, with a full upgrade if the package list is
-/// too old), then enables and starts its service. pkexec asks for the password.
-const INSTALL_LACT: &str = "pacman -S --needed --noconfirm lact || pacman -Syu --needed --noconfirm lact";
+/// Runs what repair.rs prepared as root (one password).
+fn as_root(script: &str) -> last1_panel_core::error::CoreResult<()> {
+    repair::as_root(&SystemExec { timeout: repair::ROOT_TIMEOUT, ..SystemExec::default() }, script)
+}
 
+/// Installs LACT if missing, then enables and starts its service.
 #[tauri::command]
 pub async fn enable_lact() -> Result<()> {
     blocking(|| {
         let enable = "systemctl enable --now lactd.service";
-        let script =
-            if which("lact").is_some() { enable.to_string() } else { format!("{{ {INSTALL_LACT}; }} && {enable}") };
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        exec.run_ok(
-            "pkexec",
-            &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(&script)],
-        )?;
+        let script = if which("lact").is_some() {
+            enable.to_string()
+        } else {
+            format!("{}\n{enable}", repair::install_script("lact"))
+        };
+        as_root(&script)?;
 
         // the socket shows up a moment after the service starts
         for _ in 0..30 {
@@ -340,12 +341,11 @@ pub async fn install_clips() -> Result<()> {
         }
 
         // the install last: its result is the script's
-        let script = format!(
-            "{}\ncommand -v gpu-screen-recorder >/dev/null || pacman -S --needed --noconfirm gpu-screen-recorder || pacman -Syu --needed --noconfirm gpu-screen-recorder",
-            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev")
-        );
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        exec.run_ok("pkexec", &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(&script)])?;
+        as_root(&format!(
+            "{}\n{}",
+            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev"),
+            repair::install_script("gpu-screen-recorder")
+        ))?;
         Ok(())
     })
     .await
@@ -438,12 +438,7 @@ pub async fn install_ratbag() -> Result<()> {
             )));
         }
 
-        let exec = SystemExec { timeout: Duration::from_secs(1800), ..SystemExec::default() };
-        let script = "pacman -S --needed --noconfirm libratbag || pacman -Syu --needed --noconfirm libratbag";
-        exec.run_ok(
-            "pkexec",
-            &["/bin/sh".into(), "-c".into(), last1_panel_core::system::system_update::guarded(script)],
-        )?;
+        as_root(&repair::install_script("libratbag"))?;
         Ok(())
     })
     .await
@@ -638,36 +633,11 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
         let vulkan = last1_panel_core::system::packages::vulkan_packages(&panel.gpus());
         let script =
             repair::root_script(&fixes, Path::new("/etc"), power_profiles, which("pacman").is_some(), &vulkan)?;
-        if let Some(script) = script {
-            // a system update can take a long time
-            let exec = SystemExec { timeout: Duration::from_secs(3 * 3600), ..SystemExec::default() };
-            let output = exec.run("pkexec", &["/bin/sh".into(), "-c".into(), script]);
-            if output.as_ref().map_or(true, |o| repair::refused(o.status) || !o.success()) {
-                undo(&converted);
-            }
-            let output = output?;
-            if repair::refused(output.status) {
-                return Err(CoreError::message(if output.stderr.contains("authentication agent") {
-                    t(
-                        "Ce bureau n'a pas de fenêtre de mot de passe (agent polkit, hyprpolkitagent sous Hyprland) : rien n'a changé.",
-                        "This desktop has no password window (polkit agent, hyprpolkitagent on Hyprland): nothing changed.",
-                    )
-                } else {
-                    t("Mot de passe non donné : rien n'a changé.", "No password given: nothing changed.")
-                }));
-            }
-            if !output.success() && output.stderr.contains("unable to lock database") {
-                return Err(CoreError::message(t(
-                    "Une autre installation de paquets n'a pas fini : rien n'a changé. Réessayez dans quelques minutes.",
-                    "Another package install hasn't finished: nothing changed. Try again in a few minutes.",
-                )));
-            }
-            if !output.success() {
-                return Err(CoreError::ToolFailed {
-                    program: "pkexec".into(),
-                    detail: output.stderr.trim().to_string(),
-                });
-            }
+        if let Some(script) = script
+            && let Err(error) = as_root(&script)
+        {
+            undo(&converted);
+            return Err(error);
         }
 
         if fixes.contains(&Fix::GpuPowerMax) {

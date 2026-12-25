@@ -3,9 +3,11 @@
 //! through one script run by pkexec, so the password is asked once, even for "fix all".
 
 use crate::error::{CoreError, CoreResult};
+use crate::exec::Exec;
 use crate::i18n::t;
 use crate::system::diagnostic::Fix;
 use std::path::Path;
+use std::time::Duration;
 
 const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
 
@@ -31,19 +33,65 @@ WantedBy=sysinit.target
 const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
 
 /// Before installing packages: wait for another install still running (an unfinished
-/// update, pacman in a terminal), one hour max. A lock nobody holds anymore (program
-/// killed mid-install) gets removed. Otherwise pacman fails with `unable to lock database`.
+/// update, pacman in a terminal, Shelly), one hour max. The lock is taken away only when
+/// nobody has it open (libalpm keeps it open until it's done, whatever the program) and no
+/// known package manager runs: that's a program killed mid-install, and pacman fails with
+/// `unable to lock database` until it's gone. Same rule as go-to-linux.
 fn pacman_wait(lock: &str) -> String {
     format!(
-        r#"last1_busy() {{ [ -e {lock} ] && pgrep -x 'pacman|pamac-daemon|paru|yay|pikaur' >/dev/null; }}
+        r#"last1_busy() {{
+  pgrep -x 'pacman|paru|yay|pikaur|packagekitd|pamac-daemon|octopi-helper|shelly' >/dev/null ||
+    [ -n "$(find /proc/[0-9]*/fd -maxdepth 1 -lname "$(readlink -f {lock})" 2>/dev/null)" ]
+}}
 waited=0
-while last1_busy; do
-  if [ "$waited" -ge 3600 ]; then echo "une autre installation de paquets tourne depuis plus d'une heure" >&2; exit 1; fi
+while [ -e {lock} ]; do
+  if ! last1_busy; then rm -f {lock}; break; fi
+  if [ "$waited" -ge 3600 ]; then echo 'unable to lock database' >&2; exit 1; fi
   sleep 5
   waited=$((waited + 5))
-done
-rm -f {lock}"#
+done"#
     )
+}
+
+/// Script that installs `package`, once any other install is done, with a full update if
+/// the package lists are too old.
+pub fn install_script(package: &str) -> String {
+    format!(
+        "set -e\n{}\npacman -S --needed --noconfirm {package} || pacman -Syu --needed --noconfirm {package}",
+        pacman_wait(PACMAN_LOCK)
+    )
+}
+
+/// The most a root script takes: an hour waiting for another install, then a whole system
+/// update on a slow connection.
+pub const ROOT_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
+
+/// Runs `script` as root, the desktop asks for the password once. Never a full update that
+/// would break the desktop (system_update.rs). The error says in plain words what kept it
+/// from happening.
+pub fn as_root(exec: &dyn Exec, script: &str) -> CoreResult<()> {
+    let script = crate::system::system_update::guarded(script);
+    let output = exec.run("pkexec", &["/bin/sh".into(), "-c".into(), script])?;
+    if output.success() {
+        return Ok(());
+    }
+    if refused(output.status) {
+        return Err(CoreError::message(if output.stderr.contains("authentication agent") {
+            t(
+                "Ce bureau n'a pas de fenêtre de mot de passe (agent polkit, hyprpolkitagent sous Hyprland) : rien n'a changé.",
+                "This desktop has no password window (polkit agent, hyprpolkitagent on Hyprland): nothing changed.",
+            )
+        } else {
+            t("Mot de passe non donné : rien n'a changé.", "No password given: nothing changed.")
+        }));
+    }
+    if output.stderr.contains("unable to lock database") {
+        return Err(CoreError::message(t(
+            "Une autre installation de paquets n'a pas fini : rien n'a changé. Réessayez dans quelques minutes.",
+            "Another package install hasn't finished: nothing changed. Try again in a few minutes.",
+        )));
+    }
+    Err(CoreError::ToolFailed { program: "pkexec".into(), detail: output.stderr.trim().to_string() })
 }
 
 /// Root script for `fixes` (None if nothing needs root). `etc` is /etc or a test folder.
@@ -277,18 +325,18 @@ systemd-tmpfiles --create "$conf""#
         parts.push(crate::clips::drop_old_rule_script(&etc, "/dev"));
     }
 
-    // never a full update that would break the desktop (system_update.rs)
-    Ok((!parts.is_empty()).then(|| crate::system::system_update::guarded(&format!("set -e\n{}\n", parts.join("\n")))))
+    Ok((!parts.is_empty()).then(|| format!("set -e\n{}\n", parts.join("\n"))))
 }
 
 /// pkexec refused (password prompt closed), nothing changed.
-pub fn refused(status: i32) -> bool {
+fn refused(status: i32) -> bool {
     status == 126 || status == 127
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::{FakeExec, Output};
     use std::fs;
     use std::process::Command;
 
@@ -354,8 +402,7 @@ mod tests {
         // only the long-term cpu limit goes to the player, not every RAPL constraint
         assert!(!script.contains("constraint_*_power_limit_uw"), "{script}");
         // system update goes before everything else
-        assert!(script.contains("\ndone\nrm -f /var/lib/pacman/db.lck\nlast1_syu --noconfirm\n"), "{script}");
-        assert!(script.starts_with("last1_syu() {"), "{script}");
+        assert!(script.contains("\ndone\npacman -Syu --noconfirm\n"), "{script}");
         // the shell parses it fine
         let check = Command::new("/bin/sh").args(["-n", "-c", &script]).status().unwrap();
         assert!(check.success());
@@ -368,19 +415,30 @@ mod tests {
         assert!(root_script(&[Fix::InstallMangoHud], Path::new("/etc"), false, false, &[]).is_err());
     }
 
-    /// An install already running gets waited for, a lock nobody holds gets removed.
+    /// An install already running gets waited for, whatever its program is called. A lock
+    /// nobody holds gets removed.
     #[test]
     fn another_package_install_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let lock = dir.path().join("db.lck");
-        // fake pgrep: `pacman` runs while the running file exists,
-        // fake sleep: the first wait ends it
+        // fake pgrep: a known package manager runs while the running file exists,
+        // fake sleep: the first wait ends the install, notes whether its lock was still there
         let running = dir.path().join("running");
+        let holder = dir.path().join("holder");
         for (tool, body) in [
             ("pgrep", format!("[ -e {} ]", running.display())),
-            ("sleep", format!("echo slept >> {0}/calls; rm -f {1}", dir.path().display(), running.display())),
+            (
+                "sleep",
+                format!(
+                    "[ -e {0} ] && echo waited >> {1}/calls; rm -f {2}\nif [ -e {3} ]; then pid=$(cat {3}); kill $pid; while [ -e /proc/$pid/fd/0 ]; do :; done; fi",
+                    lock.display(),
+                    dir.path().display(),
+                    running.display(),
+                    holder.display()
+                ),
+            ),
         ] {
             let path = bin.join(tool);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -389,21 +447,57 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let wait = pacman_wait(&lock.to_string_lossy());
         let run = || Command::new("/bin/sh").args(["-c", &wait]).env("PATH", &path).status().unwrap().success();
+        let waited = || fs::read_to_string(dir.path().join("calls")).unwrap_or_default().lines().count();
 
         // an install running: waited for, then its lock is gone
         fs::write(&lock, "").unwrap();
         fs::write(&running, "").unwrap();
         assert!(run());
-        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "slept\n");
+        assert_eq!(waited(), 1);
         assert!(!lock.exists());
         // a lock with nobody behind it: removed without waiting
         fs::write(&lock, "").unwrap();
         assert!(run());
-        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "slept\n");
+        assert_eq!(waited(), 1);
+        assert!(!lock.exists());
+        // a program we don't know holds it open, like libalpm does: waited for too
+        let file = fs::File::create(&lock).unwrap();
+        let mut install = Command::new("/bin/sleep").arg("60").stdin(file).spawn().unwrap();
+        fs::write(&holder, install.id().to_string()).unwrap();
+        assert!(run());
+        assert!(install.try_wait().unwrap().is_some_and(|status| !status.success()));
+        assert_eq!(waited(), 2);
         assert!(!lock.exists());
         // nothing to install, none of that
         let script = root_script(&[Fix::SplitLock], Path::new("/etc"), false, true, &[]).unwrap().unwrap();
         assert!(!script.contains("db.lck"));
+    }
+
+    /// What went wrong with the password or another install is said in plain words.
+    #[test]
+    fn a_refused_root_script_says_why() {
+        let run = |status, stderr: &str| {
+            let exec =
+                FakeExec::new().on_output("pkexec", Output { status, stderr: stderr.to_string(), ..Output::default() });
+            as_root(&exec, &install_script("lact")).map_err(|error| error.to_string())
+        };
+        assert!(run(0, "warning: something").is_ok());
+        assert!(
+            run(126, "Error executing command as another user: Request dismissed")
+                .unwrap_err()
+                .contains("Mot de passe non donné")
+        );
+        assert!(
+            run(127, "Error executing command as another user: No authentication agent found.")
+                .unwrap_err()
+                .contains("agent polkit")
+        );
+        assert!(
+            run(1, "error: failed to init transaction (unable to lock database)")
+                .unwrap_err()
+                .contains("Une autre installation")
+        );
+        assert!(run(1, "error: target not found: lact").unwrap_err().contains("target not found"));
     }
 
     #[test]
