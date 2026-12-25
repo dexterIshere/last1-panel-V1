@@ -1861,7 +1861,7 @@ pub fn run(src: &Sources) -> Report {
     Report { checks, facts, sessions, text, go_to_linux: src.go_to_linux }
 }
 
-fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) -> String {
+pub(crate) fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) -> String {
     let mut text = t("Last1 Panel — diagnostic des performances\n\n", "Last1 Panel — performance diagnostic\n\n");
     for (name, value) in facts {
         text.push_str(&format!("{name}{}{value}\n", colon()));

@@ -4,6 +4,7 @@
 use crate::color::curve::ColorAdjust;
 use crate::color::icc;
 use crate::color::vibrance;
+use crate::display::hypr_health;
 use crate::display::hyprland::Hyprland;
 use crate::display::kde::Kde;
 use crate::display::model::{Output, OutputChange};
@@ -528,22 +529,19 @@ impl Panel {
             },
         });
 
-        // Hyprland 0.57 swapped the user's config for its example one, put that first
-        let hypr_dir = crate::paths::home_dir().join(".config/hypr");
-        if self.desktop == Desktop::Hyprland && crate::display::hypr_lua::config_lost(&hypr_dir) {
-            report.checks.insert(
-                0,
-                crate::system::diagnostic::Check {
-                    id: "hyprland-config",
-                    level: crate::system::diagnostic::Level::Problem,
-                    title: t("Hyprland n'utilise plus votre configuration", "Hyprland no longer uses your configuration"),
-                    detail: t(
-                        "Depuis sa version 0.57, Hyprland ne lit plus hyprland.conf : il démarre sur une configuration d'exemple (clavier, raccourcis, barre et applications de démarrage perdus). Votre configuration est intacte dans ~/.config/hypr/hyprland.conf ; elle doit être reprise au nouveau format (hyprland.lua) par la personne ou l'outil qui l'a installée.",
-                        "Since version 0.57, Hyprland no longer reads hyprland.conf: it starts on an example configuration (keyboard, shortcuts, bar and startup apps lost). Your configuration is intact in ~/.config/hypr/hyprland.conf; it must be carried over to the new format (hyprland.lua) by whoever or whatever installed it.",
-                    ),
-                    fix: Some(crate::system::diagnostic::Fix::HyprlandLua),
-                },
-            );
+        // the player's config isn't used, put that first
+        if self.desktop == Desktop::Hyprland
+            && let Some(health) = hypr_health::read(self.exec.as_ref())
+        {
+            let hypr_dir = crate::paths::user_config_dir().join("hypr");
+            let refused = crate::paths::hypr_restore_failed_file();
+            report.checks.splice(0..0, hypr_health::check(&health.version, &hypr_dir, &refused));
+            let said = [health.config_errors, health.deprecated].concat().join(semicolon());
+            if !said.is_empty() {
+                let title =
+                    t("Ce que Hyprland reproche à sa configuration", "What Hyprland says about its configuration");
+                report.facts.push((title, said.chars().take(480).collect()));
+            }
         }
 
         // update trial on this PC (system/update_check.rs): hold it back if it'd
@@ -701,6 +699,7 @@ impl Panel {
             ));
         }
 
+        report.text = crate::system::diagnostic::text(&report.facts, &report.checks, &report.sessions);
         report
     }
 

@@ -987,8 +987,8 @@ fn keep_hyprland_config() {
     let reload = || {
         // only a Hyprland that reads Lua, a 0.56 still running keeps
         // hyprland.conf until next login
-        let running = last1_panel_core::display::hypr_health::read(&exec);
-        let lua = running.is_some_and(|h| last1_panel_core::system::update_check::needs_lua(&h.version));
+        let running = last1_panel_core::display::hypr_health::running_version(&exec);
+        let lua = running.is_some_and(|version| last1_panel_core::system::update_check::needs_lua(&version));
         lua && last1_panel_core::exec::Exec::run(&exec, "hyprctl", &["reload".to_string()]).is_ok_and(|o| o.success())
     };
     wait_for_no_game();
@@ -1005,7 +1005,7 @@ fn keep_hyprland_config() {
     // Signal desktop: go-to-linux writes its own Lua, we only step in if
     // nothing showed up after 10 minutes
     let mut lost_since: Option<std::time::Instant> = None;
-    let failed = last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt");
+    let failed = last1_panel_core::paths::hypr_restore_failed_file();
     // files the player's Signal changes were last worked out from
     let mut settled = None;
     loop {
@@ -1054,7 +1054,7 @@ fn keep_hyprland_config() {
                     }
                     Err(errors) => {
                         eprintln!("last1-panel-cli: Hyprland: conversion rejected: {}", errors.join(" ; "));
-                        // attached to reports (hypr_health::desktop)
+                        // told on the Performance page (hypr_health::check)
                         let _ = std::fs::write(&failed, errors.join(" ; "));
                         tried = version;
                     }
