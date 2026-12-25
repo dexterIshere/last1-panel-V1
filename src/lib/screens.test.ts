@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Output } from "$lib/api/types";
-import { atSize, changes, places, rates, restore, sizes } from "./screens";
+import { answer, atSize, changes, places, rates, sizes } from "./screens";
 
 const mode = (width: number, height: number, hz: number) => ({ width, height, refreshMhz: hz * 1000 });
 const screen = (over: Partial<Output> = {}): Output => ({
@@ -40,16 +40,18 @@ test("Cancel / Apply shows up only for a real change", () => {
   expect(changes(now, { ...now, currentMode: mode(2560, 1440, 144) })).toBeNull();
 });
 
-test("going back restores everything that can be set", () => {
-  expect(restore(screen())).toEqual({
-    name: "DP-1",
-    enabled: true,
-    mode: mode(2560, 1440, 144),
-    position: { x: 0, y: 0 },
-    scale: 1,
-    rotation: "normal",
-    vrr: "never",
-  });
+test("Keep: the screens as the core gives them back", async () => {
+  const kept = [screen({ scale: 2 })];
+  const read = () => Promise.reject(new Error("not read twice"));
+  expect(await answer(true, () => Promise.resolve(kept), read)).toEqual({ outputs: kept, refused: null });
+});
+
+test("Keep, too late: the sentence as it is, and the screens read again", async () => {
+  const late = "Trop tard : l'écran est revenu à son réglage d'avant.";
+  const now = [screen()];
+  expect(await answer(true, () => Promise.reject(late), () => Promise.resolve(now))).toEqual({ outputs: now, refused: late });
+  // not even readable: the sentence still shows
+  expect(await answer(true, () => Promise.reject(late), () => Promise.reject("gone"))).toEqual({ outputs: null, refused: late });
 });
 
 test("screens stand where the desktop puts them, the off ones on the right", () => {

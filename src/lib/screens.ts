@@ -1,4 +1,4 @@
-// Screens: how they stand next to each other, what a draft changes, how to go back.
+// Screens: how they stand next to each other, what a draft changes, how a trial ends.
 
 import type { Mode, Output, OutputChange } from "$lib/api/types";
 
@@ -41,19 +41,19 @@ export function changes(now: Output, draft: Output): OutputChange | null {
   return Object.keys(c).length > 1 ? c : null;
 }
 
-/** Full state of a screen, to go back to. */
-export const restore = (o: Output): OutputChange => ({
-  name: o.name,
-  enabled: o.enabled,
-  ...(o.currentMode ? { mode: o.currentMode } : {}),
-  position: o.position,
-  scale: o.scale,
-  rotation: o.rotation,
-  ...(o.vrr ? { vrr: o.vrr } : {}),
-  ...(o.hdr !== null ? { hdr: o.hdr } : {}),
-  ...(o.bitDepth !== null ? { bitDepth: o.bitDepth } : {}),
-  ...(o.primary ? { primary: true } : {}),
-});
+/** The player's answer to a change on trial. Too late to keep it: the core's sentence as
+ * it is, and the screens read again (they went back). */
+export async function answer(
+  keep: boolean,
+  confirm: (keep: boolean) => Promise<Output[]>,
+  read: () => Promise<Output[]>,
+): Promise<{ outputs: Output[] | null; refused: unknown }> {
+  try {
+    return { outputs: await confirm(keep), refused: null };
+  } catch (refused) {
+    return { outputs: await read().catch(() => null), refused };
+  }
+}
 
 export interface Place {
   name: string;

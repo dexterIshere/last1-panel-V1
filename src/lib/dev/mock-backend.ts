@@ -13,6 +13,7 @@
 //   ?nouveautes=1         release notes after an update
 //   ?ratbag=absent|vide   libratbag not installed, or no gaming mouse
 //   ?jeux=0|60            empty library, or a big one
+//   ?essai=tard           screens already back when the player says Keep
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
@@ -105,6 +106,12 @@ export function installMockBackend(): void {
       iccProfile: "",
     },
   ];
+
+  /** A screen change waiting for its answer (core/src/screen_trial.rs). */
+  let trial: { before: Output[]; timer: ReturnType<typeof setTimeout> } | null = null;
+  const TRIAL_SECONDS = 15;
+  const lateTrial = params.get("essai") === "tard";
+  const en = params.get("lang") === "en";
 
   const neutral = { brightness: 50, contrast: 50, gamma: 1 };
   const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = {
@@ -260,9 +267,27 @@ export function installMockBackend(): void {
     system_info: () => system,
     set_language: () => undefined,
     outputs: () => outputs,
-    apply_outputs: async (args) => {
+    try_outputs: async (args) => {
       await wait(500);
+      clearTimeout(trial?.timer);
+      const before = trial?.before ?? structuredClone(outputs);
+      const text = JSON.stringify(outputs);
       (args.changes as OutputChange[]).forEach(applyChange);
+      const changed = JSON.stringify(outputs) !== text;
+      // the core leaves the window 5 s more to answer first
+      const timer = setTimeout(() => ((outputs = before), (trial = null)), lateTrial ? 1_000 : (TRIAL_SECONDS + 5) * 1_000);
+      trial = { before, timer };
+      return { outputs, seconds: changed ? TRIAL_SECONDS : 0 };
+    },
+    confirm_outputs: async (args) => {
+      await wait(400);
+      if (!trial) {
+        if (args.keep) throw en ? "Too late: the screen went back to its previous setting. Make the change again to keep it." : "Trop tard : l'écran est revenu à son réglage d'avant. Refaites le changement pour le garder.";
+        return outputs;
+      }
+      clearTimeout(trial.timer);
+      if (!args.keep) outputs = trial.before;
+      trial = null;
       return outputs;
     },
     color_state: (args) => {
@@ -272,9 +297,9 @@ export function installMockBackend(): void {
         output: name,
         adjust: colors[name].adjust,
         vibrance: colors[name].vibrance,
-        vibranceUnavailable: amd ? "Vibrance du bureau : cartes NVIDIA seulement (Wayland ne la permet pas aux autres). Dans les jeux, elle passe par un profil de couleurs (Couleurs dans le jeu), sur toutes les cartes." : null,
+        vibranceUnavailable: amd ? "Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres." : null,
         colorUnavailable: screen?.hdr
-          ? "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR (désactivez le HDR dans Matériel › Écran)."
+          ? "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran."
           : null,
         replacedProfile: null,
       };

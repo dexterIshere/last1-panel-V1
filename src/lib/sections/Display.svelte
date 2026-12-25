@@ -14,7 +14,7 @@
   import Setting from "$lib/components/ui/Setting.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import { num, percent, t } from "$lib/i18n.svelte";
-  import { atSize, changes, rates, restore, sizeKey, sizes } from "$lib/screens";
+  import { answer, atSize, changes, rates, sizeKey, sizes } from "$lib/screens";
   import { app } from "$lib/state/app.svelte";
   import { onMount } from "svelte";
 
@@ -26,10 +26,11 @@
   let draft = $state<Output | null>(null);
   let loading = $state(true);
   let applying = $state(false);
-  let error = $state<string | null>(null);
+  let error = $state<{ title?: string; text: string } | null>(null);
   let allSizes = $state(false);
-  /** Outputs from before the change waiting for confirmation. */
-  let pending = $state<Output[] | null>(null);
+  /** Seconds to answer for the change on screen. The core counts too, and puts the
+   * screens back whatever happens to this window (core/src/screen_trial.rs). */
+  let asking = $state<number | null>(null);
 
   const features = $derived(app.system?.features ?? null);
   const current = $derived(outputs.find((o) => o.name === selected) ?? null);
@@ -56,7 +57,7 @@
       outputs = await api.outputs();
       if (!outputs.some((o) => o.name === selected)) selected = outputs.find((o) => o.enabled)?.name ?? outputs[0]?.name ?? "";
     } catch (e) {
-      error = errorMessage(e);
+      error = { text: errorMessage(e) };
     }
     loading = false;
   }
@@ -76,26 +77,22 @@
     if (!change) return;
     applying = true;
     error = null;
-    const before = $state.snapshot(outputs);
     try {
-      outputs = await api.applyOutputs([$state.snapshot(change)]);
-      pending = before;
+      const trial = await api.tryOutputs([$state.snapshot(change)]);
+      outputs = trial.outputs;
+      asking = trial.seconds > 0 ? trial.seconds : null;
     } catch (e) {
-      error = errorMessage(e);
-      await load();
+      error = { title: t("Réglage refusé", "Setting refused"), text: errorMessage(e) };
+      outputs = await api.outputs().catch(() => outputs);
     }
     applying = false;
   }
 
-  async function revert() {
-    const before = pending;
-    pending = null;
-    if (!before) return;
-    try {
-      outputs = await api.applyOutputs(before.map(restore));
-    } catch (e) {
-      error = errorMessage(e);
-    }
+  async function reply(keep: boolean) {
+    asking = null;
+    const end = await answer(keep, api.confirmOutputs, api.outputs);
+    if (end.outputs) outputs = end.outputs;
+    if (end.refused !== null) error = { text: errorMessage(end.refused) };
   }
 
   const ROTATIONS = $derived<{ value: Rotation; label: string }[]>([
@@ -132,7 +129,7 @@
 {#if features?.readOnly}
   <Callout kind="warning" title={t("Réglages en lecture seule", "Read-only settings")}>{features.readOnly}</Callout>
 {/if}
-{#if error}<Callout kind="danger" title={t("Réglage refusé", "Setting refused")} onclose={() => (error = null)}>{error}</Callout>{/if}
+{#if error}<Callout kind="danger" title={error.title} onclose={() => (error = null)}>{error.text}</Callout>{/if}
 
 {#if loading}
   <p class="muted loading"><Spinner />{t("Lecture des écrans…", "Reading screens…")}</p>
@@ -229,7 +226,7 @@
   {/if}
 
   <ApplyBar
-    shown={change !== null && !pending}
+    shown={change !== null && asking === null}
     busy={applying}
     message={t("Sans réponse ensuite, l'écran revient comme avant.", "Without an answer afterwards, the screen goes back as it was.")}
     oncancel={reset}
@@ -237,8 +234,8 @@
   />
 {/if}
 
-{#if pending}
-  <ConfirmDialog title={t("L'image est bonne ?", "Does it look right?")} seconds={15} onkeep={() => (pending = null)} onrevert={revert} />
+{#if asking !== null}
+  <ConfirmDialog title={t("L'image est bonne ?", "Does it look right?")} seconds={asking} onkeep={() => reply(true)} onrevert={() => reply(false)} />
 {/if}
 
 <style>

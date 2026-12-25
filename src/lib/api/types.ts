@@ -127,6 +127,14 @@ export interface OutputChange {
   bitDepth?: number;
 }
 
+/** A screen change shown, not kept yet. */
+export interface OutputsTrial {
+  /** Screens as they are now. */
+  outputs: Output[];
+  /** Seconds left to answer, else the screens go back by themselves. 0: nothing changed. */
+  seconds: number;
+}
+
 // GPU (LACT)
 
 export interface GpuDevice {

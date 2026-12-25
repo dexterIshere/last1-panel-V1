@@ -23,6 +23,7 @@ import type {
   News,
   Output,
   OutputChange,
+  OutputsTrial,
   SystemInfo,
   Tuning,
 } from "./types";
@@ -38,8 +39,11 @@ export const api = {
   setLanguage: (lang: Lang) => invoke<void>("set_language", { lang }),
 
   outputs: () => invoke<Output[]>("outputs"),
-  /** Applies the changes and reads the outputs back. */
-  applyOutputs: (changes: OutputChange[]) => invoke<Output[]>("apply_outputs", { changes }),
+  /** Shows the changes, to answer with `confirmOutputs`: without an answer the core puts
+   * the screens back, window open or not. */
+  tryOutputs: (changes: OutputChange[]) => invoke<OutputsTrial>("try_outputs", { changes }),
+  /** Keeps the change, or goes back. An error when it's too late to keep it. */
+  confirmOutputs: (keep: boolean) => invoke<Output[]>("confirm_outputs", { keep }),
 
   colorState: (output: string) => invoke<ColorState>("color_state", { output }),
   setColor: (output: string, adjust: ColorAdjust) => invoke<void>("set_color", { output, adjust }),
