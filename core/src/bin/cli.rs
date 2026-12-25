@@ -286,15 +286,7 @@ fn run(command: &[String]) -> ExitCode {
         mangohud_hides_logging = measure::hides_while_logging(version);
         let shown = version.map_or_else(|| "?".to_string(), |(a, b, c)| format!("{a}.{b}.{c}"));
         measure_line = Some(if measure::costly(&gpus, version) {
-            let game = launch::steam_app_id(|name| std::env::var(name).ok()).map_or_else(
-                || {
-                    std::path::Path::new(program)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                },
-                |id| id.to_string(),
-            );
+            let game = measure::turn_name(launch::steam_app_id(|name| std::env::var(name).ok()), command);
             skip_measure = !measure::take_turn(&last1_panel_core::paths::measure_turns_file(), &game);
             format!("{} (MangoHud {shown})", if skip_measure { "skipped" } else { "1-in-5" })
         } else {
@@ -318,7 +310,7 @@ fn run(command: &[String]) -> ExitCode {
     // game color profile, only in its own window (vkBasalt). If that fails the
     // game just gets the screen's colors
     if let Some(color) = profile.color_profile.as_deref().and_then(|id| settings.color_profile(id)) {
-        match last1_panel_core::color::lut::game_environment(&settings, color) {
+        match last1_panel_core::color::lut::game_environment(&settings, &outputs, color) {
             Ok(vars) => plan.env.extend(vars),
             Err(error) => eprintln!("last1-panel-cli: color profile: {error}"),
         }
@@ -707,6 +699,7 @@ fn watch() -> ExitCode {
         ));
     }
     std::thread::spawn(keep_hyprland_config);
+    std::thread::spawn(restart_fans);
     drop_shadowing_cli();
     std::thread::spawn(forget_shared_reports);
     std::thread::spawn(watch_updates);
@@ -943,6 +936,23 @@ fn wait_for_no_game() {
     }
 }
 
+/// Fans an older version of ours let the player stop for good, handed back to
+/// the card. LACT can start after us.
+fn restart_fans() {
+    use last1_panel_core::tuning::lact::Lact;
+    for _ in 0..10 {
+        match Lact::connect().and_then(|lact| lact.restart_fans()) {
+            Ok(cards) => {
+                for card in cards {
+                    eprintln!("last1-panel-cli: {card}: fans were stopped, back to automatic");
+                }
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(30)),
+        }
+    }
+}
+
 /// Package install (go-to-linux): an old AppImage could leave a copy of the CLI
 /// in ~/.local/bin, ahead of /usr/bin in PATH, and Steam launched games with it
 /// (`command -v last1-panel-cli`) so no fix ever got through. We remove it, the
@@ -977,8 +987,8 @@ fn keep_hyprland_config() {
     let reload = || {
         // only a Hyprland that reads Lua, a 0.56 still running keeps
         // hyprland.conf until next login
-        let running = last1_panel_core::display::hypr_health::read(&exec);
-        let lua = running.is_some_and(|h| last1_panel_core::system::update_check::needs_lua(&h.version));
+        let running = last1_panel_core::display::hypr_health::running_version(&exec);
+        let lua = running.is_some_and(|version| last1_panel_core::system::update_check::needs_lua(&version));
         lua && last1_panel_core::exec::Exec::run(&exec, "hyprctl", &["reload".to_string()]).is_ok_and(|o| o.success())
     };
     wait_for_no_game();
@@ -995,7 +1005,7 @@ fn keep_hyprland_config() {
     // Signal desktop: go-to-linux writes its own Lua, we only step in if
     // nothing showed up after 10 minutes
     let mut lost_since: Option<std::time::Instant> = None;
-    let failed = last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt");
+    let failed = last1_panel_core::paths::hypr_restore_failed_file();
     // files the player's Signal changes were last worked out from
     let mut settled = None;
     loop {
@@ -1044,7 +1054,7 @@ fn keep_hyprland_config() {
                     }
                     Err(errors) => {
                         eprintln!("last1-panel-cli: Hyprland: conversion rejected: {}", errors.join(" ; "));
-                        // attached to reports (hypr_health::desktop)
+                        // told on the Performance page (hypr_health::check)
                         let _ = std::fs::write(&failed, errors.join(" ; "));
                         tried = version;
                     }

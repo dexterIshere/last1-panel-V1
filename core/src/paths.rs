@@ -42,6 +42,12 @@ pub fn pcie_in_game_file() -> PathBuf {
     cache_dir().join("pcie-in-game.txt")
 }
 
+/// Why Hyprland refused the player's config when the session service carried it
+/// over to Lua by itself (cli.rs, keep_hyprland_config).
+pub fn hypr_restore_failed_file() -> PathBuf {
+    cache_dir().join("hypr-restore-failed.txt")
+}
+
 /// Last game we launched (cli.rs, log_launch): its SteamAppId, env and command.
 pub fn last_launch_file() -> PathBuf {
     cache_dir().join("last-launch.txt")

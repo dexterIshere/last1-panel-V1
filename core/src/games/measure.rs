@@ -96,6 +96,16 @@ pub fn costly(gpus: &[Gpu], version: Option<Version>) -> bool {
         && gpus.iter().any(|gpu| gpu.vendor == Vendor::Nvidia && gpu.driver.as_deref().is_none_or(|d| d == "nvidia"))
 }
 
+/// What a game's turn goes by: its Steam id, else its own file. Not the
+/// launcher, every game started through Proton, Wine or umu would share a turn.
+pub fn turn_name(app_id: Option<u32>, command: &[String]) -> String {
+    let game = command.iter().rfind(|arg| arg.to_lowercase().ends_with(".exe")).or(command.first());
+    match app_id {
+        Some(id) => id.to_string(),
+        None => game.and_then(|path| path.rsplit(['/', '\\']).next()).unwrap_or_default().to_string(),
+    }
+}
+
 /// Is this run of `game` measured? One in [`EVERY`], and always the first
 /// one of a new game. Per-game counter lives in `file`.
 pub fn take_turn(file: &Path, game: &str) -> bool {
@@ -138,6 +148,15 @@ mod tests {
             games: true,
             connectors: vec![],
         }
+    }
+
+    #[test]
+    fn each_game_has_its_own_turn() {
+        let name = |id, command: &str| turn_name(id, &command.split(' ').map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(name(Some(1091500), "/steam/proton waitforexitandrun /jeu/Cyberpunk2077.exe"), "1091500");
+        assert_eq!(name(None, "/usr/share/proton waitforexitandrun /jeux/Alan/AlanWake2.EXE -dx12"), "AlanWake2.EXE");
+        assert_eq!(name(None, r"umu-run C:\\Jeux\\Fortnite.exe"), "Fortnite.exe");
+        assert_eq!(name(None, "/usr/bin/supertuxkart --fullscreen"), "supertuxkart");
     }
 
     #[test]
