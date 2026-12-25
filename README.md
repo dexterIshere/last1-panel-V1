@@ -93,7 +93,8 @@ CPU in power-saving mode, Ryzen X3D not using its 3D V-Cache, GPU in the wrong
 slot (x4 instead of x16), Resizable BAR off, old driver, no NTSync, shader cache
 too small, forced low latency, RAM full, Steam compiling shaders mid-game.
 Everything software can fix has its own button, and "Fix everything" does them
-all with one password: performance mode, NTSync, 12 GB shader cache (then
+all with one password (one that fails doesn't stop the others, and you're told
+which one and why): performance mode, NTSync, 12 GB shader cache (then
 "Restart the PC"), split locks, 3D V-Cache, kernel scheduler, compressed memory
 (zram) when background apps get swapped to disk. Those are the same tweaks
 go-to-linux applies when it installs CachyOS; Last1 Panel writes them in its own

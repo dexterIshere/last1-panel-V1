@@ -10,6 +10,7 @@ import type {
   ColorProfiles,
   GameLink,
   PerfFix,
+  PerfFixed,
   Precache,
   PerfReport,
   ColorState,
@@ -59,8 +60,7 @@ export const api = {
   /** Color profile for a game (null removes it), adds the launch option if missing. */
   linkGameColor: (appId: number, profile: string | null) => invoke<GameLink>("link_game_color", { appId, profile }),
   performanceReport: () => invoke<PerfReport>("performance_report"),
-  /** Returns what's left for the player to do (log back in...). */
-  performanceFix: (fixes: PerfFix[]) => invoke<string[]>("performance_fix", { fixes }),
+  performanceFix: (fixes: PerfFix[]) => invoke<PerfFixed>("performance_fix", { fixes }),
   /** Closes Steam, sets the launch option for these games, reopens Steam. */
   closeSteamAndWrap: (appIds: number[]) => invoke<number>("close_steam_and_wrap", { appIds }),
   saveColorProfile: (id: string | null, name: string, color: ColorAdjust, vibrance: number) =>

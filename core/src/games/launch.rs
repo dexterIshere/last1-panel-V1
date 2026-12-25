@@ -90,6 +90,12 @@ fn full_speed() -> Vec<String> {
     ["powerprofilesctl", "launch", "-p", "performance", "-r", &why, "--"].map(String::from).to_vec()
 }
 
+/// power-profiles-daemon has a performance mode on this CPU (same question as go-to-linux).
+/// Not all do: older Ryzen, CPPC off in the BIOS.
+pub fn performance_profile(exec: &dyn Exec) -> bool {
+    exec.run("powerprofilesctl", &["list".into()]).is_ok_and(|output| output.stdout.contains("performance:"))
+}
+
 /// Launch aids that can start a program on this PC right now: each one starts `true` first.
 /// One that can't would take the game down with it, so it's left out. `powerprofilesctl
 /// launch` quits without starting anything on a CPU with no "performance" profile (older
@@ -552,7 +558,7 @@ mod tests {
                 "-p",
                 "performance",
                 "-r",
-                "Last1 Panel : jeu en cours",
+                "Last1 Panel : jeu en cours",
                 "--"
             ]
         );
@@ -591,7 +597,7 @@ mod tests {
         // Proton: DXVK limiter, not MangoHud
         assert_eq!(
             plan.wrappers[..7],
-            ["powerprofilesctl", "launch", "-p", "performance", "-r", "Last1 Panel : jeu en cours", "--"]
+            ["powerprofilesctl", "launch", "-p", "performance", "-r", "Last1 Panel : jeu en cours", "--"]
         );
         assert_eq!(plan.wrappers[7..], ["dlss-swapper"]);
         assert!(get(&vars, "MANGOHUD_CONFIG").is_none());

@@ -149,6 +149,19 @@ impl Gpu {
         !self.integrated
     }
 
+    /// Laptop version of a card, soldered in. pci.ids says it in the name (`GeForce RTX 4060
+    /// Max-Q / Mobile`).
+    pub fn made_for_laptops(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| ["Mobile", "Max-Q", "Laptop"].iter().any(|word| name.contains(word)))
+    }
+
+    /// NVIDIA card of a laptop: the laptop shares the power between it and the CPU (Dynamic
+    /// Boost), and the driver has refused any other limit since 530. `laptop`: the PC is one,
+    /// for a card pci.ids doesn't know yet.
+    pub fn power_set_by_laptop(&self, laptop: bool) -> bool {
+        self.vendor == Vendor::Nvidia && (self.made_for_laptops() || (laptop && self.name.is_none()))
+    }
+
     /// Screens plugged into it.
     pub fn screens(&self) -> usize {
         self.connectors.iter().filter(|c| c.connected).count()
@@ -174,6 +187,12 @@ pub fn choose_games(gpus: &mut [Gpu]) {
     if let Some(best) = (0..gpus.len()).max_by_key(|&i| rank(&gpus[i])) {
         gpus[best].games = true;
     }
+}
+
+/// The PC is a laptop, from its chassis type (SMBIOS).
+pub fn laptop(sys: &Path) -> bool {
+    read_trimmed(&sys.join("class/dmi/id/chassis_type"))
+        .is_some_and(|chassis| ["8", "9", "10", "14", "31", "32"].contains(&chassis.as_str()))
 }
 
 /// The games gpu.

@@ -33,6 +33,7 @@ export function installMockBackend(): void {
   const params = new URLSearchParams(window.location.search);
   const plasma = params.get("bureau") === "plasma";
   const amd = params.get("carte") === "amd";
+  const laptop = params.get("carte") === "portable";
   let lactRunning = !["arrete", "absent"].includes(params.get("lact") ?? "");
   const steamRunning = params.get("steam") === "ouvert";
   const page = params.get("page");
@@ -267,6 +268,7 @@ export function installMockBackend(): void {
     gpu_stats: () => stats(),
     gpu_tuning: () => ({
       tuning,
+      powerByLaptop: laptop,
       gpuOffset: amd ? null : { current: tuning.gpuOffset ?? 0, min: -1000, max: 1000 },
       memOffset: amd ? null : { current: tuning.memOffset ?? 0, min: -2000, max: 3000 },
       stats: stats(),
@@ -465,11 +467,17 @@ export function installMockBackend(): void {
       const fixes = args.fixes as string[];
       if (fixes.includes("restart")) {
         window.location.reload();
-        return [];
+        return { notices: [], failed: [] };
       }
-      for (const fix of fixes) perfFixed.add(fix);
-      if (fixes.includes("low-latency")) lowLatencyForced = false;
-      return fixes.includes("shader-cache") ? ["Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage)."] : [];
+      // ?fail=ntsync,zram: these ones don't work
+      const refused = (params.get("fail") ?? "").split(",");
+      const done = fixes.filter((fix) => !refused.includes(fix));
+      for (const fix of done) perfFixed.add(fix);
+      if (done.includes("low-latency")) lowLatencyForced = false;
+      return {
+        notices: done.includes("shader-cache") ? ["Cache des shaders agrandi : il vaudra après une déconnexion-reconnexion (ou un redémarrage)."] : [],
+        failed: fixes.filter((fix) => refused.includes(fix)).map((fix) => ({ fix, reason: "Une autre installation de paquets n'a pas fini. Réessayez dans quelques minutes." })),
+      };
     },
     link_game_color: async (args) => {
       await wait(200);

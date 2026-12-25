@@ -2,7 +2,7 @@
      fixable item ("Fix everything" asks for the password once). -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
-  import type { PerfCheck, PerfFix, PerfReport } from "$lib/api/types";
+  import type { PerfCheck, PerfFix, PerfFixed, PerfNotFixed, PerfReport } from "$lib/api/types";
   import SectionHeader from "$lib/components/layout/SectionHeader.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
   import FpsChart from "$lib/components/FpsChart.svelte";
@@ -20,6 +20,9 @@
   const fixing = $derived(perfFix.kinds);
   let error = $state<string | null>(null);
   let notices = $state<string[]>([]);
+  /** The last click: what's set, and what isn't, with why. */
+  let done = $state<PerfFix[]>([]);
+  let failed = $state<PerfNotFixed[]>([]);
   let copied = $state(false);
   /** Sessions as a table, or one session as a chart. */
   let view = $state<"table" | "chart">("table");
@@ -51,21 +54,26 @@
     if (perfFix.running) follow(perfFix.kinds, perfFix.running);
   });
 
-  async function follow(kinds: PerfFix[], running: Promise<string[]>) {
+  async function follow(kinds: PerfFix[], running: Promise<PerfFixed>) {
     error = null;
     notices = [];
+    done = [];
+    failed = [];
     try {
-      notices = await running;
+      const result = await running;
       await load();
       // read again afterwards so a fix that didn't stick says so, never silent
-      const stuck = kinds.filter((kind) => kind !== "restart" && report?.checks.some((c) => c.fix === kind));
-      if (stuck.length > 0) {
-        notices = [];
-        error = t(
-          `Pas pris effet : ${stuck.map(fixLabel).join(", ")}. Le rapport de ce PC (« Copier le rapport ») dit pourquoi.`,
-          `Did not take effect: ${stuck.map(fixLabel).join(", ")}. This PC's report (“Copy the report”) says why.`,
-        );
-      }
+      const stuck = kinds.filter(
+        (kind) =>
+          kind !== "restart" && !result.failed.some((f) => f.fix === kind) && report?.checks.some((c) => c.fix === kind),
+      );
+      const reason = t(
+        "Pas pris effet. Le rapport de ce PC (« Copier le rapport ») dit pourquoi.",
+        "Did not take effect. This PC's report (“Copy the report”) says why.",
+      );
+      failed = [...result.failed, ...stuck.map((fix) => ({ fix, reason }))];
+      done = kinds.filter((kind) => !failed.some((f) => f.fix === kind));
+      if (stuck.length === 0) notices = result.notices;
     } catch (e) {
       error = errorMessage(e);
     }
@@ -82,8 +90,11 @@
    * report line, it's frozen at read time. */
   const checks = $derived(report?.checks.filter((c) => c.id !== "shader-precache") ?? []);
   const toFix = $derived(checks.filter((c) => c.level === "problem" || c.level === "warning").length);
-  /** Everything fixable in one click (restart stays separate). */
-  const fixable = $derived(report?.checks.flatMap((c) => (c.fix && c.fix !== "restart" ? [c.fix] : [])) ?? []);
+  /** Everything fixable in one click (restart stays separate), once each: two checks can
+   * offer the same fix. */
+  const fixable = $derived([
+    ...new Set(report?.checks.flatMap((c) => (c.fix && c.fix !== "restart" ? [c.fix] : [])) ?? []),
+  ]);
   let confirmRestart = $state(false);
   // full update: say what it touches first (packages, desktop, kernel, driver)
   let confirmUpdate = $state<string | null>(null);
@@ -148,10 +159,23 @@
 </SectionHeader>
 
 {#if error}<Callout kind="danger">{error}</Callout>{/if}
+{#if failed.length > 0}
+  <Callout
+    kind="danger"
+    title={done.length > 0 ? t("Tout n'est pas réglé", "Not everything is set") : t("Pas réglé", "Not set")}
+  >
+    <ul class="failed">
+      {#each failed as { fix, reason } (fix)}<li><strong>{fixLabel(fix)}</strong> {reason}</li>{/each}
+    </ul>
+  </Callout>
+{/if}
+{#if done.length > 0 && done.length + failed.length > 1}
+  <Callout kind="success">{t(`Réglé : ${done.map(fixLabel).join(", ")}.`, `Set: ${done.map(fixLabel).join(", ")}.`)}</Callout>
+{/if}
 {#each notices as notice (notice)}<Callout kind="info">{notice}</Callout>{/each}
 
 {#if report}
-  {#if toFix === 0}
+  {#if toFix === 0 && fixable.length === 0}
     <Callout kind="success">{t("Rien ne freine les jeux sur ce PC.", "Nothing holds games back on this PC.")}</Callout>
   {/if}
   <div class="layout">
@@ -314,6 +338,20 @@
   .read-at {
     align-self: center;
     font-size: var(--text-sm);
+  }
+
+  .failed {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    /* reasons can be copied */
+    user-select: text;
+  }
+
+  .failed strong {
+    color: var(--color-heading);
   }
 
   .layout {

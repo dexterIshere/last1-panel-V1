@@ -28,6 +28,7 @@
   let saved = $state<string>("");
   let gpuRange = $state<OffsetRange | null>(null);
   let memRange = $state<OffsetRange | null>(null);
+  let powerByLaptop = $state(false);
   let unavailable = $state<string | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
@@ -66,6 +67,7 @@
     stats = info.stats;
     gpuRange = info.gpuOffset;
     memRange = info.memOffset;
+    powerByLaptop = info.powerByLaptop;
     fanMode = info.tuning.fans.mode;
     if (info.tuning.fans.mode === "fixed") fanFixed = info.tuning.fans.percent;
     if (info.tuning.fans.mode === "curve" && info.tuning.fans.points.length >= 2) fanCurve = info.tuning.fans.points;
@@ -227,7 +229,14 @@
 
   <section class="panel card">
     <h2>{t("Limite de puissance", "Power limit")}</h2>
-    {#if stats?.powerCapMin != null && stats?.powerCapMax != null}
+    {#if powerByLaptop}
+      <p class="muted">
+        {t(
+          "Le portable règle lui-même la puissance de cette carte, selon ce dont le processeur a besoin.",
+          "The laptop sets this card's power itself, depending on what the CPU needs.",
+        )}
+      </p>
+    {:else if stats?.powerCapMin != null && stats?.powerCapMax != null}
       <Slider
         label={t("Limite", "Limit")}
         value={tuning.powerCap ?? stats.powerCapDefault ?? stats.powerCapMax}

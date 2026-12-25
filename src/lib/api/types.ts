@@ -170,6 +170,8 @@ export interface Tuning {
 
 export interface GpuTuning {
   tuning: Tuning;
+  /** The laptop sets this card's power itself, no limit to choose. */
+  powerByLaptop: boolean;
   gpuOffset: OffsetRange | null;
   memOffset: OffsetRange | null;
   stats: GpuStats;
@@ -227,6 +229,19 @@ export type PerfFix =
   | "gpu-power-max"
   | "razer-cooling"
   | "game-textures";
+
+/** What a click on a fix did, or on "Fix everything" (performance_fix). */
+export interface PerfFixed {
+  /** What changed that can't be seen yet, or is left for the player to do (log back in...). */
+  notices: string[];
+  /** Fixes that didn't work, and why. The others did. */
+  failed: PerfNotFixed[];
+}
+
+export interface PerfNotFixed {
+  fix: PerfFix;
+  reason: string;
+}
 
 export interface PerfCheck {
   id: string;
