@@ -115,14 +115,35 @@ impl Pointer<'_> {
 
     /// Applies the settings to every mouse and saves them.
     pub fn apply(&self, settings: &MouseSettings) -> CoreResult<()> {
+        self.set(settings, true, |_| true)
+    }
+
+    /// Settings made earlier, back on the mice that need them. `playing`: right
+    /// now only, Hyprland reloads the whole desktop when their file changes.
+    pub fn reapply(&self, settings: &MouseSettings, playing: bool) -> CoreResult<()> {
+        // KWin remembers each mouse: only one it never set takes our settings,
+        // or a speed picked in Plasma since would be lost
+        self.set(settings, !playing, |mouse| {
+            let same = |property: &str, default: &str| {
+                self.kwin_property(&mouse.id, property)
+                    .zip(self.kwin_property(&mouse.id, default))
+                    .is_none_or(|(value, default)| value == default)
+            };
+            self.desktop != Desktop::Plasma
+                || same("pointerAccelerationProfileFlat", "defaultPointerAccelerationProfileFlat")
+                    && same("pointerAcceleration", "defaultPointerAcceleration")
+        })
+    }
+
+    fn set(&self, settings: &MouseSettings, save: bool, wanted: impl Fn(&Mouse) -> bool) -> CoreResult<()> {
         let (Some(acceleration), Some(speed)) = (settings.acceleration, settings.speed) else { return Ok(()) };
         let speed = speed.clamp(-1.0, 1.0);
         let mice = self.mice()?;
 
         match self.desktop {
-            Desktop::Hyprland => self.hyprland_apply(&mice, acceleration, speed),
+            Desktop::Hyprland => self.hyprland_apply(&mice, acceleration, speed, save),
             Desktop::Plasma => {
-                for mouse in &mice {
+                for mouse in mice.iter().filter(|mouse| wanted(mouse)) {
                     self.kwin_set(
                         &mouse.id,
                         "pointerAccelerationProfileFlat",
@@ -159,48 +180,53 @@ impl Pointer<'_> {
         self.hypr_dir.join("last1-panel-mouse.conf")
     }
 
-    fn hyprland_apply(&self, mice: &[Mouse], acceleration: bool, speed: f64) -> CoreResult<()> {
+    /// Right now for the mice plugged in, and in our file if we `save`.
+    fn hyprland_apply(&self, mice: &[Mouse], acceleration: bool, speed: f64, save: bool) -> CoreResult<()> {
         let profile = if acceleration { "adaptive" } else { "flat" };
         let speed = format!("{speed:.3}");
 
         // Hyprland 0.57+ uses a Lua config (display/hypr_lua.rs)
         if hypr_lua::uses_lua(&self.hypr_dir) {
-            let devices: Vec<String> = mice
-                .iter()
-                .map(|mouse| {
-                    format!(
-                        "hl.device({{ name = {}, accel_profile = {}, sensitivity = {speed} }})",
-                        hypr_lua::string(&mouse.id),
-                        hypr_lua::string(profile)
-                    )
-                })
-                .collect();
-            let text = format!(
-                "-- Souris réglées avec Last1 Panel (accélération, sensibilité).\n-- Last1 Panel réécrit ce fichier à chaque réglage de sa page Souris.\n{}\n",
-                devices.join("\n")
-            );
-            player_file::write(&self.hypr_dir.join("last1-panel-mouse.lua"), &text)?;
-            hypr_lua::ensure_required(&self.hypr_dir, "last1-panel-mouse.lua")?;
-            for device in devices {
+            let device = |name: &String| {
+                format!(
+                    "hl.device({{ name = {name}, accel_profile = {}, sensitivity = {speed} }})",
+                    hypr_lua::string(profile)
+                )
+            };
+            let plugged: Vec<String> = mice.iter().map(|mouse| hypr_lua::string(&mouse.id)).collect();
+            let file = self.hypr_dir.join("last1-panel-mouse.lua");
+            if save {
+                let known =
+                    known_mice(&player_file::read(&file)?, "hl.device({ name = ", ", accel_profile = ", &plugged);
+                let text = format!(
+                    "-- Souris réglées avec Last1 Panel (accélération, sensibilité).\n-- Last1 Panel réécrit ce fichier à chaque réglage de sa page Souris.\n{}\n",
+                    known.iter().map(device).collect::<Vec<_>>().join("\n")
+                );
+                player_file::write(&file, &text)?;
+                hypr_lua::ensure_required(&self.hypr_dir, "last1-panel-mouse.lua")?;
+            }
+            for device in plugged.iter().map(device) {
                 self.exec.run_ok("hyprctl", &["eval".into(), device])?;
             }
             return Ok(());
         }
 
         // saved: one block per mouse, read every time the desktop starts
-        let mut text = String::from(
-            "# Souris réglées avec Last1 Panel (accélération, sensibilité).\n# Last1 Panel réécrit ce fichier à chaque réglage de sa page Souris.\n",
-        );
-        for mouse in mice {
-            text.push_str(&format!(
-                "\ndevice {{\n    name = {}\n    accel_profile = {profile}\n    sensitivity = {speed}\n}}\n",
-                mouse.id
-            ));
+        if save {
+            let mut text = String::from(
+                "# Souris réglées avec Last1 Panel (accélération, sensibilité).\n# Last1 Panel réécrit ce fichier à chaque réglage de sa page Souris.\n",
+            );
+            let plugged: Vec<String> = mice.iter().map(|mouse| mouse.id.clone()).collect();
+            for name in known_mice(&player_file::read(&self.hyprland_conf())?, "    name = ", "", &plugged) {
+                text.push_str(&format!(
+                    "\ndevice {{\n    name = {name}\n    accel_profile = {profile}\n    sensitivity = {speed}\n}}\n"
+                ));
+            }
+            player_file::write(&self.hyprland_conf(), &text)?;
+            ensure_sourced(&self.hypr_dir.join("hyprland.conf"), "~/.config/hypr/last1-panel-mouse.conf")?;
         }
-        player_file::write(&self.hyprland_conf(), &text)?;
-        ensure_sourced(&self.hypr_dir.join("hyprland.conf"), "~/.config/hypr/last1-panel-mouse.conf")?;
 
-        // and right now, no desktop reload
+        // and right now
         for mouse in mice {
             for (key, value) in [("accel_profile", profile), ("sensitivity", speed.as_str())] {
                 self.exec
@@ -257,6 +283,22 @@ impl Pointer<'_> {
             })
             .collect())
     }
+}
+
+/// Mice already in our file (between `start` and `end` on their line), then the
+/// new ones: unplugging one changes nothing, and Hyprland reloads the whole
+/// desktop when the file does.
+fn known_mice(text: &str, start: &str, end: &str, plugged: &[String]) -> Vec<String> {
+    let name = |line: &str| {
+        let rest = line.strip_prefix(start)?;
+        let name = if end.is_empty() { rest } else { rest.split_once(end)?.0 };
+        (!name.trim().is_empty()).then(|| name.trim().to_string())
+    };
+    let mut known: Vec<String> = text.lines().filter_map(name).collect();
+    known.extend(plugged.iter().cloned());
+    let mut seen = std::collections::BTreeSet::new();
+    known.retain(|name| seen.insert(name.clone()));
+    known
 }
 
 /// Adds `source = <file>` to hyprland.conf if it's not there yet. Never creates
@@ -360,6 +402,86 @@ mod tests {
         );
         assert!(!dir.path().join("last1-panel-mouse.conf").exists());
         assert!(exec.calls().contains(&("hyprctl".into(), vec!["eval".into(), device.into()])));
+    }
+
+    /// Hyprland reloads the whole desktop when these files are written, even
+    /// with the same text: a stutter in a game each time Steam makes a gamepad.
+    #[test]
+    fn nothing_is_written_when_nothing_changes() {
+        for lua in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (main, mouse) = if lua {
+                ("hyprland.lua", "last1-panel-mouse.lua")
+            } else {
+                ("hyprland.conf", "last1-panel-mouse.conf")
+            };
+            fs::write(dir.path().join(main), "-- mine\n").unwrap();
+            // each write is a new file (player_file::write)
+            let files = || {
+                use std::os::unix::fs::MetadataExt;
+                [main, mouse].map(|name| fs::metadata(dir.path().join(name)).map(|meta| meta.ino()).ok())
+            };
+            let devices = |names: &[&str]| {
+                let mice: Vec<String> = names.iter().map(|name| format!(r#"{{"name":"{name}"}}"#)).collect();
+                FakeExec::new().on_args(
+                    "hyprctl",
+                    &["devices", "-j"],
+                    ok(&format!(r#"{{"mice":[{}]}}"#, mice.join(","))),
+                )
+            };
+            let settings = MouseSettings { acceleration: Some(false), speed: Some(0.1) };
+            let reapply = |names: &[&str], playing| {
+                let exec = devices(names);
+                let pointer = Pointer { exec: &exec, desktop: Desktop::Hyprland, hypr_dir: dir.path().into() };
+                pointer.reapply(&settings, playing).unwrap();
+                exec.calls().iter().filter(|(_, args)| args[0] == "eval" || args[0] == "keyword").count()
+            };
+
+            // in a game: right now, without a file
+            let before = files();
+            assert!(reapply(&["g-pro", "deathadder"], true) >= 2);
+            assert_eq!(files(), before);
+            // out of it: kept
+            reapply(&["g-pro", "deathadder"], false);
+            let kept = files();
+            assert!(kept != before && kept[1].is_some());
+            // again, one of them unplugged, then back in another order
+            reapply(&["g-pro", "deathadder"], false);
+            reapply(&["g-pro"], false);
+            reapply(&["deathadder", "g-pro"], false);
+            assert_eq!(files(), kept, "{mouse}");
+            // never seen: added to the others
+            reapply(&["mx-master"], false);
+            let text = fs::read_to_string(dir.path().join(mouse)).unwrap();
+            assert!(["g-pro", "deathadder", "mx-master"].iter().all(|name| text.matches(name).count() == 1), "{text}");
+        }
+    }
+
+    #[test]
+    fn kwin_mouse_set_in_plasma_stays() {
+        let calls = |flat: &str, speed: &str| {
+            let get = |property: &'static str| {
+                let (path, interface) = match property {
+                    "devicesSysNames" => ("/org/kde/KWin/InputDevice", "org.kde.KWin.InputDeviceManager"),
+                    _ => ("/org/kde/KWin/InputDevice/event5", "org.kde.KWin.InputDevice"),
+                };
+                ["--user", "--json=short", "get-property", "org.kde.KWin", path, interface, property]
+            };
+            let exec = FakeExec::new()
+                .on_args("busctl", &get("devicesSysNames"), ok(r#"{"data":["event5"]}"#))
+                .on_args("busctl", &get("name"), ok(r#"{"data":"Razer DeathAdder V3"}"#))
+                .on_args("busctl", &get("pointer"), ok(r#"{"data":true}"#))
+                .on_args("busctl", &get("touchpad"), ok(r#"{"data":false}"#))
+                .on_args("busctl", &get("pointerAccelerationProfileFlat"), ok(&format!(r#"{{"data":{flat}}}"#)))
+                .on_args("busctl", &get("defaultPointerAccelerationProfileFlat"), ok(r#"{"data":false}"#))
+                .on_args("busctl", &get("pointerAcceleration"), ok(&format!(r#"{{"data":{speed}}}"#)))
+                .on_args("busctl", &get("defaultPointerAcceleration"), ok(r#"{"data":0.0}"#));
+            let pointer = Pointer { exec: &exec, desktop: Desktop::Plasma, hypr_dir: PathBuf::new() };
+            pointer.reapply(&MouseSettings { acceleration: Some(false), speed: Some(0.1) }, false).unwrap();
+            exec.calls().iter().filter(|(_, args)| args[1] == "set-property").count()
+        };
+        assert_eq!(calls("false", "0.0"), 2, "a new mouse takes our settings");
+        assert_eq!(calls("true", "0.5"), 0, "speed picked in Plasma since");
     }
 
     #[test]

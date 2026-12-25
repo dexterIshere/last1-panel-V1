@@ -163,13 +163,10 @@ impl Panel {
         self.update(|settings| settings.mouse = mouse)
     }
 
-    /// Reapply the saved pointer settings (a mouse just got plugged in).
-    pub fn reapply_pointer(&self) -> CoreResult<()> {
-        let mouse = self.settings().mouse;
-        if mouse.acceleration.is_none() {
-            return Ok(());
-        }
-        self.pointer().apply(&mouse)
+    /// Reapply the saved pointer settings (login, a mouse just got plugged in).
+    /// `playing`: right now only, saving them would reload the desktop.
+    pub fn reapply_pointer(&self, playing: bool) -> CoreResult<()> {
+        self.pointer().reapply(&self.settings().mouse, playing)
     }
 
     /// Writes DPI steps, active step and polling rate to mouse `id`.
@@ -735,17 +732,17 @@ impl Panel {
         Ok(())
     }
 
-    /// At login: reapply vibrance (lost on reboot), put ICC profiles back if they
-    /// vanished (monitors.conf rewritten by nwg-displays...).
-    pub fn apply_saved(&self) -> Vec<String> {
+    /// At login and when a screen comes: reapply vibrance (lost on reboot), put
+    /// ICC profiles back if they vanished (monitors.conf rewritten by
+    /// nwg-displays...). `playing`: only what doesn't reload or redraw anything,
+    /// call it again once the game is over.
+    pub fn apply_saved(&self, playing: bool) -> Vec<String> {
         let mut problems = Vec::new();
         let settings = self.settings();
 
         // mouse pointer (KWin keeps it, Hyprland too through its file, this is
         // for a mouse plugged in since)
-        if settings.mouse.acceleration.is_some()
-            && let Err(error) = self.pointer().apply(&settings.mouse)
-        {
+        if let Err(error) = self.reapply_pointer(playing) {
             problems.push(error.to_string());
         }
 
@@ -762,7 +759,7 @@ impl Panel {
             }
         }
 
-        if let Some(display) = &self.display {
+        if let Some(display) = self.display.as_ref().filter(|_| !playing) {
             let connected: Vec<String> = display.outputs().unwrap_or_default().into_iter().map(|o| o.name).collect();
             for (name, saved) in &settings.outputs {
                 if saved.color.is_neutral() || !connected.contains(name) {
@@ -1010,7 +1007,7 @@ mod tests {
         panel.set_color("DP-1", &adjust).unwrap();
         // another tool removed the profile
         panel.display().unwrap().set_profile("DP-1", &ProfileState::default()).unwrap();
-        assert!(panel.apply_saved().is_empty());
+        assert!(panel.apply_saved(false).is_empty());
         assert!(panel.display().unwrap().profile("DP-1").unwrap().icc.is_some_and(|p| panel.is_ours(&p)));
     }
 

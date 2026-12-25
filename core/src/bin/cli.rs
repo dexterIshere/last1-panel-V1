@@ -566,14 +566,14 @@ fn apply(args: &[String]) -> ExitCode {
     {
         std::thread::sleep(Duration::from_secs(seconds.min(60)));
     }
-    if apply_until_ready(10) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if apply_until_ready(10, false) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Reapplies settings. A screen the desktop hasn't turned on yet (right after
 /// login, or on wake) gets retried every 3s.
-fn apply_until_ready(tries: u32) -> bool {
+fn apply_until_ready(tries: u32, playing: bool) -> bool {
     for attempt in 1..=tries {
-        let problems = Panel::session().apply_saved();
+        let problems = Panel::session().apply_saved(playing);
         if problems.is_empty() {
             return true;
         }
@@ -587,11 +587,47 @@ fn apply_until_ready(tries: u32) -> bool {
     false
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Plugged {
     Screen,
     Input,
 }
+
+/// The player's screens and mice, kept as they were set. Whatever writes a file
+/// or redraws the screen waits for the end of the game.
+#[derive(Default)]
+struct Kept {
+    /// Something to do again once out of the game.
+    waiting: bool,
+}
+
+impl Kept {
+    fn put_back(&mut self, what: Plugged, tries: u32) {
+        let playing = in_game();
+        if what == Plugged::Screen {
+            // pointer gets reapplied with the rest
+            apply_until_ready(tries, playing);
+        } else if let Err(error) = Panel::session().reapply_pointer(playing) {
+            eprintln!("last1-panel-cli watch: {error}");
+        }
+        self.waiting |= playing;
+    }
+
+    /// Every now and then: what waited for the end of the game.
+    fn catch_up(&mut self) {
+        if self.waiting && !in_game() {
+            self.waiting = false;
+            self.put_back(Plugged::Screen, 1);
+        }
+    }
+}
+
+fn in_game() -> bool {
+    last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some()
+}
+
+/// Between two looks at what waits (`Kept::catch_up`).
+const CATCH_UP: Duration = Duration::from_secs(15);
 
 /// Background service (last1-panel-apply.service). NVIDIA vibrance gets lost on
 /// reboot and when a screen is replugged, so it's reapplied at login and on
@@ -632,7 +668,8 @@ fn watch() -> ExitCode {
     std::thread::spawn(clips);
     let tray = last1_panel_core::tray::spawn();
     std::thread::sleep(Duration::from_secs(3));
-    apply_until_ready(20);
+    let mut kept = Kept::default();
+    kept.put_back(Plugged::Screen, 20);
 
     let child = Command::new("udevadm")
         .args(["monitor", "--kernel", "--subsystem-match=drm", "--subsystem-match=input"])
@@ -643,7 +680,8 @@ fn watch() -> ExitCode {
         eprintln!("last1-panel-cli watch: no udevadm, settings applied only once");
         // tray icon stays up
         loop {
-            std::thread::park();
+            std::thread::sleep(CATCH_UP);
+            kept.catch_up();
         }
     };
     let (events, received) = mpsc::channel();
@@ -663,18 +701,24 @@ fn watch() -> ExitCode {
             }
         }
     });
-    // one plug fires a bunch of events, wait until they settle
-    while let Ok(first) = received.recv() {
-        let mut screens = first == Plugged::Screen;
+    loop {
+        let mut plugged = match received.recv_timeout(CATCH_UP) {
+            Ok(first) => first,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kept.catch_up();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // one plug fires a bunch of events, wait until they settle
         while let Ok(event) = received.recv_timeout(Duration::from_secs(2)) {
-            screens |= event == Plugged::Screen;
+            if event == Plugged::Screen {
+                plugged = event;
+            }
         }
-        if screens {
-            // pointer gets reapplied with the rest
-            apply_until_ready(5);
+        kept.put_back(plugged, 5);
+        if plugged == Plugged::Screen {
             tray.screens_changed();
-        } else if let Err(error) = Panel::session().reapply_pointer() {
-            eprintln!("last1-panel-cli watch: {error}");
         }
     }
     let _ = child.kill();
@@ -842,7 +886,7 @@ fn clip_saved(args: &[String]) -> ExitCode {
 /// Waits for the current game to end, so background jobs hitting the disk or
 /// network never land mid-game.
 fn wait_for_no_game() {
-    while last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some() {
+    while in_game() {
         std::thread::sleep(Duration::from_secs(60));
     }
 }
