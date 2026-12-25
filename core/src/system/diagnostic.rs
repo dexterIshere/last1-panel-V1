@@ -1146,8 +1146,8 @@ pub fn run(src: &Sources) -> Report {
                     )
                 } else {
                     t(
-                        &format!("{driver} : le plus récent d'après les listes de paquets du PC (sans pacman-contrib, pas vérifié en ligne)."),
-                        &format!("{driver}: the newest according to the PC's package lists (without pacman-contrib, not checked online)."),
+                        &format!("{driver} : le plus récent d'après la dernière recherche de mises à jour du PC."),
+                        &format!("{driver}: the newest according to the PC's last update search."),
                     )
                 },
             ));
@@ -1158,14 +1158,14 @@ pub fn run(src: &Sources) -> Report {
                 fix: (!src.go_to_linux).then_some(Fix::SystemUpdate),
                 ..check(
                     "driver-update",
-                    Level::Warning,
+                    if src.go_to_linux { Level::Info } else { Level::Warning },
                     t("Pilote graphique pas à jour", "Graphics driver not up to date"),
                     if src.go_to_linux {
-                        // go-to-linux offers it itself (its Update bubble), no need to offer it
-                        // twice
+                        // go-to-linux installs drivers as soon as they're out (update.sh --auto),
+                        // the player has nothing to do
                         t(
-                            &format!("Une version plus récente est dans les dépôts ({}) : go-to-linux la propose dans sa bulle « Mettre à jour ».", driver_updates.join(", ")),
-                            &format!("A newer version is in the repositories ({}): go-to-linux offers it in its “Update” bubble.", driver_updates.join(", ")),
+                            &format!("Une version plus récente est sortie ({}) : go-to-linux l'installe tout seul, hors des jeux.", driver_updates.join(", ")),
+                            &format!("A newer version is out ({}): go-to-linux installs it by itself, outside games.", driver_updates.join(", ")),
                         )
                     } else {
                         {
@@ -1195,24 +1195,17 @@ pub fn run(src: &Sources) -> Report {
             && let Some(installed) = packages::installed_version(src.exec, "nvidia-utils")
             && installed != running
         {
-            // on go-to-linux, it offers the restart itself
+            // on go-to-linux, its bubble offers the restart
             checks.push(Check {
                 fix: (!src.go_to_linux).then_some(Fix::Restart),
                 ..check(
                     "driver-restart",
                     Level::Info,
                     t(&format!("Pilote NVIDIA {installed} installé"), &format!("NVIDIA driver {installed} installed")),
-                    if src.go_to_linux {
-                        t(
-                            &format!("Le PC utilise encore le {running} : il prendra le nouveau au redémarrage, que go-to-linux propose."),
-                            &format!("The PC still uses {running}: it will load the new one at the restart go-to-linux offers."),
-                        )
-                    } else {
-                        t(
-                            &format!("Le PC utilise encore le {running} : il prendra le nouveau au redémarrage."),
-                            &format!("The PC still uses {running}: it will load the new one when it restarts."),
-                        )
-                    },
+                    t(
+                        &format!("Le PC utilise encore le {running} : il prendra le nouveau à son prochain démarrage."),
+                        &format!("The PC still uses {running}: it will load the new one the next time it starts."),
+                    ),
                 )
             });
         }
@@ -1633,10 +1626,15 @@ pub fn run(src: &Sources) -> Report {
                     "It runs too hot and slows down: from the next game, Last1 Panel sets the Razer like Synapse on Windows (CPU Boost, fans at full speed) and checks it took it.",
                 ));
             }
-        } else if throttles > 0 {
+        } else if throttles > 0 && crate::system::gpu::laptop(src.sys) {
             remedies.push(t(
                 "Il chauffe trop et ralentit : surélevez l'arrière du portable et dégagez ses aérations.",
                 "It runs too hot and slows down: raise the back of the laptop and clear its vents.",
+            ));
+        } else if throttles > 0 {
+            remedies.push(t(
+                "Il chauffe trop et ralentit : enlevez la poussière du PC et de son ventilateur, et laissez de l'air autour.",
+                "It runs too hot and slows down: clear the dust from the PC and its fan, and leave some air around it.",
             ));
         }
 
@@ -2850,6 +2848,54 @@ mod tests {
         let battery = cpu(&profiles("balanced"), 0, true);
         assert_eq!(battery.0, None);
         assert!(battery.1.contains("chargeur branché") && !battery.1.contains("au ralenti"), "{}", battery.1);
+    }
+
+    /// The advice fits the PC: no "back of the laptop" on a desktop.
+    #[test]
+    fn heat_advice_tells_a_laptop_from_a_desktop() {
+        let pc = pc();
+        let settings = Settings::default();
+        let exec = profiles("performance");
+        let advice = |chassis: &str| {
+            write(pc.sys.join("class/dmi/id/chassis_type"), chassis);
+            let context = GameContext { samples: 30, cpu_thermal_throttles: 12, ..Default::default() };
+            let session = GameSession {
+                program: "PioneerGame.exe".into(),
+                minutes: 30.0,
+                limit: "cpu",
+                context: Some(context),
+                ..Default::default()
+            };
+            let src = Sources { sessions: vec![session], ..plain(&pc, &exec, &settings) };
+            run(&src).checks.into_iter().find(|c| c.id == "cpu-limited").unwrap().detail
+        };
+        assert!(advice("10").contains("l'arrière du portable"));
+        let desktop = advice("3");
+        assert!(desktop.contains("la poussière du PC") && !desktop.contains("portable"), "{desktop}");
+    }
+
+    /// go-to-linux installs drivers by itself: nothing to click, nothing to worry about.
+    #[test]
+    fn go_to_linux_installs_the_driver_by_itself() {
+        let pc = pc();
+        let settings = Settings::default();
+        let installed = crate::exec::Output { stdout: "nvidia-utils 600.10-1\n".into(), ..Default::default() };
+        let exec = profiles("performance").on_args("pacman", &["-Q", "nvidia-utils"], installed);
+        let gpus = [gpu("580.95.05")];
+        let src = Sources {
+            go_to_linux: true,
+            updates: vec!["nvidia-utils".into()],
+            gpus: &gpus,
+            ..plain(&pc, &exec, &settings)
+        };
+        let checks = run(&src).checks;
+        let find = |id: &str| checks.iter().find(|c| c.id == id).unwrap();
+        let update = find("driver-update");
+        assert_eq!((update.level, update.fix), (Level::Info, None));
+        assert!(update.detail.contains("go-to-linux l'installe tout seul"), "{}", update.detail);
+        let restart = find("driver-restart");
+        assert_eq!((restart.level, restart.fix), (Level::Info, None));
+        assert!(restart.detail.contains("à son prochain démarrage"), "{}", restart.detail);
     }
 
     /// The NVIDIA driver takes no power limit on a laptop, the button couldn't do anything.
