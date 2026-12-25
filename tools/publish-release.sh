@@ -100,7 +100,13 @@ for entry in "$@"; do
       code=$(put "$url&offset=$offset&total=$size" "$work/part" "$sum")
       case $code in
         201 | 202) offset=$((offset + $(stat -c %s "$work/part"))) ;;
-        409) offset=$(jq -r .received "$work/response") ;; # chunk already there (lost the reply), pick up from there
+        409)
+          # chunk already there (lost the reply): pick up from the size the site
+          # gives. Without it, it's a refusal: its error is shown below.
+          received=$(jq -r '.received | numbers' "$work/response" 2>/dev/null) || received=''
+          [[ $received =~ ^[0-9]+$ ]] || break
+          offset=$received
+          ;;
         *) break ;;
       esac
       echo "  $((offset * 100 / size)) %"
@@ -109,7 +115,10 @@ for entry in "$@"; do
 
   cat "$work/response"
   echo
-  [ "$code" = 201 ] || { echo "::error::$site rejected $name (HTTP $code)" >&2; exit 1; }
+  if [ "$code" != 201 ]; then
+    echo "::error::$site rejected $name (HTTP $code): $(jq -r '.error // empty' "$work/response" 2>/dev/null)" >&2
+    exit 1
+  fi
 done
 
 if ! curl --fail-with-body -sS --http1.1 --retry 6 --retry-delay 15 --retry-all-errors --max-time 900 -X POST \
