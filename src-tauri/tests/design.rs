@@ -202,7 +202,7 @@ fn title_font_is_ours_and_nothing_comes_from_a_third_party() {
 #[test]
 fn icon_is_shapes_in_token_colors() {
     let svg = read("src-tauri/icons/source/icon.svg");
-    assert!(svg.contains("viewBox=\"0 0 1024 1024\""), "square 1024 viewBox");
+    assert!(svg.contains("viewBox=\"0 0 16 16\""), "square 16-cell viewBox");
     for banned in ["<text", "<image", "<style", "<script", "href="] {
         assert!(!svg.contains(banned), "icon.svg: {banned} not allowed (shapes only)");
     }
