@@ -3,6 +3,7 @@
      choices, a list. Arrows move between the buttons. -->
 <script lang="ts" generics="T extends string | number | null">
   import Icon from "$lib/components/ui/Icon.svelte";
+  import Select from "$lib/components/ui/Select.svelte";
   import type { IconName } from "$lib/icons";
   import { arrows } from "$lib/util/arrows";
 
@@ -33,21 +34,10 @@
   } = $props();
 
   const current = $derived(options.findIndex((option) => option.value === value));
-
-  function pick(select: HTMLSelectElement) {
-    const chosen = options[select.selectedIndex];
-    // the list follows `value`: a choice refused by a warning goes back by itself
-    select.selectedIndex = current;
-    if (chosen && chosen.value !== value) onchoose(chosen.value);
-  }
 </script>
 
 {#if options.length > most}
-  <select aria-label={label} {disabled} onchange={(e) => pick(e.currentTarget)}>
-    {#each options as option, i (option.value)}
-      <option value={i} selected={i === current}>{option.label}{option.mark ? ` · ${option.mark}` : ""}</option>
-    {/each}
-  </select>
+  <Select {label} {disabled} {value} {onchoose} options={options.map((o) => ({ value: o.value, label: o.mark ? `${o.label} · ${o.mark}` : o.label }))} />
 {:else}
   <div class="choices" role="radiogroup" aria-label={label} use:arrows={"[role=radio]"}>
     {#each options as option, i (option.value)}
@@ -67,10 +57,6 @@
 {/if}
 
 <style>
-  select {
-    min-width: 11rem;
-  }
-
   .choices {
     display: flex;
     flex-wrap: wrap;

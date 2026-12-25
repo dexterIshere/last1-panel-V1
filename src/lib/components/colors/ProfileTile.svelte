@@ -68,6 +68,7 @@
     display: block;
     width: 100%;
     aspect-ratio: 2 / 1;
+    overflow: hidden;
   }
 
   .here {

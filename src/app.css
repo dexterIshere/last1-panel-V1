@@ -68,6 +68,9 @@
   --leading-tight: 1.1;
   --tracking-tight: -0.01em;
 
+  /* room the scrollbar takes next to the page (WebKitGTK never lays it on top) */
+  --scrollbar: 10px;
+
   /* spacing (multiples of 4px) */
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -383,8 +386,8 @@ button.tile:disabled {
 
 /* low-key scrollbars */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: var(--scrollbar);
+  height: var(--scrollbar);
 }
 
 ::-webkit-scrollbar-thumb {
@@ -398,7 +401,6 @@ button.tile:disabled {
 }
 
 /* inputs */
-select,
 input[type="number"],
 input[type="search"],
 input[type="text"] {
@@ -420,7 +422,15 @@ input[type="search"]::-webkit-search-cancel-button {
   display: none;
 }
 
-select:disabled,
+/* the arrows WebKitGTK puts in the box squeeze the number: the keyboard's do the same */
+input[type="number"] {
+  appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button {
+  display: none;
+}
+
 input:disabled {
   cursor: not-allowed;
   opacity: 0.5;
@@ -428,6 +438,8 @@ input:disabled {
 
 /* sliders: thin track drawn by Slider.svelte (white fill, flat), square white thumb */
 input[type="range"] {
+  /* inline, the text line under it would push the rail 2px off the thumb */
+  display: block;
   width: 100%;
   height: 2.5rem;
   margin: 0;

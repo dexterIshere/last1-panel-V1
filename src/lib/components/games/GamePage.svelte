@@ -6,6 +6,7 @@
   import GameColorWarning from "$lib/components/colors/GameColorWarning.svelte";
   import Choices from "$lib/components/ui/Choices.svelte";
   import Fold from "$lib/components/ui/Fold.svelte";
+  import Select from "$lib/components/ui/Select.svelte";
   import Icon from "$lib/components/ui/Icon.svelte";
   import Menu, { type MenuAction } from "$lib/components/ui/Menu.svelte";
   import Setting from "$lib/components/ui/Setting.svelte";
@@ -191,11 +192,14 @@
       >
         <div class="caps">
           <Choices label={t("Images par seconde", "Frame rate")} options={capButtons} value={capNow} onchoose={setCap} />
-          <select class:other={capOther} aria-label={t("Autre limite", "Another limit")} onchange={(e) => setCap(e.currentTarget.value)}>
-            <option value="" disabled selected={!capOther}>{t("Autre", "Other")}</option>
-            {#if game}<option value="0" selected={capNow === "0"}>{t("Sans limite", "No limit")}</option>{/if}
-            {#each FPS as fps (fps)}<option value={String(fps)} selected={capOther && capNow === String(fps)}>{fps}</option>{/each}
-          </select>
+          <Select
+            picked={capOther}
+            label={t("Autre limite", "Another limit")}
+            placeholder={capOther ? capNow : t("Autre", "Other")}
+            value={capOther ? capNow : null}
+            options={[...(game ? [{ value: "0", label: t("Sans limite", "No limit") }] : []), ...FPS.map((fps) => ({ value: String(fps), label: String(fps) }))]}
+            onchoose={(fps) => fps !== null && setCap(fps)}
+          />
         </div>
       </Setting>
 
@@ -520,8 +524,10 @@
     gap: var(--space-3);
   }
 
+  /* the words that get cut short in a line never widen the column */
   section {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.25rem;
     min-width: 0;
   }
@@ -532,27 +538,15 @@
 
   .settings {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-2);
   }
 
   .caps {
+    --list-width: 6.75rem;
     display: flex;
     flex-wrap: wrap;
     gap: 2px;
-  }
-
-  .caps select {
-    width: 6.75rem;
-    min-width: 0;
-    border-color: transparent;
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-
-  .caps select.other {
-    background: var(--color-heading);
-    color: var(--color-bg);
-    font-weight: 600;
   }
 
   /* already on a fill: the lines inside have none of their own */

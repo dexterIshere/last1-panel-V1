@@ -76,7 +76,8 @@
   main {
     flex: 1;
     min-width: 0;
-    overflow-y: auto;
+    /* always its room, or the page jumps sideways when it starts to scroll */
+    overflow-y: scroll;
   }
 
   /* same margins and width as the go-to-linux window (go-to-linux.qml, Page) */
@@ -87,6 +88,6 @@
     max-width: 75rem;
     min-height: 100%;
     margin: 0 auto;
-    padding: 2.5rem 2.5rem 1.5rem;
+    padding: 2.5rem calc(2.5rem - var(--scrollbar)) 1.5rem 2.5rem;
   }
 </style>

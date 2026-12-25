@@ -2,6 +2,7 @@
 <script lang="ts">
   import type { Game } from "$lib/api/types";
   import Dialog from "$lib/components/ui/Dialog.svelte";
+  import Select from "$lib/components/ui/Select.svelte";
   import { t } from "$lib/i18n.svelte";
 
   let { games, onsave, onclose }: { games: Game[]; onsave: (name: string, game: Game | null) => void; onclose: () => void } = $props();
@@ -25,13 +26,15 @@
       <input data-first type="text" maxlength="60" placeholder={game?.name ?? t("Soirée", "Evening")} bind:value={name} />
     </label>
     {#if games.length > 0}
-      <label>
+      <div class="for">
         {t("Pour", "For")}
-        <select bind:value={picked}>
-          <option value="">{t("L'écran", "The screen")}</option>
-          {#each games as game (game.appId)}<option value={String(game.appId)}>{game.name}</option>{/each}
-        </select>
-      </label>
+        <Select
+          label={t("Pour", "For")}
+          value={picked}
+          options={[{ value: "", label: t("L'écran", "The screen") }, ...games.map((g) => ({ value: String(g.appId), label: g.name }))]}
+          onchoose={(id) => (picked = id)}
+        />
+      </div>
     {/if}
   </form>
   {#snippet actions()}
@@ -46,7 +49,8 @@
     gap: var(--space-4);
   }
 
-  label {
+  label,
+  .for {
     display: grid;
     gap: var(--space-1);
     color: var(--color-heading);
