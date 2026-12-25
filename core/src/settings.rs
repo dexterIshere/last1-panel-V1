@@ -6,6 +6,7 @@
 
 use crate::color::curve::ColorAdjust;
 use crate::display::ProfileState;
+use crate::display::model::Output;
 use crate::error::CoreResult;
 use crate::games::profile::GameProfile;
 use crate::player_file;
@@ -165,13 +166,28 @@ impl Settings {
             .map(Some)
     }
 
-    /// Screen colors for games: the first tuned screen (gaming PCs usually have
-    /// one), neutral otherwise. Curves + vibrance.
-    pub fn screen_colors(&self) -> (ColorAdjust, f64) {
-        self.outputs
-            .values()
-            .find(|o| !o.color.is_neutral() || o.vibrance.is_some_and(|v| (v - 50.0).abs() > f64::EPSILON))
-            .map_or((ColorAdjust::default(), 50.0), |o| (o.color, o.vibrance.unwrap_or(50.0)))
+    /// Colors of the screen a game shows up on, curves + vibrance: the primary
+    /// one, else the first tuned one (gaming PCs usually have one). A screen
+    /// that's off or unplugged doesn't count, `screens` empty if unknown.
+    pub fn screen_colors(&self, screens: &[Output]) -> (ColorAdjust, f64) {
+        let neutral = (ColorAdjust::default(), 50.0);
+        let colors = |saved: &OutputSettings| (saved.color, saved.vibrance.unwrap_or(50.0));
+        let tuned =
+            |(color, vibrance): &(ColorAdjust, f64)| !color.is_neutral() || (vibrance - 50.0).abs() > f64::EPSILON;
+        if screens.is_empty() {
+            return self.outputs.values().map(colors).find(tuned).unwrap_or(neutral);
+        }
+
+        let shown = |screen: &Output| {
+            let (color, vibrance) = self.outputs.get(&screen.name).map_or(neutral, colors);
+            // curves wait while the screen is in HDR
+            (if screen.hdr == Some(true) { ColorAdjust::default() } else { color }, vibrance)
+        };
+        let on = screens.iter().filter(|screen| screen.enabled);
+        match on.clone().find(|screen| screen.primary) {
+            Some(primary) => shown(primary),
+            None => on.map(shown).find(tuned).unwrap_or(neutral),
+        }
     }
 
     pub fn path() -> PathBuf {
@@ -268,6 +284,32 @@ fn salvage(value: Value, reads: &dyn Fn(&Value) -> bool) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_undo_the_colors_of_the_screen_they_show_on() {
+        use crate::color::curve::Channel;
+        use crate::display::model::tests::output;
+        let gamma = |gamma| ColorAdjust::all(Channel { gamma, ..Default::default() });
+        let mut settings = Settings::default();
+        for (name, color) in [("DP-1", gamma(1.1)), ("DP-2", gamma(1.2))] {
+            settings.outputs.insert(name.into(), OutputSettings { color, vibrance: Some(60.0), ..Default::default() });
+        }
+        let screens = [output("DP-1", 0, 2560, 1440, 1.0), output("DP-2", 2560, 2560, 1440, 1.0)];
+        assert_eq!(settings.screen_colors(&screens), (gamma(1.1), 60.0));
+        assert_eq!(settings.screen_colors(&[]), (gamma(1.1), 60.0), "screens unknown");
+        // unplugged, off, or not the main one: its colors aren't on the game
+        assert_eq!(settings.screen_colors(&screens[1..]), (gamma(1.2), 60.0));
+        let with = |change: fn(&mut [Output])| {
+            let mut screens = screens.clone();
+            change(&mut screens);
+            settings.screen_colors(&screens)
+        };
+        assert_eq!(with(|screens| screens[0].enabled = false), (gamma(1.2), 60.0));
+        assert_eq!(with(|screens| screens[1].primary = true), (gamma(1.2), 60.0));
+        // HDR: the curves wait, vibrance doesn't
+        assert_eq!(with(|screens| screens[0].hdr = Some(true)), (ColorAdjust::default(), 60.0));
+        assert_eq!(settings.screen_colors(&[output("HDMI-A-1", 0, 1920, 1080, 1.0)]), (ColorAdjust::default(), 50.0));
+    }
 
     #[test]
     fn color_profiles_are_created_replaced_and_unlinked() {

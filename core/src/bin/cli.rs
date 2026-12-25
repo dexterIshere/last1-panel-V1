@@ -318,7 +318,7 @@ fn run(command: &[String]) -> ExitCode {
     // game color profile, only in its own window (vkBasalt). If that fails the
     // game just gets the screen's colors
     if let Some(color) = profile.color_profile.as_deref().and_then(|id| settings.color_profile(id)) {
-        match last1_panel_core::color::lut::game_environment(&settings, color) {
+        match last1_panel_core::color::lut::game_environment(&settings, &outputs, color) {
             Ok(vars) => plan.env.extend(vars),
             Err(error) => eprintln!("last1-panel-cli: color profile: {error}"),
         }

@@ -7,6 +7,7 @@
 //! exactly its profile and the desktop keeps its own.
 
 use crate::color::curve::{Channel, ColorAdjust};
+use crate::display::model::Output;
 use crate::error::CoreResult;
 use crate::settings::{ColorProfile, Settings};
 use std::fmt::Write;
@@ -92,7 +93,12 @@ pub fn cube(profile: &ColorAdjust, vibrance: f64, screen: &ColorAdjust, screen_v
 
 /// Env vars so the game shows `profile`. The LUT and vkBasalt config go to
 /// ~/.cache/last1-panel/color. Nothing if the Vulkan layer isn't installed.
-pub fn game_environment(settings: &Settings, profile: &ColorProfile) -> CoreResult<Vec<(String, String)>> {
+/// `screens`: those of the desktop, empty if unknown.
+pub fn game_environment(
+    settings: &Settings,
+    screens: &[Output],
+    profile: &ColorProfile,
+) -> CoreResult<Vec<(String, String)>> {
     if !crate::paths::color_layer_installed() {
         return Ok(Vec::new());
     }
@@ -104,7 +110,7 @@ pub fn game_environment(settings: &Settings, profile: &ColorProfile) -> CoreResu
     let lut = dir.join(format!("{name}.cube"));
     let config = dir.join(format!("{name}.conf"));
 
-    let (screen, screen_vibrance) = settings.screen_colors();
+    let (screen, screen_vibrance) = settings.screen_colors(screens);
     write_atomic(&lut, &cube(&profile.color, profile.vibrance, &screen, screen_vibrance))?;
     write_atomic(
         &config,
