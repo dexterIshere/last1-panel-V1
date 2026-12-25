@@ -4,6 +4,7 @@
 <script lang="ts">
   import type { IconName } from "$lib/icons";
   import Icon from "$lib/components/ui/Icon.svelte";
+  import { t } from "$lib/i18n.svelte";
   import type { Snippet } from "svelte";
   import { onMount } from "svelte";
 
@@ -11,7 +12,7 @@
     title,
     icon,
     kind = "plain",
-    wide = false,
+    size = "normal",
     children,
     actions,
     onclose,
@@ -19,7 +20,7 @@
     title: string;
     icon?: IconName;
     kind?: "plain" | "alert" | "warning";
-    wide?: boolean;
+    size?: "normal" | "wide" | "large";
     children?: Snippet;
     actions?: Snippet;
     onclose: () => void;
@@ -52,10 +53,13 @@
     if (kind === "plain" && e.target === dialog) onclose();
   }}
 >
-  <div class="box" class:box--wide={wide}>
+  <div class="box box--{size}">
     <h2 id="{id}-title" class:warn={kind === "warning"}>
       {#if icon}<Icon name={icon} size={28} />{/if}{title}
     </h2>
+    {#if !actions}
+      <button class="icon-btn close" aria-label={t("Fermer", "Close")} onclick={onclose}><Icon name="croix" size={18} /></button>
+    {/if}
     {#if children}<div id="{id}-body" class="body">{@render children()}</div>{/if}
     {#if actions}<div class="actions">{@render actions()}</div>{/if}
   </div>
@@ -92,6 +96,7 @@
   }
 
   .box {
+    position: relative;
     display: grid;
     gap: var(--space-4);
     width: min(30rem, 100%);
@@ -101,6 +106,16 @@
 
   .box--wide {
     width: min(36rem, 100%);
+  }
+
+  .box--large {
+    width: min(46rem, 100%);
+  }
+
+  .close {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
   }
 
   h2 {

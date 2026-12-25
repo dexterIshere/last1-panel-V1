@@ -161,8 +161,12 @@ export function installMockBackend(): void {
       { name: "ARC Raiders 2026-10-21 21-30-05", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 21-30-05.mp4", size: 48_200_000, modified: 1792617005 },
       { name: "ARC Raiders 2026-10-21 20-58-41", path: "/home/joueur/Vidéos/Last1 Panel/ARC Raiders 2026-10-21 20-58-41.mp4", size: 51_700_000, modified: 1792615121 },
       { name: "DayZ 2026-10-20 23-12-09", path: "/home/joueur/Vidéos/Last1 Panel/DayZ 2026-10-20 23-12-09.mp4", size: 412_000_000, modified: 1792537929 },
+      { name: "Cyberpunk 2077 2026-10-18 22-47-30", path: "/home/joueur/Vidéos/Last1 Panel/Cyberpunk 2077 2026-10-18 22-47-30.mp4", size: 1_320_000_000, modified: 1792363650 },
+      { name: "2026-10-18 21-04-11", path: "/home/joueur/Vidéos/Last1 Panel/2026-10-18 21-04-11.mp4", size: 39_000_000, modified: 1792357451 },
     ],
   };
+  // ?clips=vide: on, no video yet
+  if (params.get("clips") === "vide") clipsState.clips = [];
   // ?shaders=1: Steam compiles Cyberpunk 2077 shaders (90 s)
   const shadersStart = Date.now();
   let colorProfiles: ColorProfile[] = [
@@ -497,6 +501,11 @@ export function installMockBackend(): void {
         { program: "Cyberpunk2077.exe", started: "2026-10-17 20:12", minutes: 75, fpsAverage: 96, fpsOnePercentLow: 71, cpuLoad: 38, gpuLoad: 98, gpuClock: 2745, limit: "gpu", details: [], timeline: [] },
       ];
       const text = ["Last1 Panel — diagnostic des performances", "", ...facts.map(([n, v]) => `${n} : ${v}`), "", ...checks.map((c) => `[${c.level}] ${c.title} — ${c.detail}`)].join("\n");
+      // ?parties=nommees: a core that says which Steam game a program belongs to
+      if (params.get("parties") === "nommees") {
+        Object.assign(sessions[0], { game: { appId: 1808500, name: "ARC Raiders" } });
+        Object.assign(sessions[1], { game: { appId: 1091500, name: "Cyberpunk 2077" } });
+      }
       return { checks, facts, sessions, text, goToLinux: !params.get("arch") };
     },
     performance_fix: async (args) => {

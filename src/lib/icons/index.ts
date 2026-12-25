@@ -5,7 +5,7 @@
 const files = import.meta.glob<string>("./*.svg", { query: "?raw", import: "default", eager: true });
 
 export type IconName =
-  | "alimentation" | "attention" | "cadenas" | "carte" | "chevron" | "clips" | "coche"
+  | "alimentation" | "attention" | "bureau" | "cadenas" | "carte" | "chevron" | "clips" | "coche"
   | "compteur" | "copier" | "couleurs" | "croix" | "dossier" | "ecran" | "erreur"
   | "eteindre" | "fleche" | "fluide" | "frequence" | "hdr" | "horloge" | "info" | "jeux"
   | "latence" | "lecture" | "loupe" | "maj" | "memoire" | "menu" | "ouvrir"

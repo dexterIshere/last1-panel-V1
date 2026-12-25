@@ -1,18 +1,23 @@
-<!-- Performance: what's holding games back on this PC, and a button for each
-     fixable item ("Fix everything" asks for the password once). -->
+<!-- Performance: how the PC stands in a few words, one button that fixes everything
+     (the password is asked once), then one line per thing to fix. Explanations, what's
+     already fine and the report are folded. -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
-  import type { PerfCheck, PerfFix, PerfFixed, PerfNotFixed, PerfReport } from "$lib/api/types";
-  import SectionHeader from "$lib/components/layout/SectionHeader.svelte";
+  import type { GameSession, PerfFix, PerfFixed, PerfNotFixed, PerfReport } from "$lib/api/types";
+  import SessionTile from "$lib/components/perf/SessionTile.svelte";
+  import SessionDialog from "$lib/components/perf/SessionDialog.svelte";
+  import { checkWords, fixWords } from "$lib/components/perf/words";
   import Callout from "$lib/components/ui/Callout.svelte";
-  import FpsChart from "$lib/components/FpsChart.svelte";
-  import Segmented from "$lib/components/ui/Segmented.svelte";
-  import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
+  import Fold from "$lib/components/ui/Fold.svelte";
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import Scene from "$lib/components/ui/Scene.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
+  import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
+  import { locale, t } from "$lib/i18n.svelte";
+  import { app } from "$lib/state/app.svelte";
   import { perfFix } from "$lib/state/perfFix.svelte";
+  import { arrows } from "$lib/util/arrows";
   import { onMount } from "svelte";
-  import { i18n, t } from "$lib/i18n.svelte";
-  import { Check, CircleAlert, Copy, Info, RefreshCw, TriangleAlert, Wrench } from "@lucide/svelte";
 
   let report = $state<PerfReport | null>(null);
   let loading = $state(true);
@@ -24,35 +29,31 @@
   let done = $state<PerfFix[]>([]);
   let failed = $state<PerfNotFixed[]>([]);
   let copied = $state(false);
-  /** Sessions as a table, or one session as a chart. */
-  let view = $state<"table" | "chart">("table");
-  let charted = $state(0);
-
-  /** When the PC was last read ("Run again" shows it). */
+  /** When the PC was last read ("Read again" shows it). */
   let readAt = $state<string | null>(null);
+  /** Lines whose explanation is open. */
+  let open = $state<Record<string, boolean>>({});
+  let shown = $state<GameSession | null>(null);
 
   async function load() {
     loading = true;
     error = null;
     try {
       report = await api.performanceReport();
-      readAt = new Date().toLocaleTimeString(i18n.lang === "fr" ? "fr-FR" : "en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      readAt = new Date().toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
     } catch (e) {
       error = errorMessage(e);
     }
     loading = false;
   }
 
-  $effect(() => {
-    load();
+  onMount(() => {
+    // came back to the page mid-fix: its result shows up here
+    if (perfFix.running) void follow(perfFix.kinds, perfFix.running);
+    void load();
   });
 
   const fix = (kinds: PerfFix[]) => follow(kinds, perfFix.start(kinds));
-
-  // came back to the page mid-fix, its result shows up here
-  onMount(() => {
-    if (perfFix.running) follow(perfFix.kinds, perfFix.running);
-  });
 
   async function follow(kinds: PerfFix[], running: Promise<PerfFixed>) {
     error = null;
@@ -64,11 +65,10 @@
       await load();
       // read again afterwards so a fix that didn't stick says so, never silent
       const stuck = kinds.filter(
-        (kind) =>
-          kind !== "restart" && !result.failed.some((f) => f.fix === kind) && report?.checks.some((c) => c.fix === kind),
+        (kind) => kind !== "restart" && !result.failed.some((f) => f.fix === kind) && report?.checks.some((c) => c.fix === kind),
       );
       const reason = t(
-        "Pas pris effet. Le rapport de ce PC (« Copier le rapport ») dit pourquoi.",
+        "Pas pris effet. Le rapport de ce PC (« Copier le rapport ») dit pourquoi.",
         "Did not take effect. This PC's report (“Copy the report”) says why.",
       );
       failed = [...result.failed, ...stuck.map((fix) => ({ fix, reason }))];
@@ -86,224 +86,199 @@
     setTimeout(() => (copied = false), 1500);
   }
 
-  /** Steam shader compiling has its own live banner (ShaderBanner), so skip the
-   * report line, it's frozen at read time. */
-  const checks = $derived(report?.checks.filter((c) => c.id !== "shader-precache") ?? []);
-  const toFix = $derived(checks.filter((c) => c.level === "problem" || c.level === "warning").length);
+  // Steam's shader compiling has its own live line (ShaderBanner): the report's is
+  // frozen at read time
+  const RANK = { problem: 0, warning: 1, info: 2, ok: 3 };
+  const checks = $derived((report?.checks ?? []).filter((c) => c.id !== "shader-precache").toSorted((a, b) => RANK[a.level] - RANK[b.level]));
+  /** Everything the player can act on, the worst first: one color, one list. */
+  const lines = $derived(checks.filter((c) => c.level !== "ok" && (c.level !== "info" || c.fix !== null)));
+  /** Nothing to do about these: folded with what's in place. */
+  const known = $derived(checks.filter((c) => !lines.includes(c)));
   /** Everything fixable in one click (restart stays separate), once each: two checks can
    * offer the same fix. */
-  const fixable = $derived([
-    ...new Set(report?.checks.flatMap((c) => (c.fix && c.fix !== "restart" ? [c.fix] : [])) ?? []),
-  ]);
+  const fixable = $derived([...new Set(checks.flatMap((c) => (c.fix && c.fix !== "restart" ? [c.fix] : [])))]);
+  const fixingAll = $derived(fixing.length > 1 || (fixing.length === 1 && fixable.length === 1 && fixing[0] === fixable[0]));
+
   let confirmRestart = $state(false);
   // full update: say what it touches first (packages, desktop, kernel, driver)
   let confirmUpdate = $state<string | null>(null);
-  /** Fixes to run once the update is accepted ("Fix everything"). */
-  let afterUpdate = $state<PerfFix[]>(["system-update"]);
-  function fixAll() {
-    const update = report?.checks.find((c) => c.fix === "system-update");
-    if (update) {
-      afterUpdate = fixable;
+  /** Fixes to run once the update is accepted. */
+  let afterUpdate: PerfFix[] = [];
+
+  /** One fix, or all of them: a restart and a whole system update ask first. */
+  function start(kinds: PerfFix[]) {
+    const update = kinds.includes("system-update") ? report?.checks.find((c) => c.fix === "system-update") : undefined;
+    if (kinds.includes("restart")) confirmRestart = true;
+    else if (update) {
+      afterUpdate = kinds;
       confirmUpdate = update.detail;
-    } else {
-      fix(fixable);
-    }
+    } else void fix(kinds);
   }
-  const fixLabel = (kind: PerfFix) =>
-    ({
-      "low-latency": t("Rendre la latence aux jeux", "Give latency back to games"),
-      "install-mango-hud": t("Installer MangoHud", "Install MangoHud"),
-      "wrap-games": t("Activer pour tous les jeux", "Turn on for all games"),
-      performance: t("Pleine vitesse", "Full speed"),
-      ntsync: t("Activer NTSync", "Turn on NTSync"),
-      "shader-cache": t("Agrandir à 12 Go", "Enlarge to 12 GB"),
-      "split-lock": t("Arrêter ce frein", "Stop this slowdown"),
-      "x3d-cache": t("Mettre les jeux sur la 3D V-Cache", "Put games on the 3D V-Cache"),
-      scheduler: t("Revenir à l'ordonnanceur du noyau", "Go back to the kernel's scheduler"),
-      zram: t("Garder la mémoire hors du disque", "Keep memory off the disk"),
-      restart: t("Redémarrer le PC", "Restart the PC"),
-      "vulkan-driver": t("Installer le pilote Vulkan", "Install the Vulkan driver"),
-      "system-update": t("Mettre à jour le système", "Update the system"),
-      "hyprland-lua": t("Reprendre ma configuration", "Restore my configuration"),
-      "game-mode": t("Faire passer le jeu en premier", "Put the game first"),
-      "panel-self-refresh": t("Couper le Panel Self Refresh", "Turn off Panel Self Refresh"),
-      "cpu-power-limit": t("Libérer le processeur", "Unlock the CPU"),
-      "gpu-power-max": t("Libérer la carte", "Unlock the card"),
-      "razer-cooling": t("Refroidir en jeu", "Cool down in games"),
-      "game-textures": t("Baisser les textures d'un cran", "Lower textures one step"),
-    })[kind];
-  const icon = (check: PerfCheck) => ({ problem: CircleAlert, warning: TriangleAlert, info: Info, ok: Check })[check.level];
+
+  const sentence = (kind: PerfFix) => {
+    const check = report?.checks.find((c) => c.fix === kind);
+    return fixWords(kind).title ?? check?.title ?? fixWords(kind).button;
+  };
+
+  const hero = $derived(
+    lines.length === 0
+      ? { title: t("Prêt à jouer", "Ready to play"), words: t("Rien ne freine vos jeux.", "Nothing holds your games back."), scene: "ready" as const }
+      : {
+          title:
+            fixable.length > 0
+              ? lines.length > 1
+                ? t(`${lines.length} choses à régler`, `${lines.length} things to fix`)
+                : t("Une chose à régler", "One thing to fix")
+              : lines.length > 1
+                ? t(`${lines.length} choses à voir`, `${lines.length} things to see`)
+                : t("Une chose à voir", "One thing to see"),
+          words: t("Vos jeux peuvent aller plus vite.", "Your games can go faster."),
+          scene: "todo" as const,
+        },
+  );
+  const card = $derived(app.gamesGpu?.name ?? "");
 </script>
 
-<SectionHeader
-  title={t("Performances en jeu", "In-game performance")}
-  lead={t(
-    "Ce qui fait perdre des images par seconde sur ce PC par rapport à Windows, et le bouton qui le règle. Le mot de passe du PC est demandé une fois.",
-    "What costs frames per second on this PC compared to Windows, and the button that fixes it. The PC's password is asked once.",
-  )}
->
-  {#snippet actions()}
-    {#if fixable.length > 0}
-      <button class="btn btn--primary" onclick={fixAll} disabled={fixing.length > 0}>
-        {#if fixing.length > 0 && fixing.length === fixable.length}<Spinner />{:else}<Wrench size={16} />{/if}{t(`Tout régler (${fixable.length})`, `Fix everything (${fixable.length})`)}
-      </button>
-    {/if}
-    <button class="btn" onclick={copy} disabled={!report}>
-      {#if copied}<Check size={16} />{:else}<Copy size={16} />{/if}{t("Copier le rapport", "Copy the report")}
-    </button>
-    <button class="btn" onclick={load} disabled={loading}>
-      {#if loading}<Spinner />{:else}<RefreshCw size={16} />{/if}{t("Relancer", "Run again")}
-    </button>
-    {#if readAt && !loading}<span class="read-at muted">{t(`Lu à ${readAt}`, `Read at ${readAt}`)}</span>{/if}
-  {/snippet}
-</SectionHeader>
+{#if report}
+  <header class="hero">
+    <div class="hero__text">
+      <h1 class="display-title">{hero.title}</h1>
+      <p>{hero.words}</p>
+      <div class="hero__actions">
+        {#if fixable.length > 0}
+          <button class="btn btn--primary btn--lg" onclick={() => start(fixable)} disabled={fixing.length > 0}>
+            {#if fixingAll}<Spinner />{t("Réglage…", "Fixing…")}{:else}{t("Tout régler", "Fix everything")}{/if}
+          </button>
+        {/if}
+        <button class="btn btn--ghost btn--lg" onclick={load} disabled={loading} title={readAt ? t(`Lu à ${readAt}`, `Read at ${readAt}`) : undefined}>
+          {#if loading}<Spinner />{:else}<Icon name="relancer" size={20} />{/if}{t("Relire", "Read again")}
+        </button>
+      </div>
+    </div>
+    <Scene name={hero.scene} />
+  </header>
+{:else}
+  <header class="hero">
+    <div class="hero__text">
+      <h1 class="display-title">{t("Performances", "Performance")}</h1>
+      {#if loading}<p class="reading"><Spinner />{t("Lecture du PC…", "Reading the PC…")}</p>{/if}
+    </div>
+  </header>
+{/if}
 
-{#if error}<Callout kind="danger">{error}</Callout>{/if}
+{#if error}
+  <Callout kind="danger" title={t("Ça n'a pas marché", "That didn't work")} onclose={() => (error = null)}>
+    {error}
+    {#snippet actions()}{#if !report}<button class="btn" onclick={load}>{t("Réessayer", "Try again")}</button>{/if}{/snippet}
+  </Callout>
+{/if}
 {#if failed.length > 0}
-  <Callout
-    kind="danger"
-    title={done.length > 0 ? t("Tout n'est pas réglé", "Not everything is set") : t("Pas réglé", "Not set")}
-  >
+  <Callout kind="danger" title={done.length > 0 ? t("Tout n'est pas réglé", "Not everything is fixed") : t("Pas réglé", "Not fixed")} onclose={() => (failed = [])}>
     <ul class="failed">
-      {#each failed as { fix, reason } (fix)}<li><strong>{fixLabel(fix)}</strong> {reason}</li>{/each}
+      {#each failed as { fix, reason } (fix)}<li><strong>{sentence(fix)}</strong> {reason}</li>{/each}
     </ul>
   </Callout>
 {/if}
-{#if done.length > 0 && done.length + failed.length > 1}
-  <Callout kind="success">{t(`Réglé : ${done.map(fixLabel).join(", ")}.`, `Set: ${done.map(fixLabel).join(", ")}.`)}</Callout>
+{#if done.length > 0 && !loading}
+  <Callout kind="success" title={done.length > 1 ? t(`${done.length} choses réglées`, `${done.length} things fixed`) : t("C'est réglé", "Fixed")} onclose={() => (done = [])}>
+    {notices.join(" ")}
+  </Callout>
 {/if}
-{#each notices as notice (notice)}<Callout kind="info">{notice}</Callout>{/each}
 
 {#if report}
-  {#if toFix === 0 && fixable.length === 0}
-    <Callout kind="success">{t("Rien ne freine les jeux sur ce PC.", "Nothing holds games back on this PC.")}</Callout>
-  {/if}
-  <div class="layout">
-    <section class="panel card">
-      <ul class="checks">
-        <!-- index in the key, two GPUs can give two rows with the same id -->
-        {#each checks as check, i (`${check.id}:${i}`)}
-          {@const Icon = icon(check)}
-          <li class="check check--{check.level}">
-            <span class="check__icon"><Icon size={18} /></span>
-            <div class="check__text">
-              <strong>{check.title}</strong>
-              <span class="field__hint">{check.detail}</span>
-            </div>
+  {#if lines.length > 0}
+    <ul class="lines" use:arrows={".line__open"}>
+      <!-- index in the key: two cards can give two lines with the same id -->
+      {#each lines as check, i (`${check.id}:${i}`)}
+        {@const words = checkWords(check)}
+        {@const key = `${check.id}:${i}`}
+        <li class="line tile">
+          <div class="line__row">
+            <button class="tile line__open" aria-expanded={open[key] ?? false} onclick={() => (open[key] = !open[key])}>
+              <span class="line__icon"><Icon name={words.icon} /></span>
+              <span class="line__title">{words.title}</span>
+              <Icon name="chevron" size={18} turned={open[key]} />
+            </button>
             {#if check.fix}
-              <button
-                class="btn"
-                onclick={() =>
-                  check.fix === "restart"
-                    ? (confirmRestart = true)
-                    : check.fix === "system-update"
-                      ? ((afterUpdate = ["system-update"]), (confirmUpdate = check.detail))
-                      : fix([check.fix!])}
-                disabled={fixing.length > 0}
-              >
-                {#if fixing.includes(check.fix)}<Spinner />{/if}{fixLabel(check.fix)}
+              <button class="btn line__fix" onclick={() => start([check.fix!])} disabled={fixing.length > 0}>
+                {#if fixing.includes(check.fix)}<Spinner />{/if}{words.button}
               </button>
             {/if}
-          </li>
+          </div>
+          {#if open[key]}
+            <div class="line__more">
+              {#if words.title !== check.title}<strong>{check.title}</strong>{/if}
+              <p>{check.detail}</p>
+            </div>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  {#if report.sessions.length > 0}
+    <section class="sessions">
+      <h2 class="block-title">{t("Dernières parties", "Last games")}</h2>
+      <div class="sessions__grid" use:arrows>
+        {#each report.sessions as session (session.program + session.started)}
+          <SessionTile {session} onopen={() => (shown = session)} />
         {/each}
-      </ul>
+      </div>
     </section>
+  {/if}
 
-    {#if report.sessions.length > 0}
-      <section class="panel card sessions">
-        <div class="sessions__head">
-          <h2>{t("Dernières parties", "Last games")}</h2>
-          <Segmented
-            label={t("Affichage des parties", "Games view")}
-            options={[
-              { value: "table", label: t("Tableau", "Table") },
-              { value: "chart", label: t("Courbe", "Chart") },
-            ]}
-            bind:value={view}
-          />
-        </div>
-        {#if view === "chart"}
-          {@const session = report.sessions[charted] ?? report.sessions[0]}
-          <select class="sessions__pick" value={charted} onchange={(e) => (charted = Number(e.currentTarget.value))}>
-            {#each report.sessions as s, i (s.program + s.started)}
-              <option value={i}>{s.program} · {s.started} · {s.minutes} min · {s.generatedFrames ? "?" : s.fpsAverage} {t("images/s", "FPS")}</option>
-            {/each}
-          </select>
-          {#if session.timeline.length > 1}
-            <FpsChart points={session.timeline} />
-          {:else}
-            <p class="field__hint">{t("Pas de relevé au fil du temps pour cette partie.", "No over-time record for this game.")}</p>
-          {/if}
-          {#if session.details.length > 0}
-            <ul class="chips">
-              {#each session.details as detail, i (i)}<li>{detail}</li>{/each}
-            </ul>
-          {/if}
-        {:else}
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Jeu", "Game")}</th>
-              <th>{t("Images/s", "FPS")}</th>
-              <th>1 %</th>
-              <th>{t("Processeur", "CPU")}</th>
-              <th>{t("Carte", "GPU")}</th>
-              <th>{t("Limite", "Limit")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each report.sessions as session (session.program + session.started)}
-              <tr>
-                <td><strong>{session.program}</strong><span class="field__hint">{session.started} · {session.minutes} min</span></td>
-                <td class="mono">{session.generatedFrames ? "?" : session.fpsAverage}</td>
-                <td class="mono">{session.fpsOnePercentLow}</td>
-                <td class="mono">{session.cpuLoad} %</td>
-                <td class="mono">{session.gpuLoad} %</td>
-                <td>{session.limit === "gpu" ? t("Carte graphique", "Graphics card") : session.limit === "cpu" ? t("Processeur", "CPU") : session.limit === "cap" ? t("Plafond d'images (synchro, limite)", "Frame cap (sync, limit)") : session.limit === "loading" ? t("Non mesurée (chargement, jeu en arrière-plan)", "Not measured (loading, game in the background)") : "?"}</td>
-              </tr>
-              {#if session.details.length > 0}
-                <tr class="details">
-                  <td colspan="6">
-                    <ul class="chips">
-                      {#each session.details as detail, i (i)}<li>{detail}</li>{/each}
-                    </ul>
-                  </td>
-                </tr>
-              {/if}
-            {/each}
-          </tbody>
-        </table>
-        {/if}
-      </section>
+  <div class="folds">
+    {#if known.length > 0}
+      <Fold icon="coche" title={t("Déjà vérifié", "Already checked")} words={t(`${known.length} points`, `${known.length} points`)}>
+        <ul class="known">
+          {#each known as check, i (`${check.id}:${i}`)}
+            <li>
+              <span class="known__icon" class:known__icon--ok={check.level === "ok"}><Icon name={check.level === "ok" ? "coche" : "info"} size={18} /></span>
+              <span><strong>{check.title}</strong> {check.detail}</span>
+            </li>
+          {/each}
+        </ul>
+      </Fold>
     {/if}
-
-    <aside class="panel card facts">
-      <h2>{t("Ce PC", "This PC")}</h2>
+    <Fold icon="processeur" title={t("Ce PC", "This PC")} words={card}>
       <dl>
+        <dt>{t("Bureau", "Desktop")}</dt>
+        <dd>{app.desktop}</dd>
         {#each report.facts as [name, value], i (`${name}:${i}`)}
           <dt>{name}</dt>
-          <dd class="mono">{value}</dd>
+          <dd>{value}</dd>
         {/each}
+        <dt>Last1 Panel</dt>
+        <dd>{app.system?.version}</dd>
       </dl>
-      <p class="field__hint">
-        {t(
-          "Pour de l'aide : « Copier le rapport », avec le nom du jeu et les images par seconde sous Windows et sous Linux.",
-          "For help: “Copy the report”, with the game's name and the frame rate on Windows and on Linux.",
-        )}
-      </p>
-    </aside>
+      <div class="report">
+        <p class="muted">
+          {t(
+            "Pour de l'aide : ce rapport, le nom du jeu, et ses images par seconde sous Windows et sous Linux.",
+            "For help: this report, the game's name, and its frame rate on Windows and on Linux.",
+          )}
+        </p>
+        <button class="btn" onclick={copy}>
+          <Icon name={copied ? "coche" : "copier"} size={18} />{copied ? t("Copié", "Copied") : t("Copier le rapport", "Copy the report")}
+        </button>
+      </div>
+    </Fold>
   </div>
-{:else if loading}
-  <p class="muted"><Spinner /> {t("Lecture du PC…", "Reading the PC…")}</p>
+{/if}
+
+{#if shown}
+  <SessionDialog session={shown} onclose={() => (shown = null)} />
 {/if}
 
 {#if confirmRestart}
   <WarningDialog
+    icon="redemarrer"
+    danger={false}
     title={t("Redémarrer le PC ?", "Restart the PC?")}
     confirmLabel={t("Redémarrer", "Restart")}
     onconfirm={() => {
       confirmRestart = false;
-      fix(["restart"]);
+      void fix(["restart"]);
     }}
     oncancel={() => (confirmRestart = false)}
   >
@@ -313,16 +288,15 @@
 
 {#if confirmUpdate}
   <WarningDialog
+    icon="maj"
+    danger={false}
     title={t("Mettre à jour tout le système ?", "Update the whole system?")}
     confirmLabel={t("Mettre à jour", "Update")}
     onconfirm={() => {
       confirmUpdate = null;
-      fix(afterUpdate);
+      void fix(afterUpdate);
     }}
-    oncancel={() => {
-      confirmUpdate = null;
-      afterUpdate = ["system-update"];
-    }}
+    oncancel={() => (confirmUpdate = null)}
   >
     <p>{confirmUpdate}</p>
     <p>
@@ -335,199 +309,166 @@
 {/if}
 
 <style>
-  .read-at {
-    align-self: center;
-    font-size: var(--text-sm);
+  .hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2rem;
+  }
+
+  .hero__text {
+    display: grid;
+    gap: var(--space-4);
+  }
+
+  .hero h1 {
+    max-width: 11em;
+    font-size: clamp(2.5rem, 4.6vw, 3.5rem);
+  }
+
+  .hero p {
+    font-size: var(--text-lg);
+  }
+
+  .hero__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .reading {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    color: var(--color-text-muted);
+  }
+
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
 
   .failed {
     display: grid;
     gap: var(--space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
     /* reasons can be copied */
     user-select: text;
   }
 
-  .failed strong {
-    color: var(--color-heading);
-  }
-
-  .layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 20rem;
-    gap: var(--space-4);
-    align-items: start;
-  }
-
-  .card {
-    padding: var(--space-4);
-  }
-
-  .checks {
+  .lines,
+  .folds {
     display: grid;
     gap: var(--space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
   }
 
-  .check {
+  .line__row {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-3);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
+    padding-right: var(--space-3);
   }
 
-  .check__icon {
-    display: grid;
-    place-items: center;
-    flex: none;
-  }
-
-  .check--problem {
-    border-color: var(--color-danger-line);
-  }
-
-  .check--problem .check__icon {
-    color: var(--color-danger);
-  }
-
-  .check--warning {
-    border-color: var(--color-warning-line);
-  }
-
-  .check--warning .check__icon {
-    color: var(--color-warning);
-  }
-
-  .check--info .check__icon {
+  .line__open {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 0.875rem;
+    min-width: 0;
+    min-height: 4rem;
+    padding: var(--space-2) 1.125rem;
     color: var(--color-text-muted);
   }
 
-  .check--ok .check__icon {
-    color: var(--color-volt);
+  .line__icon {
+    line-height: 0;
+    color: var(--color-warning);
   }
 
-  .check__text {
+  .line__title {
+    color: var(--color-heading);
+    font-size: 0.9375rem;
+    font-weight: 600;
+  }
+
+  .line__fix {
+    min-width: 7rem;
+  }
+
+  .line__more {
     display: grid;
-    flex: 1;
-    gap: 2px;
-    min-width: 0;
+    gap: var(--space-1);
+    max-width: 48rem;
+    padding: 0 1.125rem 1.125rem 3.5rem;
+    color: var(--color-text-muted);
     /* commands to run can be selected and copied */
     user-select: text;
   }
 
+  .line__more strong {
+    color: var(--color-text);
+  }
+
   .sessions {
-    grid-column: 1;
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    margin-top: var(--space-3);
-    border-collapse: collapse;
-    font-size: var(--text-sm);
-  }
-
-  th,
-  td {
-    padding: var(--space-2);
-    border-bottom: 1px solid var(--color-border);
-    text-align: left;
-    vertical-align: top;
-  }
-
-  td strong {
-    display: block;
-  }
-
-  /* session context, under its row */
-  tr:has(+ .details) td {
-    border-bottom: 0;
-  }
-
-  .details td {
-    padding-top: 0;
-  }
-
-  .sessions__head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-  }
-
-  .sessions__pick {
-    margin-top: var(--space-3);
-    max-width: 100%;
-  }
-
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1);
-    margin: var(--space-2) 0 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .details .chips {
-    margin: 0;
-  }
-
-  .chips li {
-    padding: 1px var(--space-2);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-muted);
-    font-size: var(--text-xs);
-  }
-
-  th {
-    color: var(--color-text-muted);
-    font-weight: 600;
-  }
-
-  .facts {
-    grid-row: 1 / span 2;
-    grid-column: 2;
     display: grid;
     gap: var(--space-3);
   }
 
-  h2 {
-    font-size: var(--text-lg);
+  .sessions__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(20rem, 1fr));
+    gap: var(--space-3);
+  }
+
+  .known {
+    display: grid;
+    gap: var(--space-3);
+    color: var(--color-text-muted);
+    user-select: text;
+  }
+
+  .known li {
+    display: flex;
+    gap: var(--space-3);
+  }
+
+  .known strong {
+    margin-right: var(--space-1);
+    color: var(--color-heading);
+    font-weight: 600;
+  }
+
+  .known__icon {
+    line-height: 0;
+    padding-top: 2px;
+  }
+
+  .known__icon--ok {
+    color: var(--color-volt);
   }
 
   dl {
     display: grid;
-    gap: var(--space-1);
+    grid-template-columns: minmax(9rem, auto) 1fr;
+    gap: var(--space-2) var(--space-5);
     margin: 0;
+    user-select: text;
   }
 
   dt {
     color: var(--color-text-muted);
-    font-size: var(--text-sm);
   }
 
   dd {
-    margin: 0 0 var(--space-2);
-    font-size: var(--text-sm);
+    margin: 0;
     overflow-wrap: anywhere;
+    color: var(--color-heading);
   }
 
-  @media (max-width: 70rem) {
-    .layout {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .facts {
-      grid-row: auto;
-      grid-column: auto;
-    }
+  .report {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
   }
 </style>

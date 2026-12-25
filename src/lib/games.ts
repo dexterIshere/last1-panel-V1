@@ -1,8 +1,8 @@
 // Per-game settings, as the Games page edits them. A game only keeps what differs
 // from "All games".
 
-import type { Game, GameProfile, GamesSettings, Output } from "$lib/api/types";
-import { plain, same } from "$lib/util/find";
+import type { GameProfile, GamesSettings, Output } from "$lib/api/types";
+import { same } from "$lib/util/find";
 
 export const EMPTY: GameProfile = {
   fpsLimit: null,
@@ -44,13 +44,4 @@ export function vrrCap(screens: Output[]): number | null {
   if (!screen?.currentMode) return null;
   const cap = Math.round(screen.currentMode.refreshMhz / 1000) - 3;
   return FPS.includes(cap) ? cap : null;
-}
-
-/** The installed game a measured program belongs to, only when the names are the
- * same ("Cyberpunk2077.exe", "Cyberpunk 2077"). */
-export function gameOf(program: string, games: Game[]): Game | null {
-  const bare = (text: string) => plain(text).replace(/[^\p{L}\p{N}]/gu, "");
-  const name = bare(program.replace(/\.exe$/i, "").replace(/-win(64|gdk)-shipping$/i, ""));
-  if (!name) return null;
-  return games.find((g) => [g.name, g.installDir.split("/").pop() ?? ""].some((known) => bare(known) === name)) ?? null;
 }

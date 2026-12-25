@@ -255,6 +255,8 @@ export interface PerfCheck {
 /** Game session measured by MangoHud (core/src/system/sessions.rs). */
 export interface GameSession {
   program: string;
+  /** The Steam game this program belongs to, once the core says it. */
+  game?: { appId: number; name: string } | null;
   started: string;
   minutes: number;
   /** Frame gen sits above the measurement, so the average is unknown (0). */

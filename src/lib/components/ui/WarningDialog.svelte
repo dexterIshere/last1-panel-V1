@@ -26,7 +26,7 @@
   } = $props();
 </script>
 
-<Dialog {title} {icon} kind={icon === "attention" ? "warning" : "alert"} wide {children} onclose={oncancel}>
+<Dialog {title} {icon} kind={icon === "attention" ? "warning" : "alert"} size="wide" {children} onclose={oncancel}>
   {#snippet actions()}
     <button class="btn" data-first onclick={oncancel}>{t("Annuler", "Cancel")}</button>
     <button class="btn" class:btn--danger={danger} class:btn--primary={!danger} onclick={onconfirm}>{confirmLabel}</button>

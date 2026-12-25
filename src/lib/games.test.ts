@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { Game, GamesSettings, Output } from "./api/types";
-import { EMPTY, gameOf, vrrCap, withChange } from "./games";
+import type { GamesSettings, Output } from "./api/types";
+import { EMPTY, vrrCap, withChange } from "./games";
 
 const settings = (): GamesSettings => ({ global: { ...EMPTY }, perGame: {} });
 
@@ -45,13 +45,4 @@ test("the advised cap is 3 below a screen with G-SYNC or FreeSync on", () => {
   expect(vrrCap([screen(59_940)])).toBe(null);
   expect(vrrCap([screen(119_880, { primary: false }), screen(164_998, { name: "DP-2" })])).toBe(162);
   expect(vrrCap([])).toBe(null);
-});
-
-test("a measured program is a game's only when the names are the same", () => {
-  const game = (name: string, installDir = ""): Game => ({ appId: name.length, name, installDir, launchOptions: "", wrapped: true });
-  const games = [game("Cyberpunk 2077"), game("ARC Raiders", "/steam/common/Arc Raiders"), game("Dota 2", "/x/dota 2 beta")];
-  expect(gameOf("Cyberpunk2077.exe", games)?.name).toBe("Cyberpunk 2077");
-  expect(gameOf("ArcRaiders-Win64-Shipping.exe", games)?.name).toBe("ARC Raiders");
-  expect(gameOf("PioneerGame.exe", games)).toBe(null);
-  expect(gameOf("dota", games)).toBe(null);
 });
