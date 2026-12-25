@@ -1,276 +1,252 @@
-<!-- Clips: like Medal, F8 saves the last minute of the current game, F9 starts
-     or stops a recording. Plus the videos and their folder. -->
+<!-- Clips: like Medal, F8 saves the last minute of the current game, F9 starts or stops
+     a recording. The videos as pictures: a click watches one, deleting asks first. -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
   import type { Clip, ClipsState } from "$lib/api/types";
-  import SectionHeader from "$lib/components/layout/SectionHeader.svelte";
+  import { gameOfClip } from "$lib/clips";
+  import ClipTile from "$lib/components/clips/ClipTile.svelte";
+  import PageHead from "$lib/components/layout/PageHead.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
+  import Icon from "$lib/components/ui/Icon.svelte";
+  import Scene from "$lib/components/ui/Scene.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
-  import Switch from "$lib/components/ui/Switch.svelte";
-  import { i18n, num, t } from "$lib/i18n.svelte";
+  import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
+  import { t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
-  import { FolderOpen, Play, Trash2 } from "@lucide/svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { arrows } from "$lib/util/arrows";
+  import { confirmed } from "$lib/util/confirm";
+  import { repeat } from "$lib/util/timer";
+  import { onMount, tick } from "svelte";
 
   let info = $state<ClipsState | null>(null);
-  let loading = $state(true);
   let error = $state<string | null>(null);
   let installing = $state(false);
-  let enabled = $state(true);
-  let timer: ReturnType<typeof setInterval> | undefined;
-
-  const ready = $derived(!!info && info.installed);
+  /** Turning clips on or off: what's read meanwhile doesn't move the switch back. */
+  let switching = false;
+  /** Video to delete, once the player says yes. */
+  let deleting = $state<Clip | null>(null);
+  let grid = $state<HTMLElement | null>(null);
 
   async function load() {
     try {
-      info = await api.clipsState();
-      enabled = info.enabled;
+      const next = await api.clipsState();
+      if (switching && info) next.enabled = info.enabled;
+      info = next;
+    } catch (e) {
+      // a read that fails while the page already shows something: the next one will do
+      if (!info) error = errorMessage(e);
+    }
+  }
+
+  // a clip saved while the page is open shows up. Nothing behind a game: it's all read
+  // again when the window comes back
+  onMount(() => repeat(load, { active: 5_000, behind: 0 }));
+
+  async function act(work: () => Promise<void>): Promise<boolean> {
+    error = null;
+    try {
+      await work();
+      return true;
     } catch (e) {
       error = errorMessage(e);
-    } finally {
-      loading = false;
+      return false;
     }
   }
 
   async function install() {
     installing = true;
-    error = null;
-    try {
-      await api.installClips();
-      await load();
-    } catch (e) {
-      error = errorMessage(e);
-    } finally {
-      installing = false;
-    }
+    if (await act(() => api.installClips())) await load();
+    installing = false;
   }
 
-  async function act(work: () => Promise<void>) {
-    error = null;
-    try {
-      await work();
-    } catch (e) {
-      error = errorMessage(e);
-    }
+  async function turn(enabled: boolean) {
+    if (!info || switching) return;
+    switching = true;
+    info.enabled = enabled;
+    if (!(await act(() => api.setClips(enabled)))) info.enabled = !enabled;
+    switching = false;
   }
 
   async function remove(clip: Clip) {
+    const at = info?.clips.findIndex((c) => c.path === clip.path) ?? -1;
     await act(() => api.deleteClip(clip.path));
     await load();
+    await tick();
+    // the focus stays where the video was
+    const tiles = grid?.querySelectorAll<HTMLElement>("[data-tile]");
+    tiles?.[Math.min(at, tiles.length - 1)]?.focus();
   }
 
-  const size = (bytes: number) =>
-    bytes >= 1e9
-      ? `${num(bytes / 1e9, 1)} ${t("Go", "GB")}`
-      : `${num(Math.max(1, Math.round(bytes / 1e6)))} ${t("Mo", "MB")}`;
-  const date = (seconds: number) =>
-    new Date(seconds * 1000).toLocaleString(i18n.lang === "fr" ? "fr-FR" : "en-US", { dateStyle: "medium", timeStyle: "short" });
+  const deletion = confirmed<Clip>((clip) => (deleting = clip), remove);
 
-  onMount(() => {
-    load();
-    // clips saved while the page is open show up
-    timer = setInterval(() => api.clipsState().then((next) => info && (info = { ...next, enabled })).catch(() => undefined), 5_000);
-  });
-  onDestroy(() => clearInterval(timer));
+  const folder = () => act(() => api.openClip(info!.folder));
 </script>
 
-<SectionHeader
-  title={t("Vos clips de jeu", "Your game clips")}
-  lead={t(
-    "Comme Medal : pendant un jeu, F8 enregistre la dernière minute, F9 lance ou arrête une vidéo de la partie. La carte graphique encode elle-même : presque rien en images par seconde.",
-    "Like Medal: during a game, F8 saves the last minute, F9 starts or stops a video of the game. The graphics card encodes it itself: next to nothing in frames per second.",
-  )}
->
-  {#snippet actions()}
-    {#if info}
-      <button class="btn" onclick={() => act(() => api.openClip(info!.folder))}><FolderOpen size={16} />{t("Ouvrir le dossier", "Open the folder")}</button>
-    {/if}
-  {/snippet}
-</SectionHeader>
+<PageHead title={t("Vos clips", "Your clips")}>
+  {#if info}
+    <button class="btn" onclick={folder} title={info.folder}><Icon name="dossier" size={18} />{t("Ouvrir le dossier", "Open the folder")}</button>
+  {/if}
+</PageHead>
 
-{#if error}<Callout kind="danger" title={t("Réglage refusé", "Setting refused")}>{error}</Callout>{/if}
+{#if error}<Callout kind="danger" title={t("Ça n'a pas marché", "That didn't work")} onclose={() => (error = null)}>{error}</Callout>{/if}
 
-{#if loading}
-  <p class="muted"><Spinner /> {t("Lecture des clips…", "Reading clips…")}</p>
-{:else if info}
+{#snippet keys()}
+  <span class="keys">
+    <span><kbd>F8</kbd>{t("garde la dernière minute", "keeps the last minute")}</span>
+    <span><kbd>F9</kbd>{t("filme la partie", "records the game")}</span>
+  </span>
+{/snippet}
+
+{#if !info}
+  {#if !error}<p class="muted loading"><Spinner />{t("Lecture de vos clips…", "Reading your clips…")}</p>{/if}
+{:else}
   {#if info.vice}
-    <section class="panel card setup">
+    <Callout icon="clips" title={t("Vice fait vos clips", "Vice makes your clips")}>
+      {t("Last1 Panel n'enregistre rien, pour ne pas le gêner.", "Last1 Panel records nothing, so as not to get in its way.")}
+      {#snippet actions()}<button class="btn btn--primary" onclick={() => act(() => api.openVice())}>{t("Ouvrir Vice", "Open Vice")}</button>{/snippet}
+    </Callout>
+  {:else if !info.installed}
+    <section class="start tile">
       <div>
-        <h2>{t("Vice fait vos clips", "Vice makes your clips")}</h2>
-        <p class="muted">
-          {t(
-            "C'est lui qui garde vos clips (F9). Last1 Panel n'enregistre rien, pour ne pas le gêner.",
-            "It keeps your clips (F9). Last1 Panel records nothing, so as not to get in its way.",
-          )}
-        </p>
+        <h2>{t("Gardez vos meilleurs moments", "Keep your best moments")}</h2>
+        {@render keys()}
+        {#if app.system?.tools.pacman === false}
+          <p>{t("Installez gpu-screen-recorder depuis votre système, puis revenez ici.", "Install gpu-screen-recorder from your system, then come back here.")}</p>
+        {:else}
+          <button class="btn btn--primary btn--lg" onclick={install} disabled={installing}>
+            {#if installing}<Spinner />{t("Installation…", "Installing…")}{:else}{t("Activer les clips", "Turn on clips")}{/if}
+          </button>
+        {/if}
       </div>
-      <div class="actions">
-        <button class="btn btn--primary" onclick={() => act(() => api.openVice())}>{t("Ouvrir Vice", "Open Vice")}</button>
-      </div>
-    </section>
-  {:else if !ready}
-    <section class="panel card setup">
-      <div>
-        <h2>{t("Activer les clips", "Turn on clips")}</h2>
-        <p class="muted">
-          {t(
-            "Last1 Panel installe l'enregistreur (gpu-screen-recorder). F8 et F9 marchent ensuite, même quand le jeu garde le clavier. Le mot de passe est demandé une fois.",
-            "Last1 Panel installs the recorder (gpu-screen-recorder). F8 and F9 then work, even when the game keeps the keyboard. The password is asked once.",
-          )}
-        </p>
-      </div>
-      {#if app.system?.tools.pacman !== false}
-        <button class="btn btn--primary" onclick={install} disabled={installing}>
-          {#if installing}<Spinner />{t("Installation…", "Installing…")}{:else}{t("Activer", "Turn on")}{/if}
-        </button>
-      {/if}
+      <Scene name="clips" />
     </section>
   {:else}
-    <section class="panel card">
-      <Switch
-        label={t("Clips pendant les jeux", "Clips during games")}
-        bind:checked={enabled}
-        onchange={(on) => act(() => api.setClips(on))}
-        hint={enabled
-          ? t(
-              "F8 : la dernière minute. F9 : lancer ou arrêter une vidéo. Une notification confirme chaque vidéo.",
-              "F8: the last minute. F9: start or stop a video. A notification confirms each video.",
-            )
-          : t("Coupés : rien n'est gardé pendant les jeux.", "Off: nothing is kept during games.")}
-      />
-      {#if !info.hotkeys}
-        <Callout kind="warning">
-          {t(
-            "F8 et F9 marchent sur Hyprland et KDE Plasma. Ce bureau ne les transmet pas à Last1 Panel.",
-            "F8 and F9 work on Hyprland and KDE Plasma. This desktop doesn't pass them on to Last1 Panel.",
-          )}
-        </Callout>
-      {/if}
-      <div class="keys">
-        <span class="key mono">F8</span><span>{t("les 60 dernières secondes", "the last 60 seconds")}</span>
-        <span class="key mono">F9</span><span>{t("lancer / arrêter une vidéo", "start / stop a video")}</span>
-      </div>
+    <section class="power tile">
+      <Icon name="clips" />
+      <strong>{t("Clips pendant les jeux", "Clips during games")}</strong>
+      {@render keys()}
+      <button class="switch" role="switch" aria-checked={info.enabled} aria-label={t("Clips pendant les jeux", "Clips during games")} onclick={() => turn(!info!.enabled)}></button>
     </section>
+    {#if !info.hotkeys}
+      <Callout kind="warning" title={t("Ce bureau ne transmet pas F8 et F9", "This desktop doesn't pass on F8 and F9")}>
+        {t("Ils marchent sur Hyprland et KDE Plasma.", "They work on Hyprland and KDE Plasma.")}
+      </Callout>
+    {/if}
   {/if}
 
-  <section class="panel card">
-    <h2>{t("Vidéos", "Videos")}</h2>
-    {#if info.clips.length === 0}
-      <p class="muted">{t("Aucune vidéo pour l'instant. Pendant un jeu, appuyez sur F8.", "No video yet. During a game, press F8.")}</p>
-    {:else}
-      <ul class="clips">
-        {#each info.clips as clip (clip.path)}
-          <li class="clip">
-            <button class="clip__play" onclick={() => act(() => api.openClip(clip.path))} aria-label={t(`Voir ${clip.name}`, `Watch ${clip.name}`)}>
-              <Play size={18} />
-            </button>
-            <div class="clip__text">
-              <strong>{clip.name}</strong>
-              <span class="field__hint">{date(clip.modified)} · {size(clip.size)}</span>
-            </div>
-            <button class="clip__delete" onclick={() => remove(clip)} aria-label={t(`Supprimer ${clip.name}`, `Delete ${clip.name}`)} title={t("Supprimer", "Delete")}>
-              <Trash2 size={16} />
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-    <p class="field__hint mono">{info.folder}</p>
-  </section>
+  {#if info.clips.length > 0}
+    <ul class="grid" bind:this={grid} use:arrows>
+      {#each info.clips as clip (clip.path)}
+        <ClipTile {clip} onwatch={() => act(() => api.openClip(clip.path))} onfolder={folder} ondelete={() => deletion.ask(clip)} />
+      {/each}
+    </ul>
+  {:else if info.installed && !info.vice}
+    <div class="empty">
+      <Scene name="clips" />
+      <p>{t("Pendant un jeu, appuyez sur F8 : la vidéo arrive ici.", "During a game, press F8: the video shows up here.")}</p>
+    </div>
+  {/if}
+{/if}
+
+{#if deleting}
+  <WarningDialog
+    icon="poubelle"
+    title={t("Supprimer cette vidéo ?", "Delete this video?")}
+    confirmLabel={t("Supprimer", "Delete")}
+    oncancel={deletion.no}
+    onconfirm={deletion.yes}
+  >
+    <p><strong>{gameOfClip(deleting.name) || deleting.name}</strong></p>
+    <p>{t("Elle ne passe pas par la corbeille : c'est pour de bon.", "It doesn't go to the trash: it's for good.")}</p>
+  </WarningDialog>
 {/if}
 
 <style>
-  .card {
-    display: grid;
-    gap: var(--space-4);
-    padding: var(--space-5);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-lg);
-  }
-
-  .setup {
-    grid-template-columns: 1fr auto;
+  .loading {
+    display: flex;
     align-items: center;
+    gap: var(--space-3);
+  }
+
+  .power {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) 0.875rem;
+    min-height: 4rem;
+    padding: var(--space-3) 1.125rem;
+    color: var(--color-heading);
+  }
+
+  .power strong {
+    font-size: 0.9375rem;
+    font-weight: 600;
+  }
+
+  .power .switch {
+    margin-left: auto;
   }
 
   .keys {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    align-items: center;
-    gap: var(--space-2) var(--space-3);
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-5);
     color: var(--color-text-muted);
   }
 
-  .key {
-    padding: 2px var(--space-2);
-    border: 1px solid var(--color-border-strong);
-    border-bottom-width: 3px;
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font-weight: 600;
-    text-align: center;
+  .power .keys {
+    margin-left: var(--space-3);
   }
 
-  .clips {
-    display: grid;
+  .keys > span {
+    display: inline-flex;
+    align-items: center;
     gap: var(--space-2);
+  }
+
+  kbd {
+    padding: 0.125rem 0.5rem;
+    background: var(--color-border);
+    color: var(--color-heading);
+    font: 700 var(--text-sm) / 1.5 var(--font-mono);
+  }
+
+  .start {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 2rem;
+    padding: 2rem;
+  }
+
+  .start div {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-5);
+  }
+
+  .start h2 {
+    max-width: 14em;
+    font-size: var(--text-2xl);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(16.5rem, 1fr));
+    gap: var(--space-3);
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .clip {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-2) var(--space-3);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-md);
-  }
-
-  .clip__play {
-    display: grid;
-    place-items: center;
-    width: 2.25rem;
-    height: 2.25rem;
-    flex: none;
-    border: 1px solid var(--color-border-input);
-    border-radius: var(--radius-sm);
-    background: var(--color-surface-raised);
-    color: var(--color-heading);
-    cursor: pointer;
-  }
-
-  .clip__text {
+  .empty {
     display: grid;
     flex: 1;
-    min-width: 0;
-  }
-
-  .clip__text strong {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .clip__delete {
-    padding: var(--space-2);
-    border: 0;
-    background: transparent;
-    color: var(--color-text-faint);
-    cursor: pointer;
-  }
-
-  .clip__delete:hover {
-    color: var(--color-danger);
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
+    align-content: center;
+    justify-items: center;
+    gap: var(--space-5);
+    min-height: 18rem;
+    color: var(--color-heading);
+    font-size: var(--text-lg);
   }
 </style>
