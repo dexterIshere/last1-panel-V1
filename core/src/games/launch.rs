@@ -340,14 +340,10 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
     // through Wine's Wayland driver. PROTON_ENABLE_HDR needs PROTON_ENABLE_WAYLAND
     // (without it the game goes through XWayland, no HDR). DXVK_HDR lets DirectX
     // games see the HDR screen. "Automatic": HDR if a screen is in HDR.
-    match profile.hdr.unwrap_or(context.hdr_screen) {
-        true => {
-            plan.set("PROTON_ENABLE_WAYLAND", "1");
-            plan.set("PROTON_ENABLE_HDR", "1");
-            plan.set("DXVK_HDR", "1");
-        }
-        false if profile.hdr == Some(false) => plan.set("DXVK_NO_HDR", "1"),
-        false => {}
+    if profile.hdr == Some(true) || context.hdr_screen {
+        plan.set("PROTON_ENABLE_WAYLAND", "1");
+        plan.set("PROTON_ENABLE_HDR", "1");
+        plan.set("DXVK_HDR", "1");
     }
 
     // gaming GPU isn't drawing the desktop: send the game to it (Vulkan and
@@ -781,11 +777,13 @@ mod tests {
         for name in ["PROTON_ENABLE_WAYLAND", "PROTON_ENABLE_HDR", "DXVK_HDR"] {
             assert_eq!(get(&vars, name).as_deref(), Some("1"), "{name}");
         }
-        // off for this game: never
-        let off = GameProfile { hdr: Some(false), ..Default::default() };
-        let vars = env(&plan(&off, &context));
-        assert!(get(&vars, "PROTON_ENABLE_HDR").is_none());
-        assert_eq!(get(&vars, "DXVK_NO_HDR").as_deref(), Some("1"));
+        // "Automatic" picked for one game, over "On" for all of them: the same
+        let global = GameProfile { hdr: Some(true), ..Default::default() };
+        let game = GameProfile { hdr: Some(false), ..Default::default() }.merged_over(&global);
+        assert_eq!(get(&env(&plan(&game, &context)), "PROTON_ENABLE_HDR").as_deref(), Some("1"));
+        context.hdr_screen = false;
+        assert!(get(&env(&plan(&game, &context)), "PROTON_ENABLE_HDR").is_none());
+        assert_eq!(get(&env(&plan(&global, &context)), "PROTON_ENABLE_HDR").as_deref(), Some("1"));
     }
 
     #[test]
