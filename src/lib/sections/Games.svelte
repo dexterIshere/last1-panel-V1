@@ -278,16 +278,25 @@
 
   .game__name {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 0.375rem;
     min-width: 0;
     font-weight: 500;
   }
 
+  .game__name > :global(.icon),
+  .game__on {
+    margin-top: 0.15625rem;
+  }
+
+  /* two lines before a name gets cut */
   .game__title {
+    display: -webkit-box;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow-wrap: break-word;
   }
 
   .game__on {

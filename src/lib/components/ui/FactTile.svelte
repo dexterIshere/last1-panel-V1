@@ -32,16 +32,15 @@
   }
 
   .text > * {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   strong {
     margin-bottom: 0.25rem;
     color: var(--color-heading);
-    font: var(--weight-display) 1.5rem / 1.2 var(--font-display);
+    font: var(--weight-display) clamp(1.25rem, 1.75vw, 1.5rem) / 1.2 var(--font-display);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .detail {

@@ -123,8 +123,10 @@
   {:else}
     <section class="power tile">
       <Icon name="clips" />
-      <strong>{t("Clips pendant les jeux", "Clips during games")}</strong>
-      {@render keys()}
+      <div>
+        <strong>{t("Clips pendant les jeux", "Clips during games")}</strong>
+        {@render keys()}
+      </div>
       <button class="switch" role="switch" aria-checked={info.enabled} aria-label={t("Clips pendant les jeux", "Clips during games")} onclick={() => turn(!info!.enabled)}></button>
     </section>
     {#if !info.hotkeys}
@@ -170,12 +172,19 @@
 
   .power {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2) 0.875rem;
+    gap: 0.875rem;
     min-height: 4rem;
     padding: var(--space-3) 1.125rem;
     color: var(--color-heading);
+  }
+
+  .power div {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) 1.625rem;
   }
 
   .power strong {
@@ -183,19 +192,11 @@
     font-weight: 600;
   }
 
-  .power .switch {
-    margin-left: auto;
-  }
-
   .keys {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-2) var(--space-5);
     color: var(--color-text-muted);
-  }
-
-  .power .keys {
-    margin-left: var(--space-3);
   }
 
   .keys > span {
