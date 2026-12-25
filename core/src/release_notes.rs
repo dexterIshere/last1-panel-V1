@@ -1,7 +1,7 @@
 //! Release notes, baked in at build time from commit messages
 //! (tools/release-notes.sh, the `Joueurs:` and `Players:` lines).
 //! After an update we show the notes of every commit newer than the old version:
-//! three in the "up to date" notification, all of them in the window until dismissed.
+//! three in the "up to date" notification, the latest ones in the window until dismissed.
 
 use crate::i18n::t;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use std::path::Path;
 
 /// This build's list (empty unless it's a release build).
 pub const EMBEDDED: &str = include_str!(concat!(env!("OUT_DIR"), "/release-notes.tsv"));
+
+/// A PC left off for months doesn't get a whole page to read.
+const MOST: usize = 8;
 
 /// One note, in both languages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,7 +55,7 @@ pub fn parse(text: &str) -> Vec<(String, Vec<Note>)> {
         .collect()
 }
 
-/// Notes from commits newer than `previous`. Nothing if `previous` isn't in the
+/// Notes from commits newer than `previous`, the latest ones. Nothing if `previous` isn't in the
 /// list (too old, or a local build).
 pub fn since(text: &str, previous: &str) -> Vec<Note> {
     let list = parse(text);
@@ -60,7 +63,7 @@ pub fn since(text: &str, previous: &str) -> Vec<Note> {
     let Some(index) = list.iter().position(|(commit, _)| previous.starts_with(commit.as_str())) else {
         return Vec::new();
     };
-    list[..index].iter().flat_map(|(_, notes)| notes.clone()).collect()
+    list[..index].iter().flat_map(|(_, notes)| notes.clone()).take(MOST).collect()
 }
 
 /// What's new, for the window.
@@ -120,6 +123,13 @@ mod tests {
         );
         assert!(since(LIST, "c3c3c3c").is_empty(), "already up to date");
         assert!(since(LIST, "ffffff0").is_empty(), "unknown previous version: nothing");
+
+        let long: String = (10..30).rev().map(|i| format!("abcde{i}\tNote {i}\tNote {i}\n")).collect();
+        let notes = since(&long, "abcde10");
+        assert_eq!(
+            notes.iter().map(|note| note.fr.as_str()).collect::<Vec<_>>(),
+            (22..30).rev().map(|i| format!("Note {i}")).collect::<Vec<_>>()
+        );
     }
 
     #[test]
