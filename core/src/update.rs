@@ -1,8 +1,9 @@
 //! Updates for the AppImage install (`~/.local/bin/last1-panel`), same idea as
 //! go-to-linux does for the package. The session service (`last1-panel-cli watch`)
 //! hears about a release as soon as it's out (long poll on last1.fun,
-//! wait_for_release) and offers it. Only installed when the user clicks
-//! (notification or the window's update button).
+//! wait_for_release). A critical one installs by itself, outside games; the others when
+//! the user clicks (notification or the window's update button), unless go-to-linux is
+//! there: it installs them by itself.
 //!
 //! Public manifest from last1.fun, signed (Ed25519, same key as go-to-linux).
 //! Only a newer version gets in: download the AppImage, check size and hash,

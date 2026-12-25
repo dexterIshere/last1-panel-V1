@@ -1,5 +1,5 @@
-# Builds the Last1 Panel AppImage, same setup as SoundFence: identical on
-# GitHub Actions and on a PC (packaging/appimage/build.sh).
+# Builds the Last1 Panel AppImage, identical on GitHub Actions and on a PC
+# (packaging/appimage/build.sh).
 #
 # An AppImage runs on systems at least as new as the one it's built on:
 # Debian 12 (glibc 2.36) covers Arch, CachyOS and every current gaming distro.

@@ -34,15 +34,17 @@ YCbCr, full vs limited range, overscan.
 
 go-to-linux installs it on CachyOS and keeps it up to date. Otherwise, grab the
 AppImage from [last1.fun/last1-panel](https://last1.fun/last1-panel) (free, no
-account) and open it, same as SoundFence. It installs itself in your home:
+account) and open it. It installs itself in your home:
 `~/.local/bin/last1-panel`, app menu entry, the game tool, nvibrant and vkBasalt
 in `~/.local/lib/last1-panel`, and a session service that puts your settings
 back at each login and holds the tray icon.
 
-Updates are offered, never installed behind your back: once a day the service
-checks last1.fun's signed list and, if there's something newer, a notification
-offers "Update". You can also hit "Update" at the bottom of the sidebar, or run
-`~/.local/bin/last1-panel-cli update`. For the graphics card, a button installs
+Where go-to-linux set up the PC, it installs Last1 Panel's updates by itself,
+outside games. Elsewhere, the service hears about a new version as soon as it's
+on last1.fun's signed list and a notification offers "Update"; a critical fix
+(a desktop or games that don't start) installs without waiting for the click,
+never during a game. You can also hit "Update" at the bottom of the sidebar, or
+run `~/.local/bin/last1-panel-cli update`. For the graphics card, a button installs
 LACT (system service, asks your password). If the Arch package is installed
 (`/usr/bin/last1-panel`), the AppImage steps aside.
 
@@ -139,9 +141,8 @@ Arch package: `packaging/arch/build.sh <version> <dir>` (PKGBUILD in
 `packaging/arch/`). AppImage: Debian 12 container in `packaging/appimage/`
 (commands at the top of its `build.sh`). On every commit to `main`, CI builds
 both and publishes them together on last1.fun (`tools/publish-release.sh`,
-GitHub OIDC token, no secret), like SoundFence. As long as the site doesn't
-know about Last1 Panel, that step is skipped with a warning: rerun CI by hand
-then (*Actions → CI → Run workflow*).
+with a publish token limited to Last1 Panel; last1.fun signs the version).
+Without the token, that step fails and nothing is published.
 
 The core (`core/`) doesn't depend on GTK or WebKit, so `cargo test -p
 last1-panel-core` is enough when working on the settings.

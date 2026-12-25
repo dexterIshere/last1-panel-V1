@@ -1,7 +1,6 @@
-# Tests on every push. On main both get published on last1.fun, same as
-# SoundFence: the AppImage (downloaded from the page, installs itself on first
-# launch) and the Arch package (go-to-linux installs it and keeps it updated
-# on CachyOS).
+# Tests on every push. On main both get published on last1.fun: the AppImage
+# (downloaded from the page, installs itself on first launch) and the Arch
+# package (go-to-linux installs it and keeps it updated on CachyOS).
 name: CI
 
 on:
@@ -86,7 +85,7 @@ jobs:
           path: framegen-dist/
           if-no-files-found: error
 
-  # AppImage built on Debian 12 (packaging/appimage) like SoundFence's, so it
+  # AppImage built on Debian 12 (packaging/appimage), so it
   # runs on anything newer
   appimage:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
