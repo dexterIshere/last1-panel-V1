@@ -872,7 +872,9 @@ fn drop_shadowing_cli() {
 /// if that version is running. The Signal desktop is go-to-linux's job.
 /// Deprecated settings from an older conversion get cleaned up at startup.
 fn keep_hyprland_config() {
-    use last1_panel_core::display::hypr_migrate;
+    use last1_panel_core::display::{hypr_migrate, hypr_overlay};
+    use std::path::Path;
+    use std::time::SystemTime;
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
     let hypr_dir = home.join(".config/hypr");
     let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
@@ -883,6 +885,7 @@ fn keep_hyprland_config() {
         let lua = running.is_some_and(|h| last1_panel_core::system::update_check::needs_lua(&h.version));
         lua && last1_panel_core::exec::Exec::run(&exec, "hyprctl", &["reload".to_string()]).is_ok_and(|o| o.success())
     };
+    wait_for_no_game();
     let notes = hypr_migrate::tidy(&exec, &hypr_dir);
     if !notes.is_empty() {
         for note in &notes {
@@ -897,8 +900,11 @@ fn keep_hyprland_config() {
     // nothing showed up after 10 minutes
     let mut lost_since: Option<std::time::Instant> = None;
     let failed = last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt");
-    let mut overlay_failed = false;
+    // files the player's Signal changes were last worked out from
+    let mut settled = None;
     loop {
+        // a desktop reload would stutter in a game
+        wait_for_no_game();
         // not during a pacman transaction, go-to-linux's hook sets up the Signal
         // desktop at the end of the one updating Hyprland
         let busy = std::path::Path::new("/var/lib/pacman/db.lck").exists();
@@ -950,15 +956,17 @@ fn keep_hyprland_config() {
             }
         }
         // Signal desktop restored by go-to-linux: put the player's own settings
-        // (wallpaper, shortcuts…) back on top, once
-        if !busy && !overlay_failed {
-            match hypr_migrate::personal_overlay(&exec, &home) {
-                Some(Ok((start, skipped))) => {
-                    for line in &skipped {
+        // (wallpaper, shortcuts…) back on top, once go-to-linux is done
+        let (installed, model) = (Path::new(hypr_overlay::INSTALLED_STOCK), Path::new(hypr_overlay::MODEL));
+        let updating = hypr_overlay::updating(installed, Path::new(hypr_overlay::VERSION), SystemTime::now());
+        if !busy && !updating && settled != Some(hypr_migrate::overlay_stamp(&home)) {
+            match hypr_migrate::personal_overlay(&exec, &home, installed, model) {
+                Some(Ok(overlay)) => {
+                    for line in &overlay.skipped {
                         eprintln!("last1-panel-cli: Hyprland: personal setting not carried over: {line}");
                     }
-                    if reload() {
-                        for line in &start {
+                    if reload() && overlay.first {
+                        for line in &overlay.start {
                             let _ = last1_panel_core::exec::Exec::run(
                                 &exec,
                                 "hyprctl",
@@ -966,18 +974,20 @@ fn keep_hyprland_config() {
                             );
                         }
                     }
-                    desktop::notify(&t(
-                        "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
-                        "Your desktop settings (wallpaper, shortcuts…) are back.",
-                    ));
+                    if overlay.first {
+                        desktop::notify(&t(
+                            "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
+                            "Your desktop settings (wallpaper, shortcuts…) are back.",
+                        ));
+                    }
                 }
                 Some(Err(errors)) => {
                     eprintln!("last1-panel-cli: Hyprland: personal settings rejected: {errors}");
                     let _ = std::fs::write(&failed, format!("réglages perso du bureau Signal : {errors}"));
-                    overlay_failed = true;
                 }
                 None => {}
             }
+            settled = Some(hypr_migrate::overlay_stamp(&home));
         }
         std::thread::sleep(Duration::from_secs(60));
     }

@@ -11,6 +11,7 @@ use crate::exec::Exec;
 use crate::player_file;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// What got done.
 #[derive(Debug, Default, PartialEq)]
@@ -215,30 +216,68 @@ pub fn tidy(exec: &dyn Exec, hypr_dir: &Path) -> Vec<String> {
     }
 }
 
-/// Things to launch right now, and lines that didn't carry over.
-pub type Overlay = (Vec<String>, Vec<String>);
+/// The player's changes put on top of the Signal desktop.
+#[derive(Debug, Default, PartialEq)]
+pub struct Overlay {
+    /// First time on this PC: `start` has to run now, and it shows. Later
+    /// ones only put the file right.
+    pub first: bool,
+    /// Things to launch right now.
+    pub start: Vec<String>,
+    /// Lines that didn't carry over.
+    pub skipped: Vec<String>,
+}
+
+const PERSONAL: &str = "-- Vos changements du bureau Signal (ancien hyprland.conf), repris par Last1 Panel.\n";
+
+/// Files `personal_overlay` depends on, and when they last changed: nothing to
+/// work out again until one does.
+pub fn overlay_stamp(home: &Path) -> Vec<Option<SystemTime>> {
+    use super::hypr_overlay::{FILE, INSTALLED_STOCK, MODEL};
+    let hypr_dir = home.join(".config/hypr");
+    ["hyprland.conf", "hyprland.lua", "gtl-machine.conf", FILE]
+        .map(|name| hypr_dir.join(name))
+        .into_iter()
+        .chain([INSTALLED_STOCK, MODEL].map(PathBuf::from))
+        .map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+        .collect()
+}
 
 /// Signal desktop written by go-to-linux on 0.57: the player's changes from
 /// their old hyprland.conf (wallpaper, binds, settings) go on top
-/// (hypr_overlay.rs), once the installed Hyprland reads them. `None` when
-/// there's nothing to do.
-pub fn personal_overlay(exec: &dyn Exec, home: &Path) -> Option<Result<Overlay, String>> {
+/// (hypr_overlay.rs), once the installed Hyprland reads them. One worked out
+/// wrong by an older version of ours (Signal shortcuts gone) is put right.
+/// `None` when there's nothing to do. `installed` and `model`: what
+/// go-to-linux ships (`hypr_overlay::INSTALLED_STOCK`, `MODEL`).
+pub fn personal_overlay(
+    exec: &dyn Exec,
+    home: &Path,
+    installed: &Path,
+    model: &Path,
+) -> Option<Result<Overlay, String>> {
     use super::hypr_overlay;
     let hypr_dir = home.join(".config/hypr");
-    if !hypr_dir.join("gtl-machine.conf").exists()
-        || !hypr_overlay::signal_lua_in_place(&hypr_dir, Path::new(hypr_overlay::MODEL))
-    {
+    if !hypr_dir.join("gtl-machine.conf").exists() {
         return None;
     }
 
-    let overlay = hypr_overlay::personal(&hypr_dir.join("hyprland.conf"), home, &[])?;
-    let conversion = hypr_convert::convert(&overlay);
-    let text = format!(
-        "-- Vos changements du bureau Signal (ancien hyprland.conf), repris par Last1 Panel.\n{}",
-        conversion.lua
-    );
     let target = hypr_dir.join(hypr_overlay::FILE);
-    if player_file::read(&target).is_ok_and(|old| old == text) {
+    let old = player_file::read(&target).ok()?;
+    // hyprland.lua is the player's: with lines of their own under the Signal
+    // desktop, only what we already put there is looked after
+    let ours = old.starts_with(PERSONAL) && hypr_lua::is_required(&hypr_dir, hypr_overlay::FILE);
+    if !ours && !hypr_overlay::signal_lua_in_place(&hypr_dir, model) {
+        return None;
+    }
+
+    let installed = player_file::read(installed).ok()?;
+    let overlay = hypr_overlay::personal(&hypr_dir.join("hyprland.conf"), home, &installed)?;
+    if old.is_empty() && overlay.items.is_empty() {
+        return None;
+    }
+    let conversion = hypr_convert::convert(&overlay);
+    let text = format!("{PERSONAL}{}", conversion.lua);
+    if old == text && hypr_lua::is_required(&hypr_dir, hypr_overlay::FILE) {
         return None;
     }
 
@@ -252,10 +291,14 @@ pub fn personal_overlay(exec: &dyn Exec, home: &Path) -> Option<Result<Overlay, 
         return Some(Err(errors));
     }
 
-    let placed = player_file::write(&target, &text)
-        .map_err(|e| e.to_string())
-        .and_then(|_| hypr_lua::ensure_required(&hypr_dir, hypr_overlay::FILE).map_err(|e| e.to_string()));
-    Some(placed.map(|()| (conversion.start, conversion.skipped)))
+    let placed = player_file::keep_copy(&target)
+        .and_then(|_| player_file::write(&target, &text))
+        .and_then(|_| hypr_lua::ensure_required(&hypr_dir, hypr_overlay::FILE));
+    Some(placed.map_err(|e| e.to_string()).map(|()| Overlay {
+        first: old.is_empty(),
+        start: conversion.start,
+        skipped: conversion.skipped,
+    }))
 }
 
 /// Prepares the conversion without writing anything: the Lua text and the
@@ -453,6 +496,48 @@ mod tests {
         assert!(!by_go_to_linux(dir.path(), &hook));
         fs::write(&hook, "").unwrap();
         assert!(by_go_to_linux(dir.path(), &hook));
+    }
+
+    #[test]
+    fn wrong_personal_layers_are_put_right_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let hypr = home.join(".config/hypr");
+        fs::create_dir_all(&hypr).unwrap();
+        let (installed, model) = (dir.path().join("stock.conf"), dir.path().join("model.lua"));
+        let stock = include_str!("signal_stock/v17.conf");
+        fs::write(&installed, stock).unwrap();
+        fs::write(&model, "dofile(\"signal.lua\")\n").unwrap();
+        fs::write(hypr.join("gtl-machine.conf"), "").unwrap();
+        fs::write(hypr.join("hyprland.lua"), "dofile(\"signal.lua\")\n").unwrap();
+        fs::write(hypr.join("hyprland.conf"), stock).unwrap();
+        let overlay = || personal_overlay(&accepted(), home, &installed, &model);
+        let perso = hypr.join("last1-panel-perso.lua");
+        assert_eq!(overlay(), None, "nothing changed, nothing written");
+        assert!(!perso.exists());
+
+        // carried over the first time: launched and said
+        fs::write(hypr.join("hyprland.conf"), format!("{stock}bind = SUPER, W, exec, kitty\n")).unwrap();
+        assert!(overlay().unwrap().unwrap().first);
+        let right = fs::read_to_string(&perso).unwrap();
+        assert!(right.contains("kitty") && !right.contains("unbind"));
+        assert_eq!(overlay(), None);
+
+        // an older version of ours removed Signal shortcuts: they come back,
+        // even with the player's own lines in hyprland.lua, and a copy stays
+        let wrong = format!("{PERSONAL}hl.unbind(\"SUPER + D\")\n");
+        fs::write(&perso, &wrong).unwrap();
+        let lua = fs::read_to_string(hypr.join("hyprland.lua")).unwrap() + "hl.config({})\n";
+        fs::write(hypr.join("hyprland.lua"), lua).unwrap();
+        assert!(!overlay().unwrap().unwrap().first);
+        assert_eq!(fs::read_to_string(&perso).unwrap(), right);
+        assert_eq!(fs::read_to_string(hypr.join("last1-panel-perso.lua.last1-panel.bak")).unwrap(), wrong);
+
+        // nothing personal left: emptied the same way
+        fs::write(hypr.join("hyprland.conf"), stock).unwrap();
+        assert!(overlay().unwrap().is_ok());
+        assert!(!fs::read_to_string(&perso).unwrap().contains("hl."));
+        assert_eq!(overlay(), None);
     }
 
     #[test]
