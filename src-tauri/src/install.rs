@@ -190,7 +190,7 @@ fn service_unit(cli: &Path) -> String {
     let path = cli.display().to_string().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");
     SERVICE_UNIT
         .replace("Enabled for every account by the package", "Enabled for this account by the AppImage")
-        .replace("ExecStart=/usr/bin/last1-panel-cli watch", &format!("ExecStart=\"{path}\" watch"))
+        .replace("/usr/bin/last1-panel-cli", &format!("\"{path}\""))
 }
 
 /// The package manifest, pointed at the user's library.
@@ -333,7 +333,8 @@ mod tests {
         assert!(entry.contains(&format!("\nExec=\"{}\"\n", layout.binary.display())));
         assert!(entry.contains("Icon=last1-panel") && entry.contains("Name=Last1 Panel"));
         let unit = fs::read_to_string(layout.unit()).unwrap();
-        assert!(unit.contains(&format!("ExecStart=\"{}\" watch", layout.cli().display())));
+        assert!(unit.contains(&format!("\nExecStart=\"{}\" watch\n", layout.cli().display())));
+        assert!(unit.contains(&format!("\nExecStopPost=-\"{}\" give-back\n", layout.cli().display())));
         assert!(!unit.contains("/usr/bin"));
         assert_eq!(fs::read_link(layout.unit_link()).unwrap(), PathBuf::from("../last1-panel-apply.service"));
         assert_eq!(fs::read(&layout.command).unwrap(), b"cli v1", "terminal command");

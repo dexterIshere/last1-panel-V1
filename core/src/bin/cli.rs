@@ -10,6 +10,9 @@
 //!                                            screen is plugged or woken up,
 //!                                            tray icon, keeps the AppImage
 //!                                            up to date
+//!   last1-panel-cli give-back                put back what a game changed (cpu
+//!                                            limit, fans, apps' cpu share), run
+//!                                            by systemd when the service stops
 //!   last1-panel-cli update                   update the AppImage now
 //!   last1-panel-cli diagnostic [--json]      in-game performance, what's
 //!                                            holding this PC back (text report,
@@ -48,6 +51,10 @@ fn main() -> ExitCode {
         Some("run") => run(&args[1..]),
         Some("apply") => apply(&args[1..]),
         Some("watch") => watch(),
+        Some("give-back") => {
+            game_power();
+            ExitCode::SUCCESS
+        }
         Some("update") => update_now(),
         Some("diagnostic") => {
             let report = Panel::system().performance_report();
@@ -1015,6 +1022,17 @@ fn restart_after_update() -> ! {
     std::process::exit(75);
 }
 
+/// What the running game gets from the pc: extra power, first place on the cpu
+/// (system/game_power.rs). Making one gives back what a game cut short left.
+fn game_power() -> last1_panel_core::system::game_power::GamePower {
+    use last1_panel_core::paths;
+    last1_panel_core::system::game_power::GamePower::new(
+        std::path::Path::new("/"),
+        &paths::game_logs_dir(),
+        &paths::cache_dir(),
+    )
+}
+
 /// During games. Every 20s it reads the GPUs' PCIe link (the driver can
 /// narrow it at idle, so the diagnostic goes by the widest one seen in game).
 /// Once a minute it records what MangoHud can't see around the game
@@ -1027,14 +1045,7 @@ fn watch_game() {
     let logs = last1_panel_core::paths::game_logs_dir();
     let sys = std::path::Path::new("/sys");
     let exec = SystemExec { timeout: Duration::from_secs(10), ..SystemExec::default() };
-    // full power on AC, given back when the game ends (system/game_power.rs)
-    let mut power = last1_panel_core::system::game_power::GamePower::new(
-        sys,
-        std::path::Path::new("/dev"),
-        &logs,
-        &last1_panel_core::paths::power_limit_file(),
-        &last1_panel_core::paths::razer_mode_file(),
-    );
+    let mut power = game_power();
     use last1_panel_core::system::input_devices;
     let proc_dir = std::path::Path::new("/proc");
     let mut devices = input_devices::detect(proc_dir);
@@ -1048,23 +1059,9 @@ fn watch_game() {
     // per program: highest 20s usage and most processes seen
     let mut cpu_peak: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
     let mut steam_shaders = false;
-    // Discord, browser… pushed to compressed memory when RAM fills up
-    // (system/background_memory.rs)
-    use last1_panel_core::system::background_memory;
-    let user_cgroup = background_memory::user_root(
-        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        std::path::Path::new("/sys/fs/cgroup"),
-    );
-    // those apps also get a lower CPU share than the game
-    // (system/background_cpu.rs), restored if the service died mid-game
-    use last1_panel_core::system::background_cpu;
-    let cpu_state = last1_panel_core::paths::background_cpu_file();
-    background_cpu::restore(&cpu_state);
     // current game log, so a new game started right after (Steam never seen
     // idle) starts from scratch
     let mut game_log: Option<std::path::PathBuf> = None;
-    let mut compressed_at: Option<std::time::Instant> = None;
-    let mut compressed: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
     let mut memory_peak: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     // per card: widest and fastest link
     let mut best: std::collections::BTreeMap<String, (u32, Option<f64>)> = std::collections::BTreeMap::new();
@@ -1078,9 +1075,6 @@ fn watch_game() {
             (procs, procs_at) = (cpu_users::snapshot(proc_dir), std::time::Instant::now());
             playing = false;
             game_log = None;
-            if cpu_state.exists() {
-                background_cpu::restore(&cpu_state);
-            }
             power.give_back();
             continue;
         }
@@ -1097,8 +1091,7 @@ fn watch_game() {
             playing = true;
             cpu_peak.clear();
             steam_shaders = false;
-            compressed.clear();
-            compressed_at = None;
+            power.squeezed.clear();
             memory_peak.clear();
             best.clear();
             tick = 0;
@@ -1172,24 +1165,6 @@ fn watch_game() {
                 })
                 .collect();
             context.steam_shaders |= steam_shaders;
-            // RAM filling up: tuck the side apps away early, at most every
-            // 10 min
-            if let Some(root) = &user_cgroup
-                && compressed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(600))
-                && background_memory::memory_tight(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default())
-            {
-                compressed_at = Some(std::time::Instant::now());
-                for (app, bytes) in background_memory::compress(&background_memory::groups(root, proc_dir)) {
-                    *compressed.entry(app).or_default() += bytes;
-                }
-            }
-            // the game gets CPU before Discord, the browser…
-            if let Some(root) = &user_cgroup
-                && let Some(game) = background_cpu::game_group(proc_dir, std::path::Path::new("/sys/fs/cgroup"))
-            {
-                let apps = background_memory::groups(root, proc_dir);
-                background_cpu::yield_to_game(root, &game, &apps, &cpu_state);
-            }
             let minute = game_context::minute_in(&log).unwrap_or(started.elapsed().as_secs_f64() / 60.0);
             if let Some(pages) = game_context::swap_ins(&std::fs::read_to_string("/proc/vmstat").unwrap_or_default()) {
                 context.add_swap_in(minute, pages);
@@ -1203,7 +1178,7 @@ fn watch_game() {
                 last1_panel_core::games::smooth_motion::observe(&mut context, &game, &framegen_libs);
             }
             let (zram, disk) = game_context::swap_used(&std::fs::read_to_string("/proc/swaps").unwrap_or_default());
-            for (name, bytes) in background_memory::memory_users(proc_dir) {
+            for (name, bytes) in last1_panel_core::system::background_memory::memory_users(proc_dir) {
                 let peak = memory_peak.entry(name).or_default();
                 *peak = (*peak).max(bytes);
             }
@@ -1214,7 +1189,7 @@ fn watch_game() {
             context.zram_used_max = Some(context.zram_used_max.unwrap_or(0.0).max(zram));
             context.swap_disk_max = Some(context.swap_disk_max.unwrap_or(0.0).max(disk));
             context.background_compressed =
-                compressed.iter().map(|(app, bytes)| format!("{app} {:.1} Go", *bytes as f64 / 1e9)).collect();
+                power.squeezed.iter().map(|(app, bytes)| format!("{app} {:.1} Go", *bytes as f64 / 1e9)).collect();
             if let Some(laptop) = power.laptop.as_ref().filter(|_| !game_context::on_battery(sys)) {
                 context.razer = Some(match (&power.razer_error, razer::state(laptop)) {
                     (Some(e), _) => format!("refusé : {e}"),
