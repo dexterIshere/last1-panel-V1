@@ -163,6 +163,7 @@ h4 {
   font-weight: var(--weight-display);
   letter-spacing: var(--tracking-tight);
   line-height: var(--leading-tight);
+  text-wrap: balance;
 }
 
 p {
