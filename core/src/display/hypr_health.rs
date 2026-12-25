@@ -59,6 +59,20 @@ pub fn running_version(exec: &dyn Exec) -> Option<String> {
     Some(version(&output.stdout)).filter(|v| !v.is_empty())
 }
 
+/// Release of the running Hyprland, `None` for a build made between two of them
+/// (hyprland-git: "v0.57.0-123-gabcdef").
+pub fn running_release(exec: &dyn Exec) -> Option<[u32; 3]> {
+    let args = ["-i", "0", "-j", "version"].map(String::from);
+    let text = exec.run("hyprctl", &args).ok().filter(|out| out.success())?.stdout;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if json["tag"].as_str().is_some_and(|tag| tag.contains("-g")) {
+        return None;
+    }
+    let mut numbers = version(&text).split('.').map(|number| number.parse().ok()).collect::<Option<Vec<u32>>>()?;
+    numbers.resize(3, 0);
+    numbers.try_into().ok()
+}
+
 /// What `hyprctl` doesn't tell us: the session came up on Hyprland's example
 /// config (player's config ignored), a hyprland.conf with no Lua on 0.57, or
 /// an auto restore that got refused (`failed`).

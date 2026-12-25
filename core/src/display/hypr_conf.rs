@@ -5,6 +5,7 @@
 //! (`decoration { blur { size = 3 } }` is `decoration:blur:size = 3`), and
 //! special multi-value blocks (`device { name = ... }`, `windowrule { ... }`).
 
+use crate::player_file;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -118,12 +119,16 @@ impl Config {
         if depth > 16 || self.files.iter().any(|f| f == path) {
             return;
         }
-        match fs::read_to_string(path) {
+        // an old Latin-1 accent doesn't make the file unreadable
+        let text = fs::metadata(path)
+            .map_err(|error| format!("{} : {error}", path.display()))
+            .and_then(|_| player_file::read(path).map_err(|error| error.to_string()));
+        match text {
             Ok(text) => {
                 self.files.push(path.to_path_buf());
                 self.read_text(&text, path, home, stack, depth);
             }
-            Err(error) => self.problems.push(format!("{} : {error}", path.display())),
+            Err(problem) => self.problems.push(problem),
         }
     }
 

@@ -8,6 +8,7 @@
 //! hyprtester/test.lua, src/config/lua/bindings/LuaBindingsConfigRules.cpp).
 
 use crate::error::CoreResult;
+use crate::player_file;
 use std::fs;
 use std::path::Path;
 
@@ -48,7 +49,7 @@ fn require_line(module: &str) -> String {
 /// hyprland.lua loads `module` already.
 pub fn is_required(hypr_dir: &Path, module: &str) -> bool {
     let line = require_line(module);
-    fs::read_to_string(hypr_dir.join("hyprland.lua")).is_ok_and(|text| text.lines().any(|l| l.trim() == line))
+    player_file::read(&hypr_dir.join("hyprland.lua")).is_ok_and(|text| text.lines().any(|l| l.trim() == line))
 }
 
 /// Makes hyprland.lua load `module` (same folder), once.
@@ -57,15 +58,13 @@ pub fn ensure_required(hypr_dir: &Path, module: &str) -> CoreResult<()> {
         return Ok(());
     }
     let main = hypr_dir.join("hyprland.lua");
-    let text = fs::read_to_string(&main).unwrap_or_default();
+    let mut new = player_file::read(&main)?;
     let line = require_line(module);
-
-    let mut new = text;
     if !new.is_empty() && !new.ends_with('\n') {
         new.push('\n');
     }
     new.push_str(&format!("\n-- Last1 Panel (fichier qu'il réécrit à chaque réglage)\n{line}\n"));
-    fs::write(&main, new)?;
+    player_file::write(&main, &new)?;
     Ok(())
 }
 
@@ -83,6 +82,15 @@ mod tests {
         assert_eq!(text.matches("pcall(require, \"./last1-panel-mouse.lua\")").count(), 1);
         assert!(text.starts_with("hl.config({})\n"));
         assert_eq!(string("a \"b\" \\c"), r#""a \"b\" \\c""#);
+
+        // an old Latin-1 accent: the player's config stays, whole
+        let accent = b"-- r\xe9glages\nhl.config({})\n";
+        fs::write(dir.path().join("hyprland.lua"), accent).unwrap();
+        ensure_required(dir.path(), "last1-panel-mouse.lua").unwrap();
+        ensure_required(dir.path(), "last1-panel-mouse.lua").unwrap();
+        let bytes = fs::read(dir.path().join("hyprland.lua")).unwrap();
+        assert!(bytes.starts_with(accent));
+        assert_eq!(String::from_utf8_lossy(&bytes).matches("pcall(require").count(), 1);
 
         assert!(!config_lost(dir.path()));
         fs::write(dir.path().join("hyprland.conf"), "monitor = ,preferred,auto,1\n").unwrap();

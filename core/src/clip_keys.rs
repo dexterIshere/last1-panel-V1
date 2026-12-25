@@ -19,6 +19,7 @@ use crate::clips::Key;
 use crate::display::{hypr_health, hypr_lua};
 use crate::error::CoreResult;
 use crate::exec::Exec;
+use crate::player_file;
 use crate::system::desktop::Desktop;
 use crate::system::update_check::needs_lua;
 use std::fs;
@@ -125,20 +126,6 @@ X-KDE-Shortcuts={}
     text
 }
 
-/// Writes `text` to `path` unless it's already there. True if it changed.
-fn write_if_changed(path: &Path, text: &str) -> CoreResult<bool> {
-    if fs::read_to_string(path).is_ok_and(|current| current == text) {
-        return Ok(false);
-    }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let temporary = path.with_extension("last1-panel.new");
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path)?;
-    Ok(true)
-}
-
 pub struct ClipKeys<'a> {
     /// Tools with the session's env (kbuildsycoca6 needs its XDG_DATA_DIRS).
     pub exec: &'a dyn Exec,
@@ -178,7 +165,7 @@ impl ClipKeys<'_> {
             return Ok(());
         }
         let file = self.hypr_dir.join(HYPR_FILE);
-        let current = fs::read_to_string(&file).unwrap_or_default();
+        let current = player_file::read(&file)?;
         let text = hypr_lua_text(&self.cli, keys);
         if current == text && hypr_lua::is_required(&self.hypr_dir, HYPR_FILE) || current.is_empty() && keys.is_empty()
         {
@@ -193,7 +180,7 @@ impl ClipKeys<'_> {
                 self.hyprctl(&["eval", &bind])?;
             }
         }
-        write_if_changed(&file, &text)?;
+        player_file::write(&file, &text)?;
         hypr_lua::ensure_required(&self.hypr_dir, HYPR_FILE)
     }
 
@@ -217,7 +204,7 @@ impl ClipKeys<'_> {
         for (file, its_keys) in [(KDE_FILE, BOTH), (KDE_VICE_FILE, VICE)] {
             let path = self.applications.join(file);
             if its_keys == keys {
-                changed |= write_if_changed(&path, &kde_text(&self.cli, keys))?;
+                changed |= player_file::write(&path, &kde_text(&self.cli, keys))?;
             } else if path.exists() {
                 fs::remove_file(&path)?;
                 changed = true;

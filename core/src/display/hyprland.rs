@@ -1,11 +1,20 @@
 //! Hyprland: screens read with `hyprctl -j monitors all`, set with
 //! `monitor = ...` rules in ~/.config/hypr/monitors.conf (which go-to-linux's
-//! Signal desktop and nwg-displays already use) and applied right away with
-//! `hyprctl keyword monitor`.
+//! Signal desktop and nwg-displays already use).
+//!
+//! - up to 0.56, Hyprland reads monitors.conf itself, rules go live with
+//!   `hyprctl keyword monitor`
+//! - 0.57 and up (Lua config, hypr_lua.rs), our `last1-panel-monitors.lua`
+//!   (hypr_screens.lua) rereads monitors.conf on every load, whoever wrote it.
+//!   Everything goes live with `hyprctl reload`: `hl.monitor` only adds to a
+//!   rule already loaded, it can't take a color profile off.
+//!
+//! A change is shown first and only written once the player keeps it: whatever
+//! happens in between, a reload brings back the screens as they were.
 //!
 //! As long as monitors.conf starts with "# gtl:auto", go-to-linux puts native
-//! resolution and max refresh back on every login. Our first write replaces
-//! that header so the user's setting wins.
+//! resolution and max refresh back on every login. Setting a screen here
+//! replaces that header so the player's setting wins; colors alone don't.
 
 use super::model::{self, Mode, Output, OutputChange, Position, Rotation, Vrr};
 use super::{DisplayBackend, Features, ProfileState};
@@ -13,13 +22,23 @@ use crate::color::icc::Transfer;
 use crate::error::{CoreError, CoreResult};
 use crate::exec::Exec;
 use crate::i18n::t;
+use crate::player_file;
 use serde::Deserialize;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 const PROGRAM: &str = "hyprctl";
 const GTL_AUTO: &str = "# gtl:auto";
+/// What 0.57 and up loads (hypr_screens.lua).
+const SCRIPT: &str = "last1-panel-monitors.lua";
+/// Color profile of each screen, "DP-1 = /path.icc": on 0.57 and up, all of them
+/// (go-to-linux rewrites monitors.conf on every login), before, those waiting
+/// for HDR to be turned off.
+const COLOURS: &str = "last1-panel-couleurs.txt";
+/// Rules being tried, the first line says until when (0.57 and up).
+const TRY: &str = "last1-panel-essai.txt";
 /// Rule of a screen that's off, kept as a comment so it comes back as it was.
 const SAVED: &str = "# last1-panel, écran éteint : ";
 const HEADER: [&str; 3] = [
@@ -34,6 +53,8 @@ struct Monitor {
     name: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    description: String,
     width: u32,
     height: u32,
     refresh_rate: f64,
@@ -125,6 +146,32 @@ impl Rule {
         }
     }
 
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.extra("cm"), Some("hdr" | "hdredid"))
+    }
+
+    /// Without the size and place Hyprland gives a screen that's off (0x0 at
+    /// -1x-1), which an older version of ours could write down.
+    fn sane(mut self) -> Rule {
+        if self.mode.starts_with("0x0") {
+            self.mode.clear();
+        }
+        if self.position == "-1x-1" {
+            self.position.clear();
+        }
+        self
+    }
+
+    /// Same rule, color profile aside.
+    fn same_but_profile(&self, other: &Rule) -> bool {
+        let plain = |rule: &Rule| {
+            let mut rule = rule.clone();
+            rule.set_extra("icc", None);
+            rule
+        };
+        plain(self) == plain(other)
+    }
+
     /// Rule args without "monitor = " (for `hyprctl keyword monitor`).
     pub fn arguments(&self) -> String {
         if self.disabled {
@@ -159,10 +206,15 @@ impl Rule {
         for (key, value) in &self.extras {
             let number = |v: &str| v.parse::<f64>().ok().map(|n| format!("{key} = {n}"));
             let field = match key.as_str() {
-                "transform" | "bitdepth" | "vrr" | "supports_wide_color" | "supports_hdr" => {
-                    value.parse::<i64>().ok().map(|n| format!("{key} = {n}"))
-                }
-                "sdrbrightness" | "sdrsaturation" => number(value),
+                "transform"
+                | "bitdepth"
+                | "vrr"
+                | "supports_wide_color"
+                | "supports_hdr"
+                | "sdr_max_luminance"
+                | "max_luminance"
+                | "max_avg_luminance" => value.parse::<i64>().ok().map(|n| format!("{key} = {n}")),
+                "sdrbrightness" | "sdrsaturation" | "sdr_min_luminance" | "min_luminance" => number(value),
                 "cm" | "sdr_eotf" | "icc" | "mirror" => Some(format!("{key} = {}", string(value))),
                 _ => None,
             };
@@ -201,13 +253,64 @@ impl MonitorsFile {
         self.lines.iter().filter_map(|line| Rule::parse(line)).rfind(|rule| rule.name == name)
     }
 
+    /// The rule Hyprland uses for a screen: by its connector or its
+    /// description, else the one for every screen, under the connector's name.
+    fn applied(&self, name: &str, description: &str) -> Option<Rule> {
+        let description = description.replace(',', "");
+        let theirs = |rule: &Rule| match rule.name.strip_prefix("desc:") {
+            Some(start) => !start.trim().is_empty() && description.starts_with(start.trim()),
+            None => rule.name == name,
+        };
+        let rules = self.rules();
+        let any = || rules.iter().rfind(|rule| rule.name.is_empty()).cloned();
+        rules.iter().rfind(|rule| theirs(rule)).cloned().or_else(|| Some(Rule { name: name.to_string(), ..any()? }))
+    }
+
     pub fn is_gtl_auto(&self) -> bool {
         self.lines.first().is_some_and(|line| line.trim() == GTL_AUTO)
     }
 
+    /// Rules an older version of ours wrote wrong, put right: a color profile
+    /// next to HDR (which Hyprland then ignores), moved to `waiting`, the size
+    /// and place of a screen that's off, and VRR in videos too where the
+    /// desktop only wants it in games (`games_only`). True if something changed.
+    fn repair(&mut self, games_only: bool, waiting: &mut BTreeMap<String, String>) -> bool {
+        let mut changed = false;
+        for line in &mut self.lines {
+            let (start, text) = match line.strip_prefix(SAVED) {
+                Some(rest) => (SAVED, rest),
+                None => ("", line.as_str()),
+            };
+            let Some(before) = Rule::parse(text).filter(|rule| !rule.disabled) else { continue };
+            let mut rule = before.clone().sane();
+            if rule.mode.is_empty() {
+                rule.mode = "preferred".into();
+            }
+            if rule.position.is_empty() {
+                rule.position = "auto".into();
+            }
+            if rule.is_hdr()
+                && let Some(icc) = rule.extra("icc").map(str::to_string)
+            {
+                waiting.entry(rule.name.clone()).or_insert(icc);
+                rule.set_extra("icc", None);
+            }
+            if games_only && rule.extra("vrr") == Some("2") {
+                rule.set_extra("vrr", Some("3".into()));
+            }
+            if rule != before {
+                let comment = text.find('#').map(|at| format!(" {}", &text[at..])).unwrap_or_default();
+                *line = format!("{start}{}{comment}", rule.line());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Replaces this screen's rule (or appends it).
     pub fn set_rule(&mut self, rule: &Rule) {
-        if self.is_gtl_auto() {
+        let colours_only = self.rule(&rule.name).is_some_and(|before| before.same_but_profile(rule));
+        if self.is_gtl_auto() && !colours_only {
             // swap go-to-linux's header ("# gtl:auto" and its two explanation
             // lines) for ours
             let explanation = self.lines.iter().skip(1).take_while(|line| line.starts_with('#')).count();
@@ -216,25 +319,23 @@ impl MonitorsFile {
             self.lines.extend(HEADER.iter().map(|line| line.to_string()));
         }
 
-        // screen back on, its saved rule isn't needed anymore
-        if !rule.disabled {
+        // screen back on: its saved rule isn't needed anymore. Screen off: the
+        // full rule stays as a comment
+        let was_off = self.rule(&rule.name).is_some_and(|before| before.disabled);
+        let saved = (rule.disabled && !(was_off && self.saved_rule(&rule.name).is_some()) && !rule.mode.is_empty())
+            .then(|| format!("{SAVED}{}", Rule { disabled: false, ..rule.clone() }.line()));
+        if !rule.disabled || saved.is_some() {
             self.lines.retain(|line| {
                 !line.strip_prefix(SAVED).and_then(Rule::parse).is_some_and(|saved| saved.name == rule.name)
             });
         }
 
         let mut replaced = false;
-        let mut saved = None;
         self.lines.retain_mut(|line| match Rule::parse(line) {
             Some(existing) if existing.name == rule.name => {
                 if replaced {
                     false
                 } else {
-                    // screen off: the full rule stays as a comment
-                    if rule.disabled && !existing.disabled {
-                        saved = Some(format!("{SAVED}{}", existing.line()));
-                    }
-
                     // keep the user's end of line comment
                     let comment = line.find('#').map(|at| line[at..].to_string());
                     *line = match comment {
@@ -311,16 +412,19 @@ impl Hyprland {
         self.config_dir.join("monitors.conf")
     }
 
-    fn file(&self) -> MonitorsFile {
-        MonitorsFile::parse(&fs::read_to_string(self.monitors_conf()).unwrap_or_default())
+    fn file(&self) -> CoreResult<MonitorsFile> {
+        Ok(MonitorsFile::parse(&player_file::read(&self.monitors_conf())?))
     }
 
     /// Lua config (Hyprland 0.57+): hyprland.conf and monitors.conf aren't read
-    /// anymore and `hyprctl keyword` is refused. Rules still live in
-    /// monitors.conf and get copied to last1-panel-monitors.lua, which
-    /// hyprland.lua loads (hypr_lua.rs).
+    /// anymore and `hyprctl keyword` is refused.
     fn lua(&self) -> bool {
         super::hypr_lua::uses_lua(&self.config_dir)
+    }
+
+    /// go-to-linux's Signal desktop.
+    fn signal(&self) -> bool {
+        self.config_dir.join("gtl-machine.conf").exists()
     }
 
     fn monitors(&self) -> CoreResult<Vec<Monitor>> {
@@ -339,17 +443,71 @@ impl Hyprland {
             .unwrap_or(0) as u32
     }
 
-    fn to_output(&self, monitor: &Monitor, file: &MonitorsFile, default_vrr: u32) -> Output {
-        let rule = file.rule(&monitor.name);
+    /// `COLOURS`: which color profile each screen has.
+    fn colours(&self) -> CoreResult<BTreeMap<String, String>> {
+        let text = player_file::read(&self.config_dir.join(COLOURS))?;
+        Ok(text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once(" = "))
+            .map(|(name, icc)| (name.trim().to_string(), icc.trim().to_string()))
+            .collect())
+    }
+
+    fn save_colours(&self, colours: &BTreeMap<String, String>) -> CoreResult<bool> {
+        let path = self.config_dir.join(COLOURS);
+        if colours.is_empty() && !path.exists() {
+            return Ok(false);
+        }
+        let mut text = String::from("# Profils de couleurs des écrans, écrits par Last1 Panel.\n");
+        for (name, icc) in colours {
+            text.push_str(&format!("{name} = {icc}\n"));
+        }
+        player_file::write(&path, &text)
+    }
+
+    /// Color profile in place on a screen whose rule is `rule` (or waiting for
+    /// HDR to be turned off).
+    fn colour_of(&self, rule: &Rule, colours: &BTreeMap<String, String>) -> Option<String> {
+        let waiting = colours.get(&rule.name).cloned();
+        let written = rule.extra("icc").map(str::to_string);
+        match (self.lua(), rule.is_hdr()) {
+            (false, false) => written,
+            _ => waiting.or(written),
+        }
+    }
+
+    fn to_output(
+        &self,
+        monitor: &Monitor,
+        file: &MonitorsFile,
+        default_vrr: u32,
+        colours: &BTreeMap<String, String>,
+    ) -> Output {
+        let applied = file.applied(&monitor.name, &monitor.description);
+        // off: Hyprland doesn't know its size and place anymore, its rule does
+        let name = applied.as_ref().map_or(&monitor.name, |rule| &rule.name);
+        let rule =
+            if monitor.disabled { file.saved_rule(name) } else { applied.filter(|r| !r.disabled) }.map(Rule::sane);
         let extra = |key: &str| rule.as_ref().and_then(|rule| rule.extra(key).map(str::to_string));
         let edid = crate::system::edid::for_connector(&self.sys, &monitor.name);
 
         let mut modes: Vec<Mode> = monitor.available_modes.iter().filter_map(|mode| parse_mode(mode)).collect();
         model::sort_modes(&mut modes);
-        let current = Mode::new(monitor.width, monitor.height, monitor.refresh_rate);
-        let current_mode = model::closest(&modes, |m| m, &current).cloned().or(Some(current));
+        let (current, scale, transform) = if monitor.disabled {
+            let mode = rule.as_ref().and_then(|rule| parse_mode(&rule.mode)).or_else(|| modes.first().cloned());
+            let scale = rule.as_ref().and_then(|rule| rule.scale.parse().ok()).unwrap_or(1.0);
+            (mode, scale, extra("transform").and_then(|value| value.parse().ok()).unwrap_or(0))
+        } else {
+            let mode = Mode::new(monitor.width, monitor.height, monitor.refresh_rate);
+            (Some(mode), monitor.scale, monitor.transform)
+        };
+        let current_mode = current
+            .as_ref()
+            .and_then(|current| model::closest(&modes, |m| m, current).cloned())
+            .or(current)
+            .filter(|mode| mode.width > 0);
         let vrr = extra("vrr").and_then(|v| v.parse().ok()).unwrap_or(default_vrr);
-        let cm = extra("cm").unwrap_or_default();
 
         Output {
             name: monitor.name.clone(),
@@ -365,8 +523,8 @@ impl Hyprland {
             position: Position { x: monitor.x, y: monitor.y },
             // Hyprland only uses multiples of 1/120 and only shows two
             // decimals (4/3 reads as 1.33)
-            scale: (monitor.scale * 120.0).round() / 120.0,
-            rotation: match monitor.transform {
+            scale: (scale * 120.0).round() / 120.0,
+            rotation: match transform {
                 1 => Rotation::Left,
                 2 => Rotation::Inverted,
                 3 => Rotation::Right,
@@ -377,7 +535,7 @@ impl Hyprland {
                 1 => Vrr::Always,
                 _ => Vrr::Fullscreen,
             }),
-            hdr: edid.filter(|m| m.hdr).map(|_| cm == "hdr" || cm == "hdredid"),
+            hdr: edid.filter(|m| m.hdr).map(|_| rule.as_ref().is_some_and(Rule::is_hdr)),
             bit_depth: Some(
                 if extra("bitdepth").as_deref() == Some("10") || monitor.current_format.contains("2101010") {
                     10
@@ -385,19 +543,21 @@ impl Hyprland {
                     8
                 },
             ),
-            icc_profile: Some(extra("icc").unwrap_or_default()),
+            icc_profile: Some(rule.as_ref().and_then(|rule| self.colour_of(rule, colours)).unwrap_or_default()),
         }
     }
 
-    /// Full rule for a screen after a change: the existing rule (or the one
-    /// saved when it was turned off), then whatever changed between `before`
-    /// and `after`. Args we don't touch stay as written (mirrored rotations,
-    /// `vrr, 3`, args added by hand).
-    fn rule_for(&self, before: &Output, after: &Output, file: &MonitorsFile) -> Rule {
+    /// Full rule for a screen after a change: the rule Hyprland uses (or the one
+    /// saved when it was turned off), then whatever changed between `before` and
+    /// `after`. Args we don't touch stay as written (mirrored rotations,
+    /// `vrr, 3`, args added by hand, `auto`).
+    fn rule_for(&self, before: &Output, after: &Output, file: &MonitorsFile, description: &str) -> Rule {
+        let applied = file.applied(&after.name, description);
+        let name = applied.as_ref().map_or_else(|| after.name.clone(), |rule| rule.name.clone());
         let mut rule =
-            file.rule(&after.name).filter(|rule| !rule.disabled).or_else(|| file.saved_rule(&after.name)).unwrap_or(
-                Rule {
-                    name: after.name.clone(),
+            applied.filter(|rule| !rule.disabled).or_else(|| file.saved_rule(&name)).map(Rule::sane).unwrap_or_else(
+                || Rule {
+                    name,
                     mode: String::new(),
                     position: String::new(),
                     scale: String::new(),
@@ -406,24 +566,39 @@ impl Hyprland {
                 },
             );
 
+        let turned_on = after.enabled && !before.enabled;
+        let resized = after.current_mode != before.current_mode || after.scale != before.scale;
+        // a new size goes with its place, or the neighbours end up on top of it
+        let placed = resized || after.position != before.position || after.rotation != before.rotation;
+        if (resized || placed && !turned_on || rule.mode.is_empty())
+            && let Some(mode) = &after.current_mode
+        {
+            rule.mode = format!("{}x{}@{}", mode.width, mode.height, format_number(mode.refresh_hz(), 3));
+        }
+        let position = format!("{}x{}", after.position.x, after.position.y);
+        // its old place may be taken since
+        let taken = turned_on && !rule.position.starts_with("auto") && rule.position != position;
+        if placed || taken || rule.position.is_empty() {
+            rule.position = position;
+        }
+        if resized || placed && !turned_on || rule.scale.is_empty() {
+            rule.scale = format_number(after.scale, 4);
+        }
+
         if !after.enabled {
             return Rule { disabled: true, ..rule };
         }
 
-        if let Some(mode) = &after.current_mode {
-            rule.mode = format!("{}x{}@{}", mode.width, mode.height, format_number(mode.refresh_hz(), 3));
-        }
-        rule.position = format!("{}x{}", after.position.x, after.position.y);
-        rule.scale = format_number(after.scale, 4);
-
+        // back to normal is written too: on 0.57 and up, a rule without it keeps
+        // what hyprland.lua says
         if after.rotation != before.rotation {
             let transform = match after.rotation {
-                Rotation::Normal => None,
-                Rotation::Left => Some("1"),
-                Rotation::Inverted => Some("2"),
-                Rotation::Right => Some("3"),
+                Rotation::Normal => "0",
+                Rotation::Left => "1",
+                Rotation::Inverted => "2",
+                Rotation::Right => "3",
             };
-            rule.set_extra("transform", transform.map(str::to_string));
+            rule.set_extra("transform", Some(transform.into()));
         }
         if after.vrr != before.vrr
             && let Some(vrr) = after.vrr
@@ -431,6 +606,9 @@ impl Hyprland {
             let value = match vrr {
                 Vrr::Never => "0",
                 Vrr::Always => "1",
+                // go-to-linux's own choice: in games only, never in a video,
+                // which it tells apart with window rules
+                Vrr::Fullscreen if self.signal() || self.default_vrr() == 3 => "3",
                 Vrr::Fullscreen => "2",
             };
             rule.set_extra("vrr", Some(value.into()));
@@ -438,29 +616,48 @@ impl Hyprland {
         if after.bit_depth != before.bit_depth
             && let Some(bits) = after.bit_depth
         {
-            rule.set_extra("bitdepth", (bits == 10).then(|| "10".into()));
+            rule.set_extra("bitdepth", Some(if bits == 10 { "10" } else { "8" }.into()));
         }
         if after.hdr != before.hdr {
             match after.hdr {
-                Some(true) => {
-                    // HDR doesn't mix with an ICC profile (Hyprland ignores it then)
-                    rule.set_extra("cm", Some("hdr".into()));
-                    rule.set_extra("icc", None);
-                }
-                Some(false) if matches!(rule.extra("cm"), Some("hdr" | "hdredid")) => rule.set_extra("cm", None),
+                Some(true) => rule.set_extra("cm", Some("hdr".into())),
+                Some(false) if rule.is_hdr() => rule.set_extra("cm", Some("srgb".into())),
                 _ => {}
             }
         }
         rule
     }
 
-    fn keyword(&self, rule: &Rule) -> CoreResult<()> {
-        let args: Vec<String> = if self.lua() {
-            vec!["eval".into(), rule.lua()]
-        } else {
-            vec!["keyword".into(), "monitor".into(), rule.arguments()]
-        };
+    /// What `changes` make of monitors.conf and of the color profiles, and the
+    /// rules that change.
+    fn plan(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Plan> {
+        let monitors = self.monitors()?;
+        let mut plan = Plan { file: self.file()?, colours: self.colours()?, rules: Vec::new() };
+        for change in changes {
+            let Some(output) = before.iter().find(|o| o.name == change.name) else { continue };
+            let description = monitors.iter().find(|m| m.name == change.name).map_or("", |m| &m.description);
+            let mut rule = self.rule_for(output, &change.applied_to(output), &plan.file, description);
 
+            // Hyprland drops HDR for a color profile: it waits aside
+            if rule.is_hdr() {
+                if let Some(icc) = rule.extra("icc").map(str::to_string) {
+                    plan.colours.insert(rule.name.clone(), icc);
+                    rule.set_extra("icc", None);
+                }
+            } else if !self.lua()
+                && !rule.disabled
+                && let Some(icc) = plan.colours.remove(&rule.name)
+            {
+                rule.set_extra("icc", Some(icc));
+            }
+            plan.file.set_rule(&rule);
+            plan.rules.push(rule);
+        }
+        Ok(plan)
+    }
+
+    fn hyprctl(&self, args: &[&str]) -> CoreResult<()> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let output = self.exec.run_ok(PROGRAM, &args)?;
         let answer = output.stdout.trim();
         if answer == "ok" || answer.is_empty() {
@@ -470,75 +667,182 @@ impl Hyprland {
         }
     }
 
-    fn save(&self, file: &MonitorsFile) -> CoreResult<()> {
-        write_atomic(&self.monitors_conf(), &file.text())?;
+    /// The screens as the files have them.
+    fn reload(&self) -> CoreResult<()> {
+        self.hyprctl(&["reload"])
+    }
+
+    /// The VCGT curve of a color profile only reaches the GPU gamma table when
+    /// the whole screen gets reapplied.
+    fn repaint(&self) -> CoreResult<()> {
+        let reload = if self.lua() { "hl.dsp.force_renderer_reload()" } else { "forcerendererreload" };
+        self.hyprctl(&["dispatch", reload])
+    }
+
+    fn script(&self) -> String {
+        let folder = format!("{}/", self.config_dir.display());
+        include_str!("hypr_screens.lua").replace("@DOSSIER@", &super::hypr_lua::string(&folder))
+    }
+
+    /// Has hyprland.lua load our script. True if it wasn't already the case.
+    fn load_script(&self) -> CoreResult<bool> {
+        let changed = player_file::write(&self.config_dir.join(SCRIPT), &self.script())?;
+        let loaded = super::hypr_lua::is_required(&self.config_dir, SCRIPT);
+        super::hypr_lua::ensure_required(&self.config_dir, SCRIPT)?;
+        Ok(changed || !loaded)
+    }
+
+    fn end_try(&self) -> CoreResult<()> {
+        match std::fs::remove_file(self.config_dir.join(TRY)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, plan: &Plan) -> CoreResult<()> {
+        player_file::write(&self.monitors_conf(), &plan.file.text())?;
+        self.save_colours(&plan.colours)?;
         if self.lua() {
-            let rules: Vec<String> = file.rules().iter().map(Rule::lua).collect();
-            let text = format!(
-                "-- Écrans réglés avec Last1 Panel (repris de monitors.conf à chaque réglage).\n{}\n",
-                rules.join("\n")
-            );
-            write_atomic(&self.config_dir.join("last1-panel-monitors.lua"), &text)?;
-            super::hypr_lua::ensure_required(&self.config_dir, "last1-panel-monitors.lua")?;
+            self.load_script()?;
         }
         Ok(())
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> CoreResult<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+/// See `Hyprland::plan`.
+struct Plan {
+    file: MonitorsFile,
+    colours: BTreeMap<String, String>,
+    rules: Vec<Rule>,
+}
+
+/// Screens that are off get a free place, the one they had if nothing took it.
+fn place_disabled(outputs: &mut [Output], places: &BTreeMap<String, Position>) {
+    let rect = |output: &Output| {
+        let (w, h) = output.logical_size();
+        (output.position.x, output.position.y, w, h)
+    };
+    let mut taken: Vec<_> = outputs.iter().filter(|o| o.enabled).map(rect).collect();
+    for output in outputs.iter_mut().filter(|o| !o.enabled) {
+        let free = |(x, y, w, h): (i32, i32, i32, i32), taken: &[(i32, i32, i32, i32)]| {
+            taken.iter().all(|(tx, ty, tw, th)| x >= tx + tw || *tx >= x + w || y >= ty + th || *ty >= y + h)
+        };
+        let old = places.get(&output.name).copied();
+        if let Some(old) = old {
+            output.position = old;
+        }
+        if old.is_none() || !free(rect(output), &taken) {
+            let last = taken.iter().max_by_key(|(x, _, w, _)| x + w);
+            output.position = last.map_or(Position::default(), |(x, y, w, _)| Position { x: x + w, y: *y });
+        }
+        taken.push(rect(output));
     }
-    let temporary = path.with_extension("conf.last1-panel.new");
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
 }
 
 impl DisplayBackend for Hyprland {
     fn features(&self) -> Features {
-        Features {
-            primary: false,
-            bit_depths: vec![8, 10],
-            live_color: false,
-            icc_transfer: Transfer::Srgb,
-            read_only: None,
+        Features { primary: false, bit_depths: vec![8, 10], live_color: false, read_only: None }
+    }
+
+    fn icc_transfer(&self) -> Transfer {
+        // Hyprland's main branch has a better table since, whichever release
+        // comes next: only those known for the old one
+        let release = super::hypr_health::running_release(self.exec.as_ref());
+        if release.is_some_and(|release| ([0, 55, 0]..=[0, 57, 2]).contains(&release)) {
+            Transfer::SrgbTable
+        } else {
+            Transfer::Srgb
         }
     }
 
     fn outputs(&self) -> CoreResult<Vec<Output>> {
-        let file = self.file();
+        // only shown here: a file that can't be read stops what would write it
+        let file = self.file().unwrap_or_default();
+        let colours = self.colours().unwrap_or_default();
         let default_vrr = self.default_vrr();
-        Ok(self.monitors()?.iter().map(|monitor| self.to_output(monitor, &file, default_vrr)).collect())
+        let monitors = self.monitors()?;
+        let mut outputs: Vec<Output> =
+            monitors.iter().map(|monitor| self.to_output(monitor, &file, default_vrr, &colours)).collect();
+
+        let places = monitors.iter().filter(|monitor| monitor.disabled).filter_map(|monitor| {
+            let name = file.applied(&monitor.name, &monitor.description).map_or(monitor.name.clone(), |r| r.name);
+            let (x, y) =
+                file.saved_rule(&name)?.sane().position.split_once('x').map(|(x, y)| (x.parse(), y.parse()))?;
+            Some((monitor.name.clone(), Position { x: x.ok()?, y: y.ok()? }))
+        });
+        place_disabled(&mut outputs, &places.collect());
+        Ok(outputs)
     }
 
     fn normalize_scale(&self, mode: Option<&Mode>, scale: f64) -> f64 {
         mode.map(|m| valid_scale(m.width, m.height, scale)).unwrap_or(scale)
     }
 
-    /// Rules go through hyprctl first, so a refused rule never lands in
-    /// monitors.conf (it would come back on every login).
     fn apply(&self, changes: &[OutputChange]) -> CoreResult<()> {
-        let current = self.outputs()?;
-        let mut file = self.file();
-        let mut rules = Vec::new();
+        let before = self.outputs()?;
+        self.show(changes, SystemTime::now() + Duration::from_secs(60))?;
+        self.keep(&before, changes)
+    }
 
-        for change in changes {
-            let Some(output) = current.iter().find(|o| o.name == change.name) else { continue };
-            let rule = self.rule_for(output, &change.applied_to(output), &file);
-            file.set_rule(&rule);
-            rules.push(rule);
+    fn show(&self, changes: &[OutputChange], until: SystemTime) -> CoreResult<()> {
+        let plan = self.plan(&self.outputs()?, changes)?;
+        let shown = if self.lua() {
+            let until = until.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+            let mut text = format!("# réglage à l'essai jusqu'à {until}\n");
+            plan.rules.iter().for_each(|rule| text.push_str(&format!("{}\n", rule.line())));
+            self.load_script()?;
+            player_file::write(&self.config_dir.join(TRY), &text)?;
+            self.reload()
+        } else {
+            plan.rules.iter().try_for_each(|rule| self.hyprctl(&["keyword", "monitor", &rule.arguments()]))
+        };
+        // refused halfway: the other screens don't stay changed either
+        if shown.is_err() {
+            let _ = self.undo(&[]);
         }
+        shown?;
+        // HDR just went off: the colors that waited are back
+        let back = |rule: &Rule| !rule.disabled && !rule.is_hdr() && self.colour_of(rule, &plan.colours).is_some();
+        if changes.iter().any(|change| change.hdr == Some(false)) && plan.rules.iter().any(back) {
+            self.repaint()?;
+        }
+        Ok(())
+    }
 
-        rules.iter().try_for_each(|rule| self.keyword(rule))?;
-        self.save(&file)
+    fn keep(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<()> {
+        let written = self.plan(before, changes).and_then(|plan| self.write(&plan));
+        self.end_try()?;
+        // 0.57 and up: from the try to the file, nothing moves on screen
+        if self.lua() || written.is_err() {
+            self.reload()?;
+        }
+        written
+    }
+
+    /// Nothing was written: the files still have the screens as they were.
+    fn undo(&self, before: &[Output]) -> CoreResult<()> {
+        self.end_try()?;
+        self.reload()?;
+        let coloured = |o: &Output| {
+            o.enabled && o.hdr != Some(true) && o.icc_profile.as_deref().is_some_and(|icc| !icc.is_empty())
+        };
+        if before.iter().any(coloured) { self.repaint() } else { Ok(()) }
     }
 
     fn profile(&self, output: &str) -> CoreResult<ProfileState> {
-        Ok(ProfileState {
-            icc: self.file().rule(output).and_then(|rule| rule.extra("icc").map(str::to_string)),
-            source: None,
-        })
+        let monitors = self.monitors()?;
+        let description = monitors.iter().find(|m| m.name == output).map_or("", |m| &m.description);
+        let file = self.file()?;
+        let rule = file.applied(output, description).and_then(|rule| match rule.disabled {
+            true => file.saved_rule(&rule.name),
+            false => Some(rule),
+        });
+        let colours = self.colours()?;
+        let icc = match rule {
+            Some(rule) => self.colour_of(&rule, &colours),
+            None => colours.get(output).cloned(),
+        };
+        Ok(ProfileState { icc, source: None })
     }
 
     fn set_profile(&self, output: &str, state: &ProfileState) -> CoreResult<()> {
@@ -547,18 +851,59 @@ impl DisplayBackend for Hyprland {
             .iter()
             .find(|o| o.name == output)
             .ok_or_else(|| CoreError::message(format!("{output} : {}", t("écran introuvable", "screen not found"))))?;
+        let monitors = self.monitors()?;
+        let description = monitors.iter().find(|m| m.name == output).map_or("", |m| &m.description);
+        let icc = state.icc.clone().filter(|path| !path.is_empty());
 
-        let mut file = self.file();
-        let mut rule = self.rule_for(screen, screen, &file);
-        rule.set_extra("icc", state.icc.clone().filter(|path| !path.is_empty()));
-        file.set_rule(&rule);
-        self.keyword(&rule)?;
-        self.save(&file)?;
+        let (mut file, mut colours) = (self.file()?, self.colours()?);
+        let mut rule = self.rule_for(screen, screen, &file, description);
+        // aside on 0.57 and up, and as long as HDR (or a screen that's off)
+        // can't have it
+        let aside = self.lua() || rule.is_hdr() || !screen.enabled;
+        match icc.clone().filter(|_| aside) {
+            Some(icc) => colours.insert(rule.name.clone(), icc),
+            None => colours.remove(&rule.name),
+        };
+        rule.set_extra("icc", icc.filter(|_| !aside));
+        // a screen that follows the rule of every screen goes on doing so, the
+        // profile alone doesn't need one of its own
+        if !aside || file.rule(&rule.name).is_some() || file.applied(output, description).is_none() {
+            file.set_rule(&rule);
+        }
 
-        // the VCGT curve only reaches the GPU gamma table when the whole screen
-        // gets reapplied, a profile change alone doesn't do it
-        let reload = if self.lua() { "hl.dsp.force_renderer_reload()" } else { "forcerendererreload" };
-        self.exec.run_ok(PROGRAM, &["dispatch".into(), reload.into()])?;
+        if !aside {
+            self.hyprctl(&["keyword", "monitor", &rule.arguments()])?;
+        }
+        self.write(&Plan { file, colours, rules: Vec::new() })?;
+        if self.lua() {
+            self.reload()?;
+        }
+        if screen.enabled && !rule.is_hdr() { self.repaint() } else { Ok(()) }
+    }
+
+    fn repair(&self) -> CoreResult<()> {
+        let mut file = self.file()?;
+        let mut colours = self.colours()?;
+        let mut changed = file.repair(self.default_vrr() == 3, &mut colours);
+        if changed {
+            self.write(&Plan { file: file.clone(), colours: colours.clone(), rules: Vec::new() })?;
+        }
+        if !self.lua() {
+            return Ok(());
+        }
+
+        // the script takes the place of the copy of monitors.conf an older
+        // version of ours froze there, and brings colors set before 0.57
+        let coloured = !colours.is_empty() || file.rules().iter().any(|rule| rule.extra("icc").is_some());
+        if coloured || self.config_dir.join(SCRIPT).exists() {
+            changed |= self.load_script()?;
+        }
+        if changed {
+            self.reload()?;
+            if coloured {
+                self.repaint()?;
+            }
+        }
         Ok(())
     }
 }
@@ -567,10 +912,23 @@ impl DisplayBackend for Hyprland {
 mod tests {
     use super::*;
     use crate::exec::{FakeExec, Output as Out};
+    use std::fs;
 
     const MONITORS: &str = include_str!("../../tests/fixtures/hyprctl-monitors.json");
 
     fn setup(conf: Option<&str>) -> (tempfile::TempDir, Arc<FakeExec>, Hyprland) {
+        setup_with(conf, MONITORS, 2)
+    }
+
+    /// Signal desktop on 0.57 (Lua), misc:vrr as go-to-linux sets it.
+    fn setup_lua(conf: Option<&str>) -> (tempfile::TempDir, Arc<FakeExec>, Hyprland) {
+        let setup = setup_with(conf, MONITORS, 3);
+        fs::write(setup.0.path().join("hyprland.lua"), "dofile(\"signal.lua\")\n").unwrap();
+        fs::write(setup.0.path().join("gtl-machine.conf"), "").unwrap();
+        setup
+    }
+
+    fn setup_with(conf: Option<&str>, monitors: &str, vrr: u32) -> (tempfile::TempDir, Arc<FakeExec>, Hyprland) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(conf) = conf {
             fs::write(dir.path().join("monitors.conf"), conf).unwrap();
@@ -580,14 +938,14 @@ mod tests {
                 .on_args(
                     PROGRAM,
                     &["-j", "monitors", "all"],
-                    Out { status: 0, stdout: MONITORS.into(), stderr: String::new() },
+                    Out { status: 0, stdout: monitors.into(), stderr: String::new() },
                 )
                 .on_args(
                     PROGRAM,
                     &["-j", "getoption", "misc:vrr"],
                     Out {
                         status: 0,
-                        stdout: r#"{"option":"misc:vrr","int":2,"set":true}"#.into(),
+                        stdout: format!(r#"{{"option":"misc:vrr","int":{vrr},"set":true}}"#),
                         stderr: String::new(),
                     },
                 )
@@ -595,6 +953,36 @@ mod tests {
         );
         let hypr = Hyprland::new(fake.clone(), PathBuf::from("/nonexistent"), dir.path().to_path_buf());
         (dir, fake, hypr)
+    }
+
+    fn conf(dir: &tempfile::TempDir) -> String {
+        fs::read_to_string(dir.path().join("monitors.conf")).unwrap_or_default()
+    }
+
+    /// Commands sent, the questions aside.
+    fn orders(fake: &FakeExec) -> Vec<String> {
+        fake.calls().into_iter().map(|(_, args)| args.join(" ")).filter(|line| !line.starts_with("-j ")).collect()
+    }
+
+    /// What Hyprland 0.57 is told when it loads our script, one line per
+    /// `hl.monitor`. `None` without a Lua to run it.
+    fn loaded(dir: &tempfile::TempDir) -> Option<Vec<String>> {
+        let script = dir.path().join(SCRIPT);
+        let stub = r#"hl = { monitor = function(rule)
+                local keys = {}
+                for key in pairs(rule) do keys[#keys + 1] = key end
+                table.sort(keys)
+                for i, key in ipairs(keys) do keys[i] = key .. "=" .. tostring(rule[key]) end
+                print(table.concat(keys, " "))
+            end }"#;
+        let test = dir.path().join("test.lua");
+        fs::write(&test, format!("{stub}\ndofile({})\n", super::super::hypr_lua::string(&script.to_string_lossy())))
+            .unwrap();
+        let run = ["lua", "lua5.4", "lua5.5"]
+            .iter()
+            .find_map(|lua| std::process::Command::new(lua).arg(&test).output().ok())?;
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        Some(String::from_utf8(run.stdout).unwrap().lines().map(str::to_string).collect())
     }
 
     const GTL_AUTO_FILE: &str = "# gtl:auto\n# Écrans réglés par go-to-linux à chaque connexion (définition native, fréquence\n# maximale). Pour garder vos propres réglages : nwg-displays, ou supprimez la 1re ligne.\nmonitor = DP-1, 2560x1440@165.0, auto, auto\nmonitor = HDMI-A-1, 3840x2160@143.99, auto, auto\n";
@@ -679,8 +1067,7 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("monitors.conf")).unwrap();
         assert!(text.contains(&format!("monitor = DP-1, 2560x1440@165, 0x0, 1, icc, {icc}\n")), "{text}");
         assert_eq!(hypr.profile("DP-1").unwrap().icc.as_deref(), Some(icc));
-        let calls = fake.calls();
-        assert_eq!(calls.last().unwrap().1, ["dispatch", "forcerendererreload"]);
+        assert_eq!(orders(&fake).last().unwrap(), "dispatch forcerendererreload");
 
         hypr.set_profile("DP-1", &ProfileState::default()).unwrap();
         let text = fs::read_to_string(dir.path().join("monitors.conf")).unwrap();
@@ -768,18 +1155,232 @@ mod tests {
     }
 
     #[test]
-    fn lua_configuration_gets_its_own_file() {
-        let (dir, fake, hypr) = setup(None);
-        fs::write(dir.path().join("hyprland.lua"), "hl.config({})\n").unwrap();
-        assert!(hypr.features().read_only.is_none());
-        hypr.apply(&[OutputChange { name: "DP-1".into(), scale: Some(1.25), ..Default::default() }]).unwrap();
-        let eval = fake.calls().into_iter().find(|(_, args)| args[0] == "eval").unwrap();
-        assert!(eval.1[1].starts_with("hl.monitor({ output = \"DP-1\", mode = "), "{:?}", eval.1);
-        assert!(eval.1[1].contains("scale = \"1.25\""), "{:?}", eval.1);
-        let lua = fs::read_to_string(dir.path().join("last1-panel-monitors.lua")).unwrap();
-        assert!(lua.contains(&eval.1[1]), "{lua}");
-        let main = fs::read_to_string(dir.path().join("hyprland.lua")).unwrap();
-        assert!(main.contains("pcall(require, \"./last1-panel-monitors.lua\")"));
+    fn a_change_is_only_written_once_kept() {
+        let mine = "monitor = DP-1, 2560x1440@165, 0x0, 1\n";
+        let change = [OutputChange { name: "DP-1".into(), scale: Some(1.25), ..Default::default() }];
+        let soon = SystemTime::now() + Duration::from_secs(20);
+
+        let (dir, fake, hypr) = setup(Some(mine));
+        let before = hypr.outputs().unwrap();
+        hypr.show(&change, soon).unwrap();
+        assert_eq!(conf(&dir), mine, "nothing written yet");
+        hypr.undo(&before).unwrap();
+        assert_eq!(orders(&fake), ["keyword monitor DP-1, 2560x1440@165, 0x0, 1.25", "reload"]);
+        assert_eq!(conf(&dir), mine);
+        hypr.keep(&before, &change).unwrap();
+        assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1.25\n");
+
+        // 0.57 and up: the same, through our script
+        let (dir, fake, hypr) = setup_lua(Some(mine));
+        hypr.show(&change, soon).unwrap();
+        assert_eq!((conf(&dir).as_str(), orders(&fake)), (mine, vec!["reload".to_string()]));
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1.25"]);
+        }
+        hypr.undo(&before).unwrap();
+        assert!(!dir.path().join(TRY).exists());
+        // nobody left to undo it: the next load goes back by itself
+        hypr.show(&change, SystemTime::now() - Duration::from_secs(1)).unwrap();
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1"]);
+        }
+        hypr.keep(&before, &change).unwrap();
+        assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1.25\n");
+        assert!(!dir.path().join(TRY).exists());
+        assert!(fs::read_to_string(dir.path().join("hyprland.lua")).unwrap().contains(SCRIPT));
+    }
+
+    #[test]
+    fn a_setting_made_elsewhere_is_never_covered() {
+        let (dir, _fake, hypr) = setup_lua(Some("monitor = DP-1, 2560x1440@60, 0x0, 1\n"));
+        // the copy an older version of ours froze
+        fs::write(dir.path().join(SCRIPT), "hl.monitor({ output = \"DP-1\", mode = \"2560x1440@60\" })\n").unwrap();
+        hypr.repair().unwrap();
+        // nwg-displays, later
+        fs::write(
+            dir.path().join("monitors.conf"),
+            "# Generated by nwg-displays\nmonitor=DP-1,2560x1440@165.0,1920x0,1.0,cm,hdr,sdr_max_luminance,250,vrr,1\nmonitor=HDMI-A-1,disable\nworkspace=1,monitor:DP-1\n",
+        )
+        .unwrap();
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(
+                loaded,
+                [
+                    "cm=hdr disabled=false mode=2560x1440@165.0 output=DP-1 position=1920x0 scale=1.0 sdr_max_luminance=250 vrr=1",
+                    "disabled=true output=HDMI-A-1"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn colors_alone_leave_the_screens_to_go_to_linux() {
+        let icc = |path: &str| ProfileState { icc: Some(path.into()), source: None };
+        let (dir, _fake, hypr) = setup(Some(GTL_AUTO_FILE));
+        hypr.set_profile("DP-1", &icc("/p.icc")).unwrap();
+        assert!(hypr.file().unwrap().is_gtl_auto());
+        assert!(conf(&dir).contains("monitor = DP-1, 2560x1440@165.0, auto, auto, icc, /p.icc\n"), "{}", conf(&dir));
+        // go-to-linux wrote the file again: seen as gone, to put back
+        fs::write(dir.path().join("monitors.conf"), GTL_AUTO_FILE).unwrap();
+        assert_eq!(hypr.profile("DP-1").unwrap().icc, None);
+
+        // 0.57 and up: aside, monitors.conf isn't touched at all
+        let (dir, _fake, hypr) = setup_lua(Some(GTL_AUTO_FILE));
+        let profile = dir.path().join("p.icc").to_string_lossy().into_owned();
+        fs::write(&profile, "icc").unwrap();
+        hypr.set_profile("DP-1", &icc(&profile)).unwrap();
+        assert_eq!(conf(&dir), GTL_AUTO_FILE);
+        assert_eq!(hypr.profile("DP-1").unwrap().icc.as_deref(), Some(profile.as_str()));
+        assert_eq!(hypr.outputs().unwrap()[0].icc_profile.as_deref(), Some(profile.as_str()));
+        if let Some(loaded) = loaded(&dir) {
+            assert_eq!(
+                loaded,
+                [
+                    format!("icc={profile} mode=2560x1440@165.0 output=DP-1 position=auto scale=auto"),
+                    "mode=3840x2160@143.99 output=HDMI-A-1 position=auto scale=auto".into()
+                ]
+            );
+        }
+        // a profile that's gone would be an error on screen
+        fs::remove_file(&profile).unwrap();
+        assert!(loaded(&dir).is_none_or(|lines| !lines[0].contains("icc")));
+        hypr.set_profile("DP-1", &ProfileState::default()).unwrap();
+        assert_eq!(hypr.profile("DP-1").unwrap().icc, None);
+    }
+
+    #[test]
+    fn colors_wait_while_hdr_is_on() {
+        for lua in [false, true] {
+            let mine = Some("monitor = DP-1, 2560x1440@165, 0x0, 1, icc, /dev/null\n");
+            let (dir, _fake, hypr) = if lua { setup_lua(mine) } else { setup(mine) };
+            let before = hypr.outputs().unwrap();
+            let hdr = |on| [OutputChange { name: "DP-1".into(), hdr: Some(on), ..Default::default() }];
+            hypr.apply(&hdr(true)).unwrap();
+            assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1, cm, hdr\n");
+            assert_eq!(hypr.profile("DP-1").unwrap().icc.as_deref(), Some("/dev/null"), "waiting");
+            // changed meanwhile: HDR stays
+            hypr.set_profile("DP-1", &ProfileState { icc: Some("/dev/zero".into()), source: None }).unwrap();
+            assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1, cm, hdr\n");
+            assert!(!lua || loaded(&dir).is_none_or(|lines| !lines[0].contains("icc")));
+
+            let on = before.iter().map(|o| Output { hdr: Some(true), ..o.clone() }).collect::<Vec<_>>();
+            hypr.keep(&on, &hdr(false)).unwrap();
+            if lua {
+                assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1, cm, srgb\n");
+                assert!(loaded(&dir).is_none_or(|lines| lines[0].contains("icc=/dev/zero")));
+            } else {
+                assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1, cm, srgb, icc, /dev/zero\n");
+            }
+        }
+    }
+
+    /// DP-1 off since before the PC started: Hyprland has no size nor place for it.
+    fn dp1_off() -> String {
+        let mut monitors: serde_json::Value = serde_json::from_str(MONITORS).unwrap();
+        for (key, value) in [
+            ("width", 0.into()),
+            ("height", 0.into()),
+            ("refreshRate", 60.0.into()),
+            ("x", (-1).into()),
+            ("y", (-1).into()),
+        ] {
+            monitors[0][key] = value;
+        }
+        monitors[0]["disabled"] = true.into();
+        monitors.to_string()
+    }
+
+    #[test]
+    fn a_screen_turned_back_on_finds_its_size_and_place() {
+        let on = [OutputChange { name: "DP-1".into(), enabled: Some(true), ..Default::default() }];
+        let turn_on = |text: &str| {
+            let (dir, _fake, hypr) = setup_with(Some(text), &dp1_off(), 3);
+            let before = hypr.outputs().unwrap();
+            hypr.keep(&before, &on).unwrap();
+            let text = conf(&dir);
+            (before[0].clone(), text.lines().find(|line| line.starts_with("monitor = DP-1")).unwrap().to_string())
+        };
+        // HDMI-A-1 is at 2560x0
+        let off = "monitor = DP-1, disable\nmonitor = HDMI-A-1, 3840x2160@60, 2560x0, 1.5\n";
+        let (shown, line) = turn_on(&format!("{SAVED}monitor = DP-1, 2560x1440@143.91, 0x0, 1, vrr, 1\n{off}"));
+        assert_eq!(shown.current_mode, Some(Mode::new(2560, 1440, 143.91)));
+        assert_eq!((shown.position, shown.vrr), (Position { x: 0, y: 0 }, Some(Vrr::Always)));
+        assert_eq!(line, "monitor = DP-1, 2560x1440@143.91, 0x0, 1, vrr, 1");
+
+        // its place was taken since: right next to the others
+        let (_, line) = turn_on(&format!("{SAVED}monitor = DP-1, 2560x1440@143.91, 2560x0, 1\n{off}"));
+        assert_eq!(line, "monitor = DP-1, 2560x1440@143.91, 5120x0, 1");
+        // nothing kept, or what an older version of ours wrote: its best mode
+        for saved in [String::new(), format!("{SAVED}monitor = DP-1, 0x0@60, -1x-1, 1\n")] {
+            let (shown, line) = turn_on(&format!("{saved}{off}"));
+            assert_eq!(shown.current_mode, Some(Mode::new(2560, 1440, 165.0)));
+            assert_eq!(line, "monitor = DP-1, 2560x1440@165, 5120x0, 1");
+        }
+    }
+
+    #[test]
+    fn a_screen_known_by_its_description_keeps_its_rule() {
+        let text = "monitor = desc:AOC Q27G2G3R3B, 2560x1440@144, 100x0, 1\n";
+        let (dir, _fake, hypr) = setup(Some(text));
+        hypr.set_profile("DP-1", &ProfileState { icc: Some("/p.icc".into()), source: None }).unwrap();
+        assert_eq!(conf(&dir), "monitor = desc:AOC Q27G2G3R3B, 2560x1440@144, 100x0, 1, icc, /p.icc\n");
+    }
+
+    #[test]
+    fn fullscreen_vrr_is_the_one_of_the_desktop() {
+        let change = [OutputChange { name: "DP-1".into(), vrr: Some(Vrr::Fullscreen), ..Default::default() }];
+        let mine = Some("monitor = DP-1, 2560x1440@165, 0x0, 1, vrr, 0\n");
+        let (dir, _fake, hypr) = setup_lua(mine);
+        hypr.apply(&change).unwrap();
+        assert!(conf(&dir).contains("vrr, 3\n"), "never in a video: {}", conf(&dir));
+        let (dir, _fake, hypr) = setup(mine);
+        hypr.apply(&change).unwrap();
+        assert!(conf(&dir).contains("vrr, 2\n"), "no rule tells games apart there: {}", conf(&dir));
+    }
+
+    #[test]
+    fn what_older_versions_wrote_is_put_right() {
+        let old = format!(
+            "# mine\nmonitor = DP-1, 2560x1440@165, 0x0, 1, cm, hdr, vrr, 2, icc, /p.icc # main\nmonitor = HDMI-A-1, 0x0@60, -1x-1, 1\n{SAVED}monitor = DP-2, 0x0@60, -1x-1, 1\n"
+        );
+        let (dir, fake, hypr) = setup_lua(Some(&old));
+        hypr.repair().unwrap();
+        assert_eq!(
+            conf(&dir),
+            format!(
+                "# mine\nmonitor = DP-1, 2560x1440@165, 0x0, 1, cm, hdr, vrr, 3 # main\nmonitor = HDMI-A-1, preferred, auto, 1\n{SAVED}monitor = DP-2, preferred, auto, 1\n"
+            )
+        );
+        assert_eq!(hypr.profile("DP-1").unwrap().icc.as_deref(), Some("/p.icc"), "back once HDR is off");
+        assert!(orders(&fake).contains(&"reload".to_string()));
+        // nothing left to do: nothing written, nothing reloaded
+        let calls = orders(&fake).len();
+        hypr.repair().unwrap();
+        assert_eq!(orders(&fake).len(), calls);
+        // never touched by us: not one more file
+        let (dir, fake, hypr) = setup_lua(Some(GTL_AUTO_FILE));
+        hypr.repair().unwrap();
+        assert!(orders(&fake).is_empty() && !dir.path().join(SCRIPT).exists());
+    }
+
+    #[test]
+    fn the_table_of_old_releases_is_known() {
+        let transfer = |version: &str, tag: &str| {
+            let json = format!(r#"{{"tag": "{tag}", "version": "{version}"}}"#);
+            let args = ["-i", "0", "-j", "version"];
+            let fake = FakeExec::new().on_args(PROGRAM, &args, Out { stdout: json, ..Default::default() });
+            Hyprland::new(Arc::new(fake), PathBuf::new(), PathBuf::new()).icc_transfer()
+        };
+        assert_eq!(transfer("0.57.2", "v0.57.2"), Transfer::SrgbTable);
+        assert_eq!(transfer("0.55.0", "v0.55.0"), Transfer::SrgbTable);
+        // better table on the main branch, or maybe there
+        assert_eq!(transfer("0.57.0", "v0.57.0-123-gabcdef1"), Transfer::Srgb);
+        assert_eq!(transfer("0.57.3", "v0.57.3"), Transfer::Srgb);
+        assert_eq!(transfer("0.58.0", "v0.58.0"), Transfer::Srgb);
+    }
+
+    #[test]
+    fn rules_in_lua() {
         let rule =
             Rule::parse("monitor = DP-1, 2560x1440@143.91, 0x0, 1, bitdepth, 10, cm, hdr, vrr, 1, foo, bar").unwrap();
         assert_eq!(

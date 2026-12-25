@@ -7,6 +7,7 @@
 
 use super::hypr_convert::value;
 use super::hypr_options::OPTIONS;
+use crate::player_file;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -161,7 +162,7 @@ pub fn candidates(home: &Path) -> Vec<(PathBuf, Context)> {
                 } else if meta.len() < 1 << 20 {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     // hyprland.conf is converted separately, .lua files are already in the new format
-                    if name.ends_with(".lua") || name == "hyprland.conf" || name.ends_with(".last1-panel.bak") {
+                    if name.ends_with(".lua") || name == "hyprland.conf" || name.contains(".last1-panel.") {
                         continue;
                     }
                     let json = name.ends_with(".json")
@@ -188,28 +189,15 @@ pub fn plan(home: &Path) -> Vec<Change> {
     candidates(home)
         .into_iter()
         .filter_map(|(path, context)| {
-            let text = fs::read_to_string(&path).ok()?;
-            if !text.contains("hyprctl ") {
+            let text = player_file::read(&path).ok()?;
+            // a program (NUL bytes) isn't a script
+            if !text.contains("hyprctl ") || text.contains('\0') {
                 return None;
             }
             let (new, left) = rewrite(&text, context);
             (new != text || !left.is_empty()).then_some(Change { path, text: new, left })
         })
         .collect()
-}
-
-/// Writes the changes, keeping the original next to it (`.last1-panel.bak`).
-pub fn apply(changes: &[Change]) -> std::io::Result<()> {
-    for change in changes {
-        let backup = PathBuf::from(format!("{}.last1-panel.bak", change.path.display()));
-        if !backup.exists() {
-            fs::copy(&change.path, &backup)?;
-        }
-        let permissions = fs::metadata(&change.path)?.permissions();
-        fs::write(&change.path, &change.text)?;
-        fs::set_permissions(&change.path, permissions)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

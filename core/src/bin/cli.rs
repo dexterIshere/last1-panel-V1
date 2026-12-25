@@ -51,6 +51,14 @@ fn main() -> ExitCode {
         Some("run") => run(&args[1..]),
         Some("apply") => apply(&args[1..]),
         Some("watch") => watch(),
+        // screens back as they were if nobody keeps the change (screen_trial.rs)
+        Some("screens-guard") => match Panel::system().guard_trial() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("last1-panel-cli: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some("give-back") => {
             game_power();
             ExitCode::SUCCESS
@@ -566,14 +574,14 @@ fn apply(args: &[String]) -> ExitCode {
     {
         std::thread::sleep(Duration::from_secs(seconds.min(60)));
     }
-    if apply_until_ready(10) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if apply_until_ready(10, false) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Reapplies settings. A screen the desktop hasn't turned on yet (right after
 /// login, or on wake) gets retried every 3s.
-fn apply_until_ready(tries: u32) -> bool {
+fn apply_until_ready(tries: u32, playing: bool) -> bool {
     for attempt in 1..=tries {
-        let problems = Panel::session().apply_saved();
+        let problems = Panel::session().apply_saved(playing);
         if problems.is_empty() {
             return true;
         }
@@ -587,11 +595,87 @@ fn apply_until_ready(tries: u32) -> bool {
     false
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Plugged {
     Screen,
     Input,
 }
+
+/// The player's screens and mice, kept as they were set. Whatever writes a file
+/// or redraws the screen waits for the end of the game.
+#[derive(Default)]
+struct Kept {
+    repaired: bool,
+    /// Something to do again once out of the game.
+    waiting: bool,
+    /// monitors.conf when we were last done with it: go-to-linux writes it at
+    /// login and Windows+P whenever, without the colors.
+    screens_file: Option<std::time::SystemTime>,
+}
+
+impl Kept {
+    fn screens_file() -> Option<std::time::SystemTime> {
+        let file = last1_panel_core::paths::user_config_dir().join("hypr/monitors.conf");
+        std::fs::metadata(file).and_then(|meta| meta.modified()).ok()
+    }
+
+    fn repair(&mut self) {
+        match Panel::session().repair_screens() {
+            Ok(()) => self.repaired = true,
+            Err(error) => eprintln!("last1-panel-cli watch: {error}"),
+        }
+    }
+
+    fn put_back(&mut self, what: Plugged, tries: u32) {
+        let playing = in_game();
+        if !playing && !self.repaired {
+            self.repair();
+        }
+        if what == Plugged::Screen {
+            // pointer gets reapplied with the rest
+            let ready = apply_until_ready(tries, playing);
+            // desktop not answering yet the first time
+            if ready && !playing && !self.repaired {
+                self.repair();
+            }
+            self.screens_file = Self::screens_file();
+        } else if let Err(error) = Panel::session().reapply_pointer(playing) {
+            eprintln!("last1-panel-cli watch: {error}");
+        }
+        self.waiting |= playing;
+    }
+
+    /// Every now and then: a change nobody answered (window and guard gone),
+    /// what waited for the end of the game, a monitors.conf written elsewhere.
+    fn catch_up(&mut self) {
+        if last1_panel_core::screen_trial::pending(&last1_panel_core::paths::config_dir()) {
+            if let Err(error) = Panel::session().watch_trial(std::time::SystemTime::now()) {
+                eprintln!("last1-panel-cli watch: {error}");
+            }
+            return;
+        }
+        let rewritten = self.screens_file != Self::screens_file();
+        if !(self.waiting || rewritten) || in_game() {
+            return;
+        }
+        if self.waiting {
+            self.waiting = false;
+            self.put_back(Plugged::Screen, 1);
+        } else {
+            for problem in Panel::session().restore_colors() {
+                eprintln!("last1-panel-cli watch: {problem}");
+            }
+            self.screens_file = Self::screens_file();
+        }
+    }
+}
+
+fn in_game() -> bool {
+    last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some()
+}
+
+/// Between two looks at what waits (`Kept::catch_up`).
+const CATCH_UP: Duration = Duration::from_secs(15);
 
 /// Background service (last1-panel-apply.service). NVIDIA vibrance gets lost on
 /// reboot and when a screen is replugged, so it's reapplied at login and on
@@ -632,7 +716,12 @@ fn watch() -> ExitCode {
     std::thread::spawn(clips);
     let tray = last1_panel_core::tray::spawn();
     std::thread::sleep(Duration::from_secs(3));
-    apply_until_ready(20);
+    // change left on screen by a power cut or a restart of this service
+    if let Err(error) = Panel::session().guard_trial() {
+        eprintln!("last1-panel-cli watch: {error}");
+    }
+    let mut kept = Kept::default();
+    kept.put_back(Plugged::Screen, 20);
 
     let child = Command::new("udevadm")
         .args(["monitor", "--kernel", "--subsystem-match=drm", "--subsystem-match=input"])
@@ -643,7 +732,8 @@ fn watch() -> ExitCode {
         eprintln!("last1-panel-cli watch: no udevadm, settings applied only once");
         // tray icon stays up
         loop {
-            std::thread::park();
+            std::thread::sleep(CATCH_UP);
+            kept.catch_up();
         }
     };
     let (events, received) = mpsc::channel();
@@ -663,18 +753,24 @@ fn watch() -> ExitCode {
             }
         }
     });
-    // one plug fires a bunch of events, wait until they settle
-    while let Ok(first) = received.recv() {
-        let mut screens = first == Plugged::Screen;
+    loop {
+        let mut plugged = match received.recv_timeout(CATCH_UP) {
+            Ok(first) => first,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kept.catch_up();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // one plug fires a bunch of events, wait until they settle
         while let Ok(event) = received.recv_timeout(Duration::from_secs(2)) {
-            screens |= event == Plugged::Screen;
+            if event == Plugged::Screen {
+                plugged = event;
+            }
         }
-        if screens {
-            // pointer gets reapplied with the rest
-            apply_until_ready(5);
+        kept.put_back(plugged, 5);
+        if plugged == Plugged::Screen {
             tray.screens_changed();
-        } else if let Err(error) = Panel::session().reapply_pointer() {
-            eprintln!("last1-panel-cli watch: {error}");
         }
     }
     let _ = child.kill();
@@ -842,7 +938,7 @@ fn clip_saved(args: &[String]) -> ExitCode {
 /// Waits for the current game to end, so background jobs hitting the disk or
 /// network never land mid-game.
 fn wait_for_no_game() {
-    while last1_panel_core::games::running::find(std::path::Path::new("/proc")).is_some() {
+    while in_game() {
         std::thread::sleep(Duration::from_secs(60));
     }
 }
@@ -872,7 +968,9 @@ fn drop_shadowing_cli() {
 /// if that version is running. The Signal desktop is go-to-linux's job.
 /// Deprecated settings from an older conversion get cleaned up at startup.
 fn keep_hyprland_config() {
-    use last1_panel_core::display::hypr_migrate;
+    use last1_panel_core::display::{hypr_migrate, hypr_overlay};
+    use std::path::Path;
+    use std::time::SystemTime;
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
     let hypr_dir = home.join(".config/hypr");
     let exec = SystemExec { timeout: Duration::from_secs(60), ..SystemExec::default() };
@@ -883,6 +981,7 @@ fn keep_hyprland_config() {
         let lua = running.is_some_and(|h| last1_panel_core::system::update_check::needs_lua(&h.version));
         lua && last1_panel_core::exec::Exec::run(&exec, "hyprctl", &["reload".to_string()]).is_ok_and(|o| o.success())
     };
+    wait_for_no_game();
     let notes = hypr_migrate::tidy(&exec, &hypr_dir);
     if !notes.is_empty() {
         for note in &notes {
@@ -897,8 +996,11 @@ fn keep_hyprland_config() {
     // nothing showed up after 10 minutes
     let mut lost_since: Option<std::time::Instant> = None;
     let failed = last1_panel_core::paths::cache_dir().join("hypr-restore-failed.txt");
-    let mut overlay_failed = false;
+    // files the player's Signal changes were last worked out from
+    let mut settled = None;
     loop {
+        // a desktop reload would stutter in a game
+        wait_for_no_game();
         // not during a pacman transaction, go-to-linux's hook sets up the Signal
         // desktop at the end of the one updating Hyprland
         let busy = std::path::Path::new("/var/lib/pacman/db.lck").exists();
@@ -950,15 +1052,17 @@ fn keep_hyprland_config() {
             }
         }
         // Signal desktop restored by go-to-linux: put the player's own settings
-        // (wallpaper, shortcuts…) back on top, once
-        if !busy && !overlay_failed {
-            match hypr_migrate::personal_overlay(&exec, &home) {
-                Some(Ok((start, skipped))) => {
-                    for line in &skipped {
+        // (wallpaper, shortcuts…) back on top, once go-to-linux is done
+        let (installed, model) = (Path::new(hypr_overlay::INSTALLED_STOCK), Path::new(hypr_overlay::MODEL));
+        let updating = hypr_overlay::updating(installed, Path::new(hypr_overlay::VERSION), SystemTime::now());
+        if !busy && !updating && settled != Some(hypr_migrate::overlay_stamp(&home)) {
+            match hypr_migrate::personal_overlay(&exec, &home, installed, model) {
+                Some(Ok(overlay)) => {
+                    for line in &overlay.skipped {
                         eprintln!("last1-panel-cli: Hyprland: personal setting not carried over: {line}");
                     }
-                    if reload() {
-                        for line in &start {
+                    if reload() && overlay.first {
+                        for line in &overlay.start {
                             let _ = last1_panel_core::exec::Exec::run(
                                 &exec,
                                 "hyprctl",
@@ -966,18 +1070,20 @@ fn keep_hyprland_config() {
                             );
                         }
                     }
-                    desktop::notify(&t(
-                        "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
-                        "Your desktop settings (wallpaper, shortcuts…) are back.",
-                    ));
+                    if overlay.first {
+                        desktop::notify(&t(
+                            "Vos réglages du bureau (fond d'écran, raccourcis…) sont revenus.",
+                            "Your desktop settings (wallpaper, shortcuts…) are back.",
+                        ));
+                    }
                 }
                 Some(Err(errors)) => {
                     eprintln!("last1-panel-cli: Hyprland: personal settings rejected: {errors}");
                     let _ = std::fs::write(&failed, format!("réglages perso du bureau Signal : {errors}"));
-                    overlay_failed = true;
                 }
                 None => {}
             }
+            settled = Some(hypr_migrate::overlay_stamp(&home));
         }
         std::thread::sleep(Duration::from_secs(60));
     }

@@ -11,6 +11,7 @@ use last1_panel_core::games::profile::GameProfile;
 use last1_panel_core::games::steam::{self, Game};
 use last1_panel_core::i18n::{self, t};
 use last1_panel_core::panel::{ColorState, Panel};
+use last1_panel_core::screen_trial::{self, Owner};
 use last1_panel_core::settings::{ColorProfile, GamesSettings, Settings};
 use last1_panel_core::system::desktop::Desktop;
 use last1_panel_core::system::diagnostic::{Fix, Report};
@@ -99,16 +100,59 @@ pub async fn outputs(panel: State<'_, Arc<Panel>>) -> Result<Vec<Output>> {
     blocking(move || panel.outputs()).await
 }
 
+/// A screen change shown, not kept yet.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputsTrial {
+    /// Screens as they are now.
+    outputs: Vec<Output>,
+    /// Seconds left to say `confirm_outputs`, else the screens go back by
+    /// themselves, window open or not. 0: nothing changed, nothing to ask.
+    seconds: u64,
+}
+
+/// Shows these changes, to answer with `confirm_outputs`.
+#[tauri::command]
+pub async fn try_outputs(panel: State<'_, Arc<Panel>>, changes: Vec<OutputChange>) -> Result<OutputsTrial> {
+    let panel = panel.inner().clone();
+    blocking(move || {
+        let changed = panel.try_outputs(&changes, Owner::this_process())?;
+        if changed {
+            screen_trial::guard(&panel, &last1_panel_core::paths::cli());
+        }
+        Ok(OutputsTrial { outputs: settled_outputs(&panel)?, seconds: if changed { screen_trial::SECONDS } else { 0 } })
+    })
+    .await
+}
+
+/// The player's answer to `try_outputs`: keep the change, or go back.
+#[tauri::command]
+pub async fn confirm_outputs(panel: State<'_, Arc<Panel>>, keep: bool) -> Result<Vec<Output>> {
+    let panel = panel.inner().clone();
+    blocking(move || {
+        panel.answer_outputs(keep)?;
+        settled_outputs(&panel)
+    })
+    .await
+}
+
+/// Same as `try_outputs` for a page that only speaks up to go back.
 #[tauri::command]
 pub async fn apply_outputs(panel: State<'_, Arc<Panel>>, changes: Vec<OutputChange>) -> Result<Vec<Output>> {
     let panel = panel.inner().clone();
     blocking(move || {
-        panel.apply_outputs(&changes)?;
-        // the compositor applies outputs right after it replies
-        std::thread::sleep(Duration::from_millis(400));
-        panel.outputs()
+        if panel.apply_outputs_unanswered(&changes, Owner::this_process())? {
+            screen_trial::guard(&panel, &last1_panel_core::paths::cli());
+        }
+        settled_outputs(&panel)
     })
     .await
+}
+
+/// The compositor applies outputs right after it replies.
+fn settled_outputs(panel: &Panel) -> std::result::Result<Vec<Output>, CoreError> {
+    std::thread::sleep(Duration::from_millis(400));
+    panel.outputs()
 }
 
 #[tauri::command]
