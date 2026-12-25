@@ -2,7 +2,8 @@
 <script lang="ts">
   import type { GameSession } from "$lib/api/types";
   import FpsChart from "$lib/components/FpsChart.svelte";
-  import { nameOf, playedAt } from "$lib/components/perf/session";
+  import { nameOf } from "$lib/components/perf/name";
+  import { playedAt } from "$lib/components/perf/session";
   import { limitWords } from "$lib/components/perf/words";
   import Dialog from "$lib/components/ui/Dialog.svelte";
   import { percent, t } from "$lib/i18n.svelte";

@@ -16,7 +16,7 @@ use last1_panel_core::settings::{ColorProfile, GamesSettings, Settings};
 use last1_panel_core::system::desktop::Desktop;
 use last1_panel_core::system::diagnostic::{Fix, Report};
 use last1_panel_core::system::gpu::{Gpu, Vendor};
-use last1_panel_core::system::repair;
+use last1_panel_core::system::{repair, sessions};
 use last1_panel_core::tuning::lact::{self, ClockRanges, Device, FanLimits, Lact, OffsetRange, Stats, Tuning};
 use last1_panel_core::update;
 use serde::Serialize;
@@ -614,7 +614,14 @@ pub async fn apply_color_profile(panel: State<'_, Arc<Panel>>, output: String, i
 #[tauri::command]
 pub async fn performance_report(panel: State<'_, Arc<Panel>>) -> Result<Report> {
     let panel = panel.inner().clone();
-    blocking(move || Ok(panel.performance_report())).await
+    blocking(move || {
+        let mut report = panel.performance_report();
+        if let Some(root) = steam::find_root(&last1_panel_core::paths::home_dir()) {
+            sessions::name_games(&mut report.sessions, &steam::installed_games(&root));
+        }
+        Ok(report)
+    })
+    .await
 }
 
 /// What the fixes did.

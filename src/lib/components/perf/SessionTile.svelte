@@ -2,7 +2,8 @@
 <script lang="ts">
   import type { GameSession } from "$lib/api/types";
   import Cover from "$lib/components/Cover.svelte";
-  import { nameOf, playedAt } from "$lib/components/perf/session";
+  import { nameOf } from "$lib/components/perf/name";
+  import { playedAt } from "$lib/components/perf/session";
   import { limitWords } from "$lib/components/perf/words";
   import { t } from "$lib/i18n.svelte";
 

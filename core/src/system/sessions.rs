@@ -3,8 +3,10 @@
 //! fps (average, 1% low), cpu and gpu load, and what's holding the game back. That's how
 //! we see why a game drops frames on players' PCs.
 
+use crate::games::steam::Game;
 use crate::system::game_context::{self, GameContext};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -63,6 +65,37 @@ pub struct GameSession {
     /// in the graph too), 1% low from real frames only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated_frames: bool,
+    /// Steam game it was (`name_games`), for the window only: neither in the saved summary nor
+    /// in what a tester's PC sends.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub game: Option<PlayedGame>,
+}
+
+/// Game behind a program: MangoHud says `PioneerGame.exe`, the player knows ARC Raiders.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayedGame {
+    pub app_id: u32,
+    pub name: String,
+}
+
+/// Names each match's game, from the Steam id the service read in the game itself. A match it
+/// didn't see gets the id its program always had. Unknown or uninstalled: left alone, the
+/// program's name is all there is.
+pub fn name_games(sessions: &mut [GameSession], installed: &[Game]) {
+    let id = |s: &GameSession| s.context.as_ref().and_then(|c| c.steam_app_id);
+    let mut ids: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for session in sessions.iter() {
+        ids.entry(session.program.clone()).or_default().extend(id(session));
+    }
+    for session in sessions {
+        // "Game.exe" of two different games says nothing
+        let usual = ids.get(&session.program).filter(|ids| ids.len() == 1).and_then(|ids| ids.first().copied());
+        session.game = id(session)
+            .or(usual)
+            .and_then(|id| installed.iter().find(|game| game.app_id == id))
+            .map(|game| PlayedGame { app_id: game.app_id, name: game.name.clone() });
+    }
 }
 
 /// One moment of the match, averaged over a slice of the log.
@@ -591,6 +624,7 @@ pub fn summarize(name: &str, text: &str) -> Option<GameSession> {
         cpu_mhz: mean(&cpu_mhz).round(),
         cpu_power: round(mean(&used.iter().filter_map(|row| row.cpu_power).collect::<Vec<f64>>())),
         context: None,
+        game: None,
         details: Vec::new(),
         timeline: timeline(
             &rows,
@@ -971,5 +1005,41 @@ mod tests {
         fs::write(&path, log(&rows)).unwrap();
         assert_eq!(recent(dir.path(), 5).len(), 1);
         assert!(!path.with_extension("session.json").exists());
+    }
+
+    #[test]
+    fn matches_get_the_name_of_their_game() {
+        let game = |app_id, name: &str| Game {
+            app_id,
+            name: name.into(),
+            install_dir: PathBuf::new(),
+            launch_options: String::new(),
+            wrapped: true,
+        };
+        let installed = [game(1808500, "ARC Raiders"), game(7, "Sept"), game(8, "Huit")];
+        let played = |program: &str, steam_app_id: Option<u32>| GameSession {
+            program: program.into(),
+            context: Some(GameContext { steam_app_id, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut sessions = [
+            played("PioneerGame.exe", Some(1808500)),
+            // the service wasn't there: same program, same game
+            GameSession { program: "PioneerGame.exe".into(), ..Default::default() },
+            // two games whose program has the same name
+            played("Game.exe", Some(7)),
+            played("Game.exe", Some(8)),
+            played("Game.exe", None),
+            // uninstalled, and one that isn't Steam's
+            played("Parti.exe", Some(99)),
+            played("Launcher.exe", None),
+        ];
+        name_games(&mut sessions, &installed);
+        let names: Vec<_> = sessions.iter().map(|s| s.game.as_ref().map(|g| g.name.as_str())).collect();
+        assert_eq!(names, [Some("ARC Raiders"), Some("ARC Raiders"), Some("Sept"), Some("Huit"), None, None, None]);
+        // the window reads `game: { appId, name }`; without a name nothing is added to what's sent
+        let json = |s: &GameSession| serde_json::to_string(s).unwrap();
+        assert!(json(&sessions[0]).contains(r#""game":{"appId":1808500,"name":"ARC Raiders"}"#));
+        assert!(!json(&sessions[6]).contains("\"game\""));
     }
 }

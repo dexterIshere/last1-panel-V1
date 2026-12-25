@@ -280,7 +280,7 @@ export interface PerfCheck {
 /** Game session measured by MangoHud (core/src/system/sessions.rs). */
 export interface GameSession {
   program: string;
-  /** The Steam game this program belongs to, once the core says it. */
+  /** The Steam game this program belongs to. Missing: not Steam's, uninstalled, or not known. */
   game?: { appId: number; name: string } | null;
   started: string;
   minutes: number;
