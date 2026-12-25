@@ -234,12 +234,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<()> {
         };
 
         // new window once this one is closed (only one at a time)
-        let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "sleep 1; exec \"$0\""]).arg(program);
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.stdin(std::process::Stdio::null()).spawn()?;
-        Ok(())
+        let wait = "i=0; while [ -e /proc/$1 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; exec \"$0\"";
+        let me = std::process::id().to_string();
+        launch("/bin/sh", &["-c", wait, &program.to_string_lossy(), &me])
     })
     .await?;
     app.exit(0);
@@ -368,23 +365,16 @@ pub async fn install_clips() -> Result<()> {
     .await
 }
 
-/// Opens Vice, detached from the window and without the AppImage env.
+/// Starts a program that stays when this window closes, without the AppImage env.
+fn launch(program: &str, args: &[&str]) -> last1_panel_core::error::CoreResult<()> {
+    last1_panel_core::system::desktop::launch(program, args, &Default::default())
+}
+
+/// Opens Vice.
 #[tauri::command]
 pub async fn open_vice() -> Result<()> {
-    blocking(|| {
-        let mut command = if which("vice-app").is_some() {
-            std::process::Command::new("vice-app")
-        } else {
-            let mut launch = std::process::Command::new("gtk-launch");
-            launch.arg("vice");
-            launch
-        };
-        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        command.spawn().map(|_| ()).map_err(|e| CoreError::message(e.to_string()))
-    })
-    .await
+    blocking(|| if which("vice-app").is_some() { launch("vice-app", &[]) } else { launch("gtk-launch", &["vice"]) })
+        .await
 }
 
 /// Opens a video or the clips folder with the desktop's default app.
@@ -397,10 +387,7 @@ pub async fn open_clip(path: String) -> Result<()> {
         let Some(path) = last1_panel_core::clips::inside(&folder, Path::new(&path)) else {
             return Err(CoreError::message(t("Fichier hors du dossier des clips.", "File outside the clips folder.")));
         };
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(&path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-        last1_panel_core::exec::without_appimage_env(&mut command);
-        command.spawn().map(|_| ()).map_err(|e| CoreError::message(e.to_string()))
+        launch("xdg-open", &[&path.to_string_lossy()])
     })
     .await
 }
@@ -875,7 +862,7 @@ fn with_steam_closed<T>(
             )));
         }
 
-        let _ = steam_command(&["-shutdown"]).spawn().map(|mut child| std::thread::spawn(move || child.wait()));
+        let _ = launch("steam", &["-shutdown"]);
         if !steam::wait_closed(proc_dir, Duration::from_secs(60)) {
             return Err(CoreError::message(t(
                 "Steam ne s'est pas fermé : quittez-le (menu Steam > Quitter), puis réessayez.",
@@ -885,8 +872,8 @@ fn with_steam_closed<T>(
     }
 
     let result = work();
-    if was_running && let Ok(mut child) = steam_command(&[]).spawn() {
-        std::thread::spawn(move || child.wait());
+    if was_running {
+        let _ = launch("steam", &[]);
     }
     result
 }
@@ -904,20 +891,6 @@ pub async fn speed_up_shaders() -> Result<()> {
         })
     })
     .await
-}
-
-/// Steam detached from the window (own process group) and without the AppImage env.
-fn steam_command(args: &[&str]) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new("steam");
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    last1_panel_core::exec::without_appimage_env(&mut command);
-    command
 }
 
 /// Shows or hides the tray icon (the session service rereads the setting).

@@ -1,7 +1,12 @@
 //! The session's desktop: Hyprland (go-to-linux's Signal desktop) or KDE Plasma.
 
+use crate::error::{CoreError, CoreResult};
+use crate::exec::{which, without_appimage_env};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -78,7 +83,7 @@ pub fn window_open() -> bool {
 
 /// Reopens the open window with `program` (the version just installed) so an
 /// update never leaves it on the old one. Does nothing if none is open.
-pub fn reopen_window(program: &std::path::Path) {
+pub fn reopen_window(program: &Path) {
     if !window_open() {
         return;
     }
@@ -91,11 +96,55 @@ pub fn reopen_window(program: &std::path::Path) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    let mut command = Command::new(program);
-    command.envs(session_env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    crate::exec::without_appimage_env(&mut command);
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let _ = command.spawn();
+    open_window(program);
+}
+
+/// Opens the Last1 Panel window (`program`) from the session service.
+pub fn open_window(program: &Path) {
+    let _ = launch(&program.to_string_lossy(), &[], &session_env());
+}
+
+/// Starts a program that lives on its own, however whoever started it ends. systemd closes
+/// everything a unit started along with it: the window opened from the tray icon took Steam
+/// or a video down when closed, and the one reopened after an update went away with the
+/// service restarting. So it gets its own scope, with our environment (plus `env`).
+pub fn launch(program: &str, args: &[&str], env: &BTreeMap<String, String>) -> CoreResult<()> {
+    if which(program).is_none() {
+        return Err(CoreError::MissingTool(program.to_string()));
+    }
+    launch_by("systemd-run", program, args, env)
+}
+
+/// `launch`, with the program that makes the scope.
+fn launch_by(systemd_run: &str, program: &str, args: &[&str], env: &BTreeMap<String, String>) -> CoreResult<()> {
+    let start = |command: &mut Command| {
+        without_appimage_env(command);
+        command.args(args).envs(env).stdin(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()
+    };
+
+    // the shell writes a line once it's in the scope, then turns into the program: until
+    // then we can't end without taking it along
+    let mut scoped = Command::new(systemd_run);
+    scoped
+        .args(["--user", "--scope", "--collect", "--quiet", "--"])
+        .args(["/bin/sh", "-c", "echo; exec \"$0\" \"$@\" >/dev/null"])
+        .arg(program)
+        .stdout(Stdio::piped());
+    let scoped = start(&mut scoped).ok().and_then(|mut child| {
+        let ready = child.stdout.take().is_some_and(|mut out| out.read_exact(&mut [0]).is_ok());
+        if !ready {
+            let _ = child.wait();
+        }
+        ready.then_some(child)
+    });
+    // no systemd: started as is
+    let mut child = match scoped {
+        Some(child) => child,
+        None => start(Command::new(program).stdout(Stdio::null()))?,
+    };
+    // a child nobody waits for stays around as a zombie
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Desktop notification, sent from the session service.
@@ -135,23 +184,62 @@ fn clicked(stdout: &str) -> bool {
     matches!(stdout.trim(), "yes" | "default")
 }
 
-/// Opens the Last1 Panel window (`program`), outside the service.
-pub fn open_window(program: &std::path::Path) {
-    let mut command = Command::new(program);
-    command.envs(session_env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    crate::exec::without_appimage_env(&mut command);
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let _ = command.spawn();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     fn desktop(vars: &[(&str, &str)]) -> Desktop {
         let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Desktop::from_env(|name| vars.get(name).cloned())
+    }
+
+    fn script(path: PathBuf, body: &str) -> PathBuf {
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// What we start gets its own scope before we go on, and starts even without systemd.
+    #[test]
+    fn what_we_start_lives_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (calls, scope) = (dir.path().join("calls"), dir.path().join("scope"));
+        let steam = script(
+            dir.path().join("steam"),
+            &format!("echo \"$*, $LANGUE, $(cat {0})\" >> {1}", scope.display(), calls.display()),
+        );
+        let env = BTreeMap::from([("LANGUE".to_string(), "fr".to_string())]);
+        let start = |systemd_run: &str| {
+            let _ = fs::remove_file(&calls);
+            fs::write(&scope, "none").unwrap();
+            launch_by(systemd_run, &steam.to_string_lossy(), &["-silent", "a b"], &env).unwrap();
+            let there = fs::read_to_string(&scope).unwrap();
+            let started = Instant::now();
+            while !calls.exists() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (there, fs::read_to_string(&calls).unwrap_or_default())
+        };
+
+        // the scope takes a moment: we come back once the program is in it
+        let systemd_run = script(
+            dir.path().join("systemd-run"),
+            &format!(
+                "while [ \"$1\" != -- ]; do shift; done; shift\nsleep 0.3\necho -n mine > {}\nexec \"$@\"",
+                scope.display()
+            ),
+        );
+        assert_eq!(start(&systemd_run.to_string_lossy()), ("mine".into(), "-silent a b, fr, mine\n".into()));
+        // systemd refuses, or isn't there
+        let refuses = script(dir.path().join("refuses"), "echo 'Failed to connect to bus' >&2; exit 1");
+        for systemd_run in [refuses.to_string_lossy().as_ref(), "/nothing/systemd-run"] {
+            assert_eq!(start(systemd_run), ("none".into(), "-silent a b, fr, none\n".into()));
+        }
+        assert!(launch("last1-no-such-program", &[], &env).is_err());
     }
 
     #[test]
