@@ -286,15 +286,7 @@ fn run(command: &[String]) -> ExitCode {
         mangohud_hides_logging = measure::hides_while_logging(version);
         let shown = version.map_or_else(|| "?".to_string(), |(a, b, c)| format!("{a}.{b}.{c}"));
         measure_line = Some(if measure::costly(&gpus, version) {
-            let game = launch::steam_app_id(|name| std::env::var(name).ok()).map_or_else(
-                || {
-                    std::path::Path::new(program)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                },
-                |id| id.to_string(),
-            );
+            let game = measure::turn_name(launch::steam_app_id(|name| std::env::var(name).ok()), command);
             skip_measure = !measure::take_turn(&last1_panel_core::paths::measure_turns_file(), &game);
             format!("{} (MangoHud {shown})", if skip_measure { "skipped" } else { "1-in-5" })
         } else {
