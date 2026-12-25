@@ -247,8 +247,8 @@ impl Panel {
         let color_unavailable = match &screen {
             None => Some(t("écran introuvable", "screen not found")),
             Some(screen) if screen.hdr == Some(true) => Some(t(
-                "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR (désactivez le HDR dans Matériel › Écran).",
-                "Screen in HDR mode: brightness, contrast and gamma only apply in SDR (turn HDR off in Hardware › Screen).",
+                "Écran en HDR : luminosité, contraste et gamma ne s'appliquent qu'en SDR. Coupez le HDR dans la page Écran.",
+                "Screen in HDR mode: brightness, contrast and gamma only apply in SDR. Turn HDR off on the Screen page.",
             )),
             Some(screen) if screen.icc_profile.is_none() => {
                 Some(t("Ce bureau ne gère pas les profils de couleur.", "This desktop does not handle color profiles."))
@@ -289,8 +289,8 @@ impl Panel {
                 "This screen is driven by the integrated graphics: NVIDIA vibrance does not apply to it.",
             )),
             _ => Some(t(
-                "Vibrance du bureau : cartes NVIDIA seulement (Wayland ne la permet pas aux autres). Dans les jeux, elle passe par un profil de couleurs (Couleurs dans le jeu), sur toutes les cartes.",
-                "Desktop vibrance: NVIDIA cards only (Wayland doesn't allow it for others). In games, it goes through a color profile (In-game colors), on every card.",
+                "Vibrance : cartes NVIDIA seulement, Wayland ne la permet pas aux autres.",
+                "Vibrance: NVIDIA cards only, Wayland doesn't allow it for others.",
             )),
         }
     }
@@ -965,6 +965,13 @@ mod tests {
         Box::new(FakeDisplay { profiles, hdr, transfer })
     }
 
+    /// The window's pages are flat: no "Hardware › Screen", no "In-game colors".
+    fn assert_names_todays_pages(reason: &str) {
+        for old in ["›", "Matériel", "Hardware", "Couleurs dans le jeu", "In-game colors"] {
+            assert!(!reason.contains(old), "{reason}");
+        }
+    }
+
     fn icc_files(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir.join("icc"))
             .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
@@ -989,7 +996,7 @@ mod tests {
         let state = panel.color_state("DP-1").unwrap();
         assert_eq!(state.adjust, warm);
         assert_eq!(state.replaced_profile.as_deref(), Some("/home/j/calibration.icc"));
-        assert!(state.vibrance_unavailable.is_some());
+        assert_names_todays_pages(&state.vibrance_unavailable.unwrap());
 
         // new setting, new file, old one's gone
         let brighter = ColorAdjust::all(Channel { brightness: 60.0, contrast: 50.0, gamma: 1.1 });
@@ -1026,7 +1033,10 @@ mod tests {
     fn hdr_blocks_color_curves() {
         let dir = tempfile::tempdir().unwrap();
         let panel = panel(dir.path(), ProfileState::default(), true);
-        assert!(panel.color_state("DP-1").unwrap().color_unavailable.unwrap().contains("HDR"));
+        let reason = panel.color_state("DP-1").unwrap().color_unavailable.unwrap();
+        assert!(reason.contains("HDR"));
+        assert!(reason.contains(&t("la page Écran", "the Screen page")));
+        assert_names_todays_pages(&reason);
     }
 
     #[test]
