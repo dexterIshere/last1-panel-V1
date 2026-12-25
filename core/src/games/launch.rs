@@ -86,7 +86,7 @@ fn awake() -> Vec<String> {
 
 /// CPU at full speed: power-profiles-daemon's "performance" profile held while the game runs.
 fn full_speed() -> Vec<String> {
-    let why = t("Last1 Panel : jeu en cours", "Last1 Panel: game running");
+    let why = t("Last1 Panel : jeu en cours", "Last1 Panel: game running");
     ["powerprofilesctl", "launch", "-p", "performance", "-r", &why, "--"].map(String::from).to_vec()
 }
 

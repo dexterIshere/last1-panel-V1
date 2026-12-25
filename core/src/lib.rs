@@ -6,6 +6,7 @@
 //! them and doesn't redo what they already do (docs/DESIGN.md).
 
 pub mod clip_keys;
+pub mod clip_recorder;
 pub mod clips;
 pub mod color;
 pub mod display;

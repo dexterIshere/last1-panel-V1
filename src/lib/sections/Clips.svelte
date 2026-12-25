@@ -97,8 +97,8 @@
         <h2>{t("Vice fait vos clips", "Vice makes your clips")}</h2>
         <p class="muted">
           {t(
-            "Vous avez installé Vice : il garde ses touches et ses réglages, Last1 Panel n'enregistre rien pour ne pas le gêner.",
-            "You installed Vice: it keeps its keys and settings, Last1 Panel records nothing so as not to get in its way.",
+            "C'est lui qui garde vos clips (F9). Last1 Panel n'enregistre rien, pour ne pas le gêner.",
+            "It keeps your clips (F9). Last1 Panel records nothing, so as not to get in its way.",
           )}
         </p>
       </div>

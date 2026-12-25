@@ -696,25 +696,21 @@ fn clip_key(word: Option<&str>) -> ExitCode {
     }
 }
 
-/// F8 and F9 as desktop shortcuts (clip_keys.rs), once gpu-screen-recorder is
-/// there. Checked again every call: a Hyprland reload drops runtime binds, the
-/// desktop may come up after the service.
-fn bind_clip_keys() {
+/// F8 and F9 as desktop shortcuts (clip_keys.rs). Checked again every call: a Hyprland
+/// reload drops runtime binds, the desktop may come up after the service.
+fn bind_clip_keys(keys: &[last1_panel_core::clips::Key]) {
     use last1_panel_core::clip_keys::ClipKeys;
-    if !last1_panel_core::clips::installed() {
-        return;
-    }
     let session = desktop::session_env();
     let lookup = |name: &str| session.get(name).cloned().or_else(|| std::env::var(name).ok());
     let desktop = desktop::Desktop::from_env(lookup);
     let exec = SystemExec { timeout: Duration::from_secs(60), env: session.clone().into_iter().collect() };
-    let keys = ClipKeys {
+    let shortcuts = ClipKeys {
         exec: &exec,
         hypr_dir: last1_panel_core::paths::user_config_dir().join("hypr"),
         applications: last1_panel_core::paths::data_home().join("applications"),
         cli: last1_panel_core::paths::cli(),
     };
-    if let Err(error) = keys.ensure(desktop) {
+    if let Err(error) = shortcuts.ensure(desktop, keys) {
         eprintln!("last1-panel-cli watch: F8/F9: {error}");
     }
 }
@@ -723,8 +719,11 @@ fn bind_clip_keys() {
 /// game runs, F8 saves it, F9 starts or stops a recording. Stopped outside
 /// games so nothing from the desktop gets kept.
 fn clips() {
+    use last1_panel_core::clip_recorder::{GameClips, Video};
     use last1_panel_core::clips::{self, Key};
-    let home = last1_panel_core::paths::home_dir();
+    use last1_panel_core::games::{screen, steam};
+    use std::path::Path;
+    use std::time::Instant;
     let (keys, pressed) = mpsc::channel();
     let socket = clips::socket_path(&clips::runtime_dir());
     // the recorder loop below keeps going even if the socket can't be set up
@@ -735,84 +734,80 @@ fn clips() {
         }
     });
     let script = last1_panel_core::paths::cache_dir().join("clip-saved.sh");
-    let mut recorder: Option<std::process::Child> = None;
-    let mut recording = false;
-    let mut retry_at = std::time::Instant::now();
-    let mut bind_at = std::time::Instant::now();
-    let signal = |child: &std::process::Child, signal: i32| {
-        // SAFETY: kill(2) on a process we spawned ourselves
-        unsafe { libc::kill(child.id() as i32, signal) };
-    };
+    write_clip_script(&script);
+    let mut game = GameClips::new(clips::dir(&last1_panel_core::paths::home_dir()), script);
+    // screens and their place on the desktop, asked once per game
+    let mut outputs = None;
+    let started = Instant::now();
+    let mut check_at = started;
+    let mut vice = false;
+    let mut bound: &[Key] = &[];
     loop {
-        match pressed.recv_timeout(Duration::from_secs(2)) {
-            Ok(Key::Clip) => {
-                if let Some(child) = &recorder {
-                    signal(child, libc::SIGUSR1);
-                }
-            }
+        match pressed.recv_timeout(Duration::from_secs(5)) {
+            Ok(Key::Clip) => game.save(),
             Ok(Key::Record) => {
-                if let Some(child) = &recorder {
-                    signal(child, libc::SIGRTMIN());
-                    recording = !recording;
-                    desktop::notify(&if recording {
-                        t("Enregistrement lancé (F9 pour l'arrêter).", "Recording started (F9 to stop it).")
-                    } else {
-                        t(
+                if let Some(video) = game.video() {
+                    desktop::notify(&match video {
+                        Video::Started => {
+                            t("Enregistrement lancé (F9 pour l'arrêter).", "Recording started (F9 to stop it).")
+                        }
+                        Video::Stopped => t(
                             "Enregistrement arrêté : la vidéo arrive dans Clips.",
                             "Recording stopped: the video is coming to Clips.",
-                        )
+                        ),
+                        Video::Refused => t(
+                            "La vidéo n'a pas démarré. Libérez de la place sur le disque, puis appuyez de nouveau sur F9.",
+                            "The video didn't start. Free up some space on your disk, then press F9 again.",
+                        ),
                     });
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if std::time::Instant::now() >= bind_at {
-            bind_clip_keys();
-            bind_at = std::time::Instant::now() + Duration::from_secs(15);
+        let enabled = Settings::load().clips != Some(false) && clips::installed();
+        let check = Instant::now() >= check_at;
+        if check {
+            vice = clips::vice_in_use();
         }
-        if let Some(child) = recorder.as_mut()
-            && child.try_wait().ok().flatten().is_some()
-        {
-            recorder = None;
-            recording = false;
-            retry_at = std::time::Instant::now() + Duration::from_secs(60);
+        let wanted = if vice && clips::vice_reads_keys(Path::new("/")) {
+            &[]
+        } else {
+            last1_panel_core::clip_keys::wanted(enabled, vice)
+        };
+        if check || wanted != bound {
+            bind_clip_keys(wanted);
+            bound = wanted;
+            // the desktop comes up in the first moments
+            let settling = started.elapsed() < Duration::from_secs(120);
+            check_at = Instant::now() + Duration::from_secs(if settling { 15 } else { 60 });
         }
-        let wanted = Settings::load().clips != Some(false)
-            && clips::installed()
-            && last1_panel_core::games::steam::game_running(std::path::Path::new("/proc"));
-        // Vice handles clips: it keeps its keys, we don't start anything
-        if wanted && recorder.is_none() && std::time::Instant::now() >= retry_at && clips::vice_in_use() {
-            retry_at = std::time::Instant::now() + Duration::from_secs(60);
-        } else if wanted && recorder.is_none() && std::time::Instant::now() >= retry_at {
-            let dir = clips::dir(&home);
-            let _ = std::fs::create_dir_all(&dir);
-            let cli = std::env::current_exe().unwrap_or_else(|_| "last1-panel-cli".into());
-            let _ = std::fs::write(&script, format!("#!/bin/sh\nexec '{}' clip-saved \"$@\"\n", cli.display()));
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
-            }
-            let args = clips::command(&dir, &script);
-            let mut command = Command::new(&args[0]);
-            command
-                .args(&args[1..])
-                .envs(last1_panel_core::system::desktop::session_env())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            last1_panel_core::exec::without_appimage_env(&mut command);
-            recorder = command.spawn().ok();
-            if recorder.is_none() {
-                retry_at = std::time::Instant::now() + Duration::from_secs(60);
-            }
-        } else if !wanted && let Some(mut child) = recorder.take() {
-            // SIGINT so a recording in progress gets finished and kept
-            signal(&child, libc::SIGINT);
-            let _ = child.wait();
-            recording = false;
+        // Vice does the clips: nothing of ours
+        if enabled && !vice && steam::game_running(Path::new("/proc")) {
+            game.follow(desktop::session_env, || {
+                if !screen::several(Path::new("/sys")) {
+                    return None;
+                }
+                let panel = Panel::session();
+                let outputs = outputs.get_or_insert_with(|| panel.outputs().unwrap_or_default());
+                screen::find(panel.exec.as_ref(), panel.desktop, Path::new("/proc"), outputs)
+            });
+        } else {
+            game.stop();
+            outputs = None;
         }
     }
+}
+
+/// What the recorder runs with each video it saves.
+fn write_clip_script(script: &std::path::Path) {
+    let cli = std::env::current_exe().unwrap_or_else(|_| "last1-panel-cli".into());
+    if let Some(dir) = script.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(script, format!("#!/bin/sh\nexec '{}' clip-saved \"$@\"\n", cli.display()));
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755));
 }
 
 /// A video was just saved: rename it after the game and tell the player.

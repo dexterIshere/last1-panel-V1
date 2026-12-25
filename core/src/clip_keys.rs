@@ -12,7 +12,8 @@
 //!   picks it up when the app list is rebuilt (kbuildsycoca6) and at login.
 //!
 //! On Hyprland the bind doesn't keep the key (`non_consuming`): the game still
-//! gets F8 and F9, as before. A KDE global shortcut keeps it.
+//! gets F8 and F9, as before. A KDE global shortcut keeps it, so no key is
+//! taken for nothing: see [`wanted`].
 
 use crate::clips::Key;
 use crate::display::{hypr_health, hypr_lua};
@@ -27,8 +28,22 @@ use std::path::{Path, PathBuf};
 pub const HYPR_FILE: &str = "last1-panel-clips.lua";
 /// App file kglobalaccel reads the shortcuts from.
 pub const KDE_FILE: &str = "last1-panel-clips.desktop";
+/// Same with F9 alone, for Vice. A file of its own: kglobalaccel reads one's shortcuts
+/// once, changing them in place would leave F8 taken.
+pub const KDE_VICE_FILE: &str = "last1-panel-vice.desktop";
 
-const KEYS: [Key; 2] = [Key::Clip, Key::Record];
+const BOTH: &[Key] = &[Key::Clip, Key::Record];
+const VICE: &[Key] = &[Key::Record];
+
+/// Keys to take from the desktop. None while clips are off, games use F8 and F9 too
+/// (quick load…). Vice does the clips: F9 only, passed on to it.
+pub fn wanted(enabled: bool, vice: bool) -> &'static [Key] {
+    match (vice, enabled) {
+        (true, _) => VICE,
+        (false, true) => BOTH,
+        (false, false) => &[],
+    }
+}
 
 /// `'…/last1-panel-cli' clip save`, for a shell.
 pub fn command(cli: &Path, key: Key) -> String {
@@ -52,8 +67,8 @@ fn desktop_exec(cli: &Path, key: Key) -> String {
     format!("{quoted} clip {}", key.word())
 }
 
-fn hypr_lua_text(cli: &Path) -> String {
-    let binds: String = KEYS.iter().map(|key| format!("{}\n", hypr_lua_bind(cli, *key))).collect();
+fn hypr_lua_text(cli: &Path, keys: &[Key]) -> String {
+    let binds: String = keys.iter().map(|key| format!("{}\n", hypr_lua_bind(cli, *key))).collect();
     format!(
         "-- Clips de jeu Last1 Panel : F8 garde la dernière minute, F9 lance ou arrête une vidéo.\n-- Last1 Panel réécrit ce fichier à chaque ouverture de session.\n{binds}"
     )
@@ -67,33 +82,47 @@ fn hypr_lua_bind(cli: &Path, key: Key) -> String {
     )
 }
 
-fn kde_text(cli: &Path) -> String {
-    format!(
+fn kde_text(cli: &Path, keys: &[Key]) -> String {
+    let names = |key: Key| match key {
+        Key::Clip => ("Clip : la dernière minute du jeu", "Clip: the game's last minute"),
+        Key::Record if keys == VICE => ("Clip du jeu avec Vice", "Game clip with Vice"),
+        Key::Record => ("Lancer ou arrêter une vidéo du jeu", "Start or stop a video of the game"),
+    };
+    let comment = if keys == VICE {
+        "Clips de jeu avec Vice : F9 garde un clip"
+    } else {
+        "Clips de jeu : F8 garde la dernière minute, F9 lance ou arrête une vidéo"
+    };
+    let actions: String = keys.iter().map(|key| format!("{};", key.word())).collect();
+    let mut text = format!(
         "[Desktop Entry]
 Type=Application
 Name=Last1 Panel
-Comment=Clips de jeu : F8 garde la dernière minute, F9 lance ou arrête une vidéo
-Exec={save}
+Comment={comment}
+Exec={}
 Icon=last1-panel
 NoDisplay=true
 StartupNotify=false
-Actions=save;toggle;
-
-[Desktop Action save]
-Name=Clip : la dernière minute du jeu
-Name[en]=Clip: the game's last minute
-Exec={save}
-X-KDE-Shortcuts=F8
-
-[Desktop Action toggle]
-Name=Lancer ou arrêter une vidéo du jeu
-Name[en]=Start or stop a video of the game
-Exec={toggle}
-X-KDE-Shortcuts=F9
+Actions={actions}
 ",
-        save = desktop_exec(cli, Key::Clip),
-        toggle = desktop_exec(cli, Key::Record),
-    )
+        desktop_exec(cli, keys[0]),
+    );
+    for key in keys {
+        let (french, english) = names(*key);
+        text.push_str(&format!(
+            "
+[Desktop Action {}]
+Name={french}
+Name[en]={english}
+Exec={}
+X-KDE-Shortcuts={}
+",
+            key.word(),
+            desktop_exec(cli, *key),
+            key.key_name(),
+        ));
+    }
+    text
 }
 
 /// Writes `text` to `path` unless it's already there. True if it changed.
@@ -122,16 +151,16 @@ pub struct ClipKeys<'a> {
 }
 
 impl ClipKeys<'_> {
-    /// Puts F8 and F9 in place on this desktop, if they aren't. Cheap when
-    /// they already are, so the session service calls it every few seconds.
-    pub fn ensure(&self, desktop: Desktop) -> CoreResult<()> {
+    /// Puts these keys in place on this desktop if they aren't, and gives the others back.
+    /// Cheap when nothing changes, the session service calls it again and again.
+    pub fn ensure(&self, desktop: Desktop, keys: &[Key]) -> CoreResult<()> {
         if desktop == Desktop::Plasma {
-            return self.kde();
+            return self.kde(keys);
         }
         // Hyprland, even when the service started before it set the env
         match hypr_health::running_version(self.exec) {
-            Some(version) if needs_lua(&version) => self.hypr_lua(),
-            Some(_) => self.hypr_keyword(),
+            Some(version) if needs_lua(&version) => self.hypr_lua(keys),
+            Some(_) => self.hypr_keyword(keys),
             None => Ok(()),
         }
     }
@@ -142,33 +171,37 @@ impl ClipKeys<'_> {
         self.exec.run_ok("hyprctl", &all)
     }
 
-    fn hypr_lua(&self) -> CoreResult<()> {
+    fn hypr_lua(&self, keys: &[Key]) -> CoreResult<()> {
         // never a hyprland.lua of our own: that one is the player's (or
         // go-to-linux's), the conversion takes care of a missing one
         if !hypr_lua::uses_lua(&self.hypr_dir) {
             return Ok(());
         }
         let file = self.hypr_dir.join(HYPR_FILE);
-        let text = hypr_lua_text(&self.cli);
-        if fs::read_to_string(&file).is_ok_and(|current| current == text)
-            && hypr_lua::is_required(&self.hypr_dir, HYPR_FILE)
+        let current = fs::read_to_string(&file).unwrap_or_default();
+        let text = hypr_lua_text(&self.cli, keys);
+        if current == text && hypr_lua::is_required(&self.hypr_dir, HYPR_FILE) || current.is_empty() && keys.is_empty()
         {
             return Ok(());
         }
-        // now, then for good (next start or reload). A bind loaded twice in
-        // the meantime counts once (clips::listen)
-        for key in KEYS {
-            self.hyprctl(&["eval", &hypr_lua_bind(&self.cli, key)])?;
+        // now, then for good (next start or reload). A bind loaded twice in the
+        // meantime counts once (clips::listen), one no longer wanted keeps
+        // nothing from the game until then
+        for key in keys {
+            let bind = hypr_lua_bind(&self.cli, *key);
+            if !current.contains(&bind) {
+                self.hyprctl(&["eval", &bind])?;
+            }
         }
         write_if_changed(&file, &text)?;
         hypr_lua::ensure_required(&self.hypr_dir, HYPR_FILE)
     }
 
-    fn hypr_keyword(&self) -> CoreResult<()> {
+    fn hypr_keyword(&self, keys: &[Key]) -> CoreResult<()> {
         let binds = self.hyprctl(&["-j", "binds"])?;
         let binds: serde_json::Value = serde_json::from_str(&binds.stdout).unwrap_or_default();
-        for key in KEYS {
-            let command = command(&self.cli, key);
+        for key in keys {
+            let command = command(&self.cli, *key);
             let bound = binds.as_array().into_iter().flatten().any(|bind| {
                 bind["dispatcher"] == "exec" && bind["arg"].as_str().map(str::trim) == Some(command.as_str())
             });
@@ -179,9 +212,20 @@ impl ClipKeys<'_> {
         Ok(())
     }
 
-    fn kde(&self) -> CoreResult<()> {
-        if write_if_changed(&self.applications.join(KDE_FILE), &kde_text(&self.cli))? {
-            // kglobalaccel (in KWin) sees the new app when the app list gets rebuilt
+    fn kde(&self, keys: &[Key]) -> CoreResult<()> {
+        let mut changed = false;
+        for (file, its_keys) in [(KDE_FILE, BOTH), (KDE_VICE_FILE, VICE)] {
+            let path = self.applications.join(file);
+            if its_keys == keys {
+                changed |= write_if_changed(&path, &kde_text(&self.cli, keys))?;
+            } else if path.exists() {
+                fs::remove_file(&path)?;
+                changed = true;
+            }
+        }
+        if changed {
+            // kglobalaccel (in KWin) sees it when the app list gets rebuilt: a new
+            // file takes its keys, one that's gone lets go of them
             let _ = self.exec.run("kbuildsycoca6", &[]);
         }
         Ok(())
@@ -222,11 +266,11 @@ mod tests {
         let exec = FakeExec::new().on_args("hyprctl", &["-i", "0", "-j", "version"], version("0.57.1"));
         let keys = keys(&exec, dir.path());
         // no hyprland.lua yet: none made up
-        keys.ensure(Desktop::Hyprland).unwrap();
+        keys.ensure(Desktop::Hyprland, BOTH).unwrap();
         assert!(!dir.path().join("hypr/hyprland.lua").exists() && !dir.path().join("hypr").join(HYPR_FILE).exists());
         fs::write(dir.path().join("hypr/hyprland.lua"), "require(\"./signal.lua\")\n").unwrap();
 
-        keys.ensure(Desktop::Hyprland).unwrap();
+        keys.ensure(Desktop::Hyprland, BOTH).unwrap();
         let lua = fs::read_to_string(dir.path().join("hypr").join(HYPR_FILE)).unwrap();
         let f8 = r#"hl.bind("F8", hl.dsp.exec_cmd("'/usr/bin/last1-panel-cli' clip save"), { non_consuming = true })"#;
         let f9 =
@@ -239,7 +283,7 @@ mod tests {
         assert_eq!(evals, [f8, f9]);
 
         // already in place: no second bind
-        keys.ensure(Desktop::Hyprland).unwrap();
+        keys.ensure(Desktop::Hyprland, BOTH).unwrap();
         assert_eq!(exec.calls().iter().filter(|(_, a)| a[2] == "eval").count(), 2);
     }
 
@@ -253,7 +297,7 @@ mod tests {
             &["-i", "0", "-j", "binds"],
             ok(bound),
         );
-        keys(&exec, dir.path()).ensure(Desktop::Other).unwrap();
+        keys(&exec, dir.path()).ensure(Desktop::Other, BOTH).unwrap();
         let keywords: Vec<Vec<String>> =
             exec.calls().into_iter().filter(|(_, a)| a[2] == "keyword").map(|(_, a)| a).collect();
         // F8 still there, F9 dropped (reload): only F9 comes back
@@ -267,7 +311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exec = FakeExec::new();
         let keys = keys(&exec, dir.path());
-        keys.ensure(Desktop::Plasma).unwrap();
+        keys.ensure(Desktop::Plasma, BOTH).unwrap();
         let text = fs::read_to_string(dir.path().join("applications").join(KDE_FILE)).unwrap();
         for expected in [
             "NoDisplay=true",
@@ -279,15 +323,69 @@ mod tests {
         }
         assert_eq!(exec.calls(), [("kbuildsycoca6".to_string(), Vec::new())]);
         // unchanged: no rebuild
-        keys.ensure(Desktop::Plasma).unwrap();
+        keys.ensure(Desktop::Plasma, BOTH).unwrap();
         assert_eq!(exec.calls().len(), 1);
+    }
+
+    /// Plasma keeps a shortcut's key from every program, games included.
+    #[test]
+    fn keys_go_back_to_the_games_when_clips_are_off() {
+        assert_eq!(wanted(true, false), [Key::Clip, Key::Record]);
+        assert!(wanted(false, false).is_empty());
+        assert_eq!(wanted(true, true), [Key::Record]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let exec = FakeExec::new();
+        let keys = keys(&exec, dir.path());
+        let shortcuts = || -> Vec<String> {
+            let mut files: Vec<_> = fs::read_dir(&keys.applications).into_iter().flatten().flatten().collect();
+            files.sort_by_key(fs::DirEntry::file_name);
+            let text: String = files.iter().map(|file| fs::read_to_string(file.path()).unwrap()).collect();
+            text.lines().filter_map(|line| line.strip_prefix("X-KDE-Shortcuts=").map(str::to_string)).collect()
+        };
+        // never turned on: nothing to rebuild
+        keys.ensure(Desktop::Plasma, wanted(false, false)).unwrap();
+        assert!(shortcuts().is_empty() && exec.calls().is_empty());
+        keys.ensure(Desktop::Plasma, wanted(true, false)).unwrap();
+        assert_eq!(shortcuts(), ["F8", "F9"]);
+        // Vice installed: its key only
+        keys.ensure(Desktop::Plasma, wanted(true, true)).unwrap();
+        assert_eq!(shortcuts(), ["F9"]);
+        assert!(!keys.applications.join(KDE_FILE).exists());
+        // turned off
+        keys.ensure(Desktop::Plasma, wanted(false, false)).unwrap();
+        assert!(shortcuts().is_empty());
+        assert_eq!(exec.calls().len(), 3);
+    }
+
+    #[test]
+    fn hyprland_lua_file_follows_the_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("hypr")).unwrap();
+        fs::write(dir.path().join("hypr/hyprland.lua"), "require(\"./signal.lua\")\n").unwrap();
+        let exec = FakeExec::new().on_args("hyprctl", &["-i", "0", "-j", "version"], version("0.57.1"));
+        let keys = keys(&exec, dir.path());
+        let file = dir.path().join("hypr").join(HYPR_FILE);
+        keys.ensure(Desktop::Hyprland, &[]).unwrap();
+        assert!(!file.exists());
+        keys.ensure(Desktop::Hyprland, BOTH).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap().matches("hl.bind(").count(), 2);
+        let evals = || exec.calls().iter().filter(|(_, a)| a[2] == "eval").count();
+        assert_eq!(evals(), 2);
+        // F9 alone: already bound, not a second time
+        keys.ensure(Desktop::Hyprland, VICE).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"F9\"") && !text.contains("\"F8\""), "{text}");
+        assert_eq!(evals(), 2);
+        keys.ensure(Desktop::Hyprland, &[]).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("hl.bind("));
     }
 
     #[test]
     fn nothing_outside_hyprland_and_plasma() {
         let dir = tempfile::tempdir().unwrap();
         let exec = FakeExec::new().without("hyprctl");
-        keys(&exec, dir.path()).ensure(Desktop::Other).unwrap();
+        keys(&exec, dir.path()).ensure(Desktop::Other, BOTH).unwrap();
         assert!(!dir.path().join("hypr").exists() && !dir.path().join("applications").exists());
     }
 }
