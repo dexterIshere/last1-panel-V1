@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -158,12 +159,35 @@ pub fn notify(message: &str) {
         .status();
 }
 
-/// Notification with a button that stays until the user answers. True if they
-/// clicked it (notify-send waits), closing it does nothing. The button is also the
-/// `default` action: mako (Signal desktop) shows no buttons and a click on the
+/// A question on screen (`ask`).
+#[derive(Default)]
+pub struct Question(Arc<Mutex<Option<Child>>>);
+
+impl Question {
+    /// Takes the bubble away if it's still there (`answer` then gets false).
+    pub fn close(&self) {
+        if let Ok(mut bubble) = self.0.lock()
+            && let Some(bubble) = bubble.as_mut()
+            && matches!(bubble.try_wait(), Ok(None))
+        {
+            // notify-send closes its bubble on ctrl-c
+            // SAFETY: kill(2) on a process we spawned and haven't waited for yet
+            unsafe { libc::kill(bubble.id() as i32, libc::SIGINT) };
+        }
+    }
+}
+
+/// Notification with a button that stays until the user answers, days later maybe:
+/// `answer` gets true if they clicked it, false if they closed it. The button is also
+/// the `default` action: mako (Signal desktop) shows no buttons and a click on the
 /// bubble only fires that one, Plasma fires it on a bubble click too.
-pub fn ask(message: &str, button: &str) -> bool {
-    Command::new("notify-send")
+pub fn ask(message: &str, button: &str, answer: impl FnOnce(bool) + Send + 'static) -> Question {
+    ask_by("notify-send", message, button, answer)
+}
+
+/// `ask`, with the program that shows the bubble.
+fn ask_by(notify_send: &str, message: &str, button: &str, answer: impl FnOnce(bool) + Send + 'static) -> Question {
+    let mut bubble = Command::new(notify_send)
         .args([
             "--app-name=Last1 Panel",
             "--icon=last1-panel",
@@ -174,9 +198,24 @@ pub fn ask(message: &str, button: &str) -> bool {
         .args(["Last1 Panel", message])
         .envs(session_env())
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|output| clicked(&String::from_utf8_lossy(&output.stdout)))
+        .spawn()
+        .ok();
+    let output = bubble.as_mut().and_then(|bubble| bubble.stdout.take());
+    let bubble = Arc::new(Mutex::new(bubble));
+    let asked = Arc::clone(&bubble);
+    std::thread::spawn(move || {
+        // ends once it's answered, `close` can still reach the bubble until then
+        let said = output.and_then(|output| std::io::read_to_string(output).ok()).unwrap_or_default();
+        if let Ok(mut bubble) = asked.lock()
+            && let Some(bubble) = bubble.as_mut()
+        {
+            let _ = bubble.wait();
+        }
+        answer(clicked(&said));
+    });
+    Question(bubble)
 }
 
 /// notify-send's answer: the button, or a click on the bubble.
@@ -246,6 +285,42 @@ mod tests {
     fn button_or_click_on_the_bubble() {
         assert!(clicked("yes\n") && clicked("default\n"));
         assert!(!clicked("") && !clicked("2\n"));
+    }
+
+    /// The bubble doesn't hold up whoever asked, and goes away if it has nothing left to ask.
+    #[test]
+    fn a_question_waits_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        let bubble = |name: &str, body: &str| script(dir.path().join(name), body);
+        let ask = |program: &Path| {
+            let (send, answers) = std::sync::mpsc::channel();
+            (ask_by(&program.to_string_lossy(), "?", "Oui", move |yes| send.send(yes).unwrap()), answers)
+        };
+        let soon = Duration::from_secs(5);
+
+        let (_question, answers) = ask(&bubble("clicks", "sleep 0.2; echo yes"));
+        assert_eq!(answers.recv_timeout(soon), Ok(true));
+        let (_question, answers) = ask(&bubble("dismisses", "sleep 0.2"));
+        assert_eq!(answers.recv_timeout(soon), Ok(false));
+        let (question, answers) = ask(Path::new("/nothing/notify-send"));
+        assert_eq!(answers.recv_timeout(soon), Ok(false));
+        question.close();
+
+        // nobody there: like notify-send, ends on ctrl-c, saying nothing
+        let waits =
+            format!("trap 'echo bye > {0}; exit 0' INT; touch {0}\nwhile :; do sleep 0.05; done", closed.display());
+        let (question, answers) = ask(&bubble("waits", &waits));
+        let started = Instant::now();
+        while !closed.exists() && started.elapsed() < soon {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(answers.try_recv().is_err(), "still on screen");
+        question.close();
+        assert_eq!(answers.recv_timeout(soon), Ok(false));
+        assert_eq!(fs::read_to_string(&closed).unwrap(), "bye\n");
+        // already gone: nobody else gets our signal
+        question.close();
     }
 
     #[test]

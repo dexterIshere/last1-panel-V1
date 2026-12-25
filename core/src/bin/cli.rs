@@ -1356,78 +1356,108 @@ fn forget_shared_reports() {
 /// AppImage installs (update.rs). Looks for a newer version five minutes after
 /// login, as soon as one gets published (watch_releases), and every 3h as a
 /// fallback, like go-to-linux. It's offered through a notification with an
-/// Update button, nothing installs without that click, and never mid-game.
-///
-/// Dismissed notification? Offered again next time. While it's on screen there's
-/// no duplicate (desktop::ask waits for the answer). On failure (no internet)
-/// we retry an hour later. Once updated, the service exits with an error so
-/// systemd restarts it on the new binary.
+/// Update button. Only a critical fix (broken desktop…) installs without that click,
+/// never mid-game. Once updated, the service exits with an error so systemd restarts
+/// it on the new binary.
 fn propose_updates() {
-    let (published, received) = mpsc::channel();
+    let (wakes, received) = mpsc::channel();
+    let published = wakes.clone();
     std::thread::spawn(move || watch_releases(&published));
     std::thread::sleep(Duration::from_secs(300));
+    let current = update::RELEASE.unwrap_or(env!("CARGO_PKG_VERSION"));
+
+    let check = || {
+        let exec = SystemExec { timeout: Duration::from_secs(90), ..SystemExec::default() };
+        let found = update::check(&exec, update::now())?.map(|release| release.critical_for(current));
+        // the rest is go-to-linux's on its pcs: it updates us by itself and says so
+        Ok(found.filter(|critical| *critical || !update::go_to_linux_here()))
+    };
+    let ask = || {
+        // never on top of a game, offer it once the game ends
+        wait_for_no_game();
+        let message = t(
+            "Une mise à jour de Last1 Panel est disponible. « Mettre à jour » installe la dernière version.",
+            "A Last1 Panel update is available. \"Update\" installs the latest version.",
+        );
+        let answers = wakes.clone();
+        desktop::ask(&message, &t("Mettre à jour", "Update"), move |yes| {
+            let _ = answers.send(Wake::Answer(yes));
+        })
+    };
+    // the click can come days later, so ask for the online version again, never
+    // the one we saw back then (could be outdated, or older than what the window
+    // installed since)
+    let install = |critical: bool| {
+        if critical {
+            wait_for_no_game();
+        }
+        let version = update_appimage().inspect_err(|error| {
+            eprintln!("last1-panel-cli: update: {error}");
+            if !critical {
+                desktop::notify(&t(
+                    "La mise à jour n'a pas abouti : réessayez avec « Mettre à jour » dans la fenêtre.",
+                    "The update did not finish: try again with \"Update\" in the window.",
+                ));
+            }
+        })?;
+        let version = version.unwrap_or_else(|| current.to_string());
+        desktop::notify(&if critical {
+            t(
+                &format!("Last1 Panel s'est mis à jour tout seul (version {version}) : correction importante."),
+                &format!("Last1 Panel updated itself (version {version}): important fix."),
+            )
+        } else {
+            t(
+                &format!("Last1 Panel est à jour (version {version})."),
+                &format!("Last1 Panel is up to date (version {version})."),
+            )
+        });
+        Ok(())
+    };
+    until_updated(&received, check, ask, install);
+    // window and service restart on the new AppImage
+    wait_for_no_game();
+    restart_after_update();
+}
+
+/// What can't wait for the next look at the version online.
+enum Wake {
+    /// A release is out.
+    Release,
+    /// The bubble was answered: clicked, or closed.
+    Answer(bool),
+}
+
+/// propose_updates, until a version is installed. `check` tells if a newer one is
+/// online, and critical. The bubble can stay up for days: it never holds up a critical
+/// version, which takes it down.
+fn until_updated(
+    received: &mpsc::Receiver<Wake>,
+    check: impl Fn() -> CoreResult<Option<bool>>,
+    ask: impl Fn() -> desktop::Question,
+    install: impl Fn(bool) -> CoreResult<()>,
+) {
+    use std::time::Instant;
     const BACKUP: Duration = Duration::from_secs(3 * 3600);
+    let mut bubble: Option<desktop::Question> = None;
     // woken by a release: the signed list can lag behind the ping, so check
     // again two minutes later if nothing showed up
     let mut woken = false;
     loop {
-        let exec = SystemExec { timeout: Duration::from_secs(90), ..SystemExec::default() };
-        let wait = match update::check(&exec, update::now()) {
-            // critical fix (broken desktop…): install without waiting for a
-            // click, never mid-game
-            Ok(Some(release)) if release.critical_for(update::RELEASE.unwrap_or(env!("CARGO_PKG_VERSION"))) => {
-                wait_for_no_game();
-                match update_appimage() {
-                    Ok(version) => {
-                        let version = version.unwrap_or_else(|| release.version.clone());
-                        desktop::notify(&t(
-                            &format!(
-                                "Last1 Panel s'est mis à jour tout seul (version {version}) : correction importante."
-                            ),
-                            &format!("Last1 Panel updated itself (version {version}): important fix."),
-                        ));
-                        restart_after_update();
-                    }
-                    Err(error) => {
-                        eprintln!("last1-panel-cli: critical update: {error}");
-                        Duration::from_secs(1800)
-                    }
+        let wait = match check() {
+            Ok(Some(true)) => {
+                if let Some(bubble) = bubble.take() {
+                    bubble.close();
                 }
+                if install(true).is_ok() {
+                    return;
+                }
+                Duration::from_secs(1800)
             }
-            Ok(Some(_)) => {
-                // never on top of a game, offer it once the game ends
-                wait_for_no_game();
-                let message = t(
-                    "Une mise à jour de Last1 Panel est disponible. « Mettre à jour » installe la dernière version.",
-                    "A Last1 Panel update is available. \"Update\" installs the latest version.",
-                );
-                if !desktop::ask(&message, &t("Mettre à jour", "Update")) {
-                    BACKUP
-                } else {
-                    // the click can come days later, so ask for the online
-                    // version again, never the one we saw back then (could be
-                    // outdated, or older than what the window or go-to-linux
-                    // installed since)
-                    match update_appimage() {
-                        Ok(version) => {
-                            let version = version.unwrap_or_else(|| update::RELEASE.unwrap_or_default().to_string());
-                            desktop::notify(&t(
-                                &format!("Last1 Panel est à jour (version {version})."),
-                                &format!("Last1 Panel is up to date (version {version})."),
-                            ));
-                            // window and service restart on the new AppImage
-                            restart_after_update();
-                        }
-                        Err(error) => {
-                            eprintln!("last1-panel-cli: update: {error}");
-                            desktop::notify(&t(
-                                "La mise à jour n'a pas abouti : réessayez avec « Mettre à jour » dans la fenêtre.",
-                                "The update did not finish: try again with \"Update\" in the window.",
-                            ));
-                            Duration::from_secs(3600)
-                        }
-                    }
-                }
+            Ok(Some(false)) => {
+                // one bubble at a time
+                bubble = bubble.or_else(|| Some(ask()));
+                BACKUP
             }
             Ok(None) if woken => Duration::from_secs(120),
             Ok(None) => BACKUP,
@@ -1436,10 +1466,20 @@ fn propose_updates() {
                 Duration::from_secs(3600)
             }
         };
-        // a release wakes us right away, the ones that came in during the
-        // notification count once
-        woken = received.recv_timeout(wait).is_ok();
-        while received.try_recv().is_ok() {}
+        let mut next = Instant::now() + wait;
+        woken = loop {
+            match received.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(Wake::Release) => break true,
+                // the bubble we took down ourselves
+                Ok(Wake::Answer(_)) if bubble.take().is_none() => {}
+                Ok(Wake::Answer(true)) if install(false).is_ok() => return,
+                // no internet: offered again in an hour
+                Ok(Wake::Answer(true)) => next = Instant::now() + Duration::from_secs(3600),
+                // closed: offered again next time
+                Ok(Wake::Answer(false)) => next = Instant::now() + BACKUP,
+                Err(_) => break false,
+            }
+        };
     }
 }
 
@@ -1447,12 +1487,12 @@ fn propose_updates() {
 /// (one connection kept open, update::stream_releases), else long polling (old
 /// server, the stream gets retried every hour). The first version is just
 /// noted, every change after that wakes propose_updates.
-fn watch_releases(published: &mpsc::Sender<()>) {
+fn watch_releases(published: &mpsc::Sender<Wake>) {
     let mut seen: Option<String> = None;
     let mut stop = false;
     let note = |version: String, seen: &mut Option<String>, stop: &mut bool| {
         if seen.as_deref() != Some(version.as_str()) {
-            *stop = seen.is_some() && published.send(()).is_err();
+            *stop = seen.is_some() && published.send(Wake::Release).is_err();
             *seen = Some(version);
         }
     };
@@ -1523,4 +1563,58 @@ fn update_appimage() -> CoreResult<Option<String>> {
     let Some(release) = update::check(&exec, update::now())? else { return Ok(None) };
     update::install(&release)?;
     Ok(Some(release.version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The bubble nobody answers doesn't hold up a critical version, nor does a click on it
+    /// get lost.
+    #[test]
+    fn a_critical_version_does_not_wait_for_the_bubble() {
+        let play = |online: &[Option<bool>], wakes: &[Wake], fails: usize| {
+            let (send, received) = mpsc::channel();
+            let online = RefCell::new(online.iter().rev().copied().collect::<Vec<_>>());
+            let done = RefCell::new(Vec::new());
+            for wake in wakes {
+                send.send(match wake {
+                    Wake::Release => Wake::Release,
+                    Wake::Answer(yes) => Wake::Answer(*yes),
+                })
+                .unwrap();
+            }
+            // nothing more to come: the next look says what's missing, no waiting
+            drop(send);
+            until_updated(
+                &received,
+                || Ok(online.borrow_mut().pop().expect("nothing more to look for")),
+                || {
+                    done.borrow_mut().push("asked");
+                    desktop::Question::default()
+                },
+                |critical| {
+                    done.borrow_mut().push(if critical { "critical" } else { "clicked" });
+                    let tries = done.borrow().iter().filter(|step| **step != "asked").count();
+                    if tries > fails { Ok(()) } else { Err(last1_panel_core::error::CoreError::message("offline")) }
+                },
+            );
+            done.into_inner()
+        };
+        // offered, no answer, then a critical version comes out
+        assert_eq!(play(&[Some(false), Some(true)], &[Wake::Release], 0), ["asked", "critical"]);
+        // other versions meanwhile: still one bubble, and its click counts
+        let wakes = [Wake::Release, Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false), Some(false)], &wakes, 0), ["asked", "clicked"]);
+        // closed: the next version is offered again
+        let wakes = [Wake::Answer(false), Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false)], &wakes, 0), ["asked", "asked", "clicked"]);
+        // critical, no internet: the bubble we closed isn't an answer
+        let wakes = [Wake::Release, Wake::Answer(false), Wake::Release];
+        assert_eq!(play(&[Some(false), Some(true), Some(true)], &wakes, 1), ["asked", "critical", "critical"]);
+        // the click fails: offered again with the next version
+        let wakes = [Wake::Answer(true), Wake::Release, Wake::Answer(true)];
+        assert_eq!(play(&[Some(false), Some(false)], &wakes, 1), ["asked", "clicked", "asked", "clicked"]);
+    }
 }

@@ -121,9 +121,14 @@ pub fn is_package() -> bool {
     std::env::current_exe().is_ok_and(|exe| exe.starts_with("/usr/bin"))
 }
 
+/// PC with go-to-linux: it updates the package, else the AppImage, by itself.
+pub fn go_to_linux_here() -> bool {
+    Path::new("/var/lib/gtl").is_dir() && Path::new(GTL_UPDATE).exists()
+}
+
 /// Package installed by go-to-linux, which knows how to update it.
 pub fn by_go_to_linux() -> bool {
-    is_package() && Path::new("/var/lib/gtl").is_dir() && Path::new(GTL_UPDATE).exists()
+    is_package() && go_to_linux_here()
 }
 
 /// Installed version: the package one ("0.1.0.r52-1" -> "0.1.0.r52"), else the
