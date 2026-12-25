@@ -115,9 +115,13 @@ fn update_check(json: bool) -> ExitCode {
         }
         Verdict::Blocked { reasons } => {
             if !json {
-                for reason in reasons {
-                    eprintln!("{reason}");
-                }
+                eprintln!("{}", update_check::why(&reasons));
+            }
+            ExitCode::from(1)
+        }
+        Verdict::Untried { reason } => {
+            if !json {
+                eprintln!("{}", update_check::why(&[reason]));
             }
             ExitCode::from(1)
         }

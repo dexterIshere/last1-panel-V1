@@ -627,11 +627,23 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
 
         // system update: dry run on this PC first (desktop packages, player's
         // config). Config moves to Lua first if the next Hyprland only reads that
+        let held = |why: String| t(
+            &format!("Last1 Panel l'a essayée sur ce PC et la retient : {why}"),
+            &format!("Last1 Panel tried it on this PC and holds it back: {why}"),
+        );
         let mut converted = None;
-        let mut full_update = true;
+        // a package can need it too: not while it's held back
+        let mut full_update = update_check::latest(&exec).is_none_or(|last| !last.holds_back());
         if fixes.contains(&Fix::SystemUpdate) {
-            let held = match update_check::check_now(&exec).verdict {
-                Verdict::Blocked { reasons } => Some(reasons),
+            let not_now = match update_check::check_now(&exec).verdict {
+                Verdict::Blocked { reasons } => Some(held(update_check::why(&reasons))),
+                Verdict::Untried { reason } => {
+                    let why = update_check::why(&[reason]);
+                    Some(t(
+                        &format!("Last1 Panel n'a pas pu l'essayer sur ce PC ({why}) : rien n'a changé, il réessaiera tout seul."),
+                        &format!("Last1 Panel could not try it on this PC ({why}): nothing changed, it will try again by itself."),
+                    ))
+                }
                 Verdict::NeedsConversion if hypr_migrate::needed(&home.join(".config/hypr")) => {
                     let root = update_check::work_dir().join("root");
                     match hypr_migrate::migrate(&exec, &home, Some(&root)) {
@@ -639,17 +651,13 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
                             converted = Some(done);
                             None
                         }
-                        Err(reasons) => Some(reasons),
+                        Err(reasons) => Some(held(first(reasons, &t(" ; ", "; ")))),
                     }
                 }
                 _ => None,
             };
-            if let Some(reasons) = held {
-                full_update = false;
-                let fr = format!("Last1 Panel l'a essayée sur ce PC et la retient : {}", first(reasons.clone(), " ; "));
-                let en = format!("Last1 Panel tried it on this PC and holds it back: {}", first(reasons, "; "));
-                failed.push((Fix::SystemUpdate, t(&fr, &en)));
-            }
+            full_update = not_now.is_none();
+            failed.extend(not_now.map(|why| (Fix::SystemUpdate, why)));
         }
 
         // the desktop's configuration before anything that asks for a password: without it,

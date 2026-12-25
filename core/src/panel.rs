@@ -14,6 +14,7 @@ use crate::i18n::t;
 use crate::settings::{GamesSettings, OutputSettings, Settings};
 use crate::system::desktop::Desktop;
 use crate::system::gpu::{self, Gpu, SysPaths, Vendor};
+use crate::system::update_check::{self, Verdict};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -549,37 +550,33 @@ impl Panel {
 
         // update trial on this PC (system/update_check.rs): hold it back if it'd
         // break the desktop, say so if it'll convert the config
-        if let Some(check) = crate::system::update_check::load()
-            && let Some(update) = report.checks.iter_mut().find(|c| c.id == "driver-update" && c.fix.is_some())
+        if let Some(update) = report.checks.iter_mut().find(|c| c.id == "driver-update" && c.fix.is_some())
+            && let Some(check) = update_check::latest(self.exec.as_ref())
         {
-            let updates =
-                crate::system::packages::upgradable(self.exec.as_ref(), &crate::paths::cache_dir().join("updates.txt"));
-            if crate::system::update_check::applies_to(&check, &updates) {
-                match &check.verdict {
-                    crate::system::update_check::Verdict::Blocked { reasons }
-                        if reasons.iter().all(|r| r.starts_with("essai impossible")) =>
-                    {
-                        // trial couldn't run, so nothing says the desktop would break.
-                        // held back just in case, and we say it like that
-                        update.fix = None;
-                        update.detail.push_str(&t(
-                            &format!(" Last1 Panel n'a pas encore pu l'essayer sur ce PC ({}) ; il la proposera dès que l'essai passe.", reasons.join(" ; ")),
-                            &format!(" Last1 Panel could not try it on this PC yet ({}); it will offer it as soon as the trial passes.", reasons.join("; ")),
-                        ));
-                    }
-                    crate::system::update_check::Verdict::Blocked { reasons } => {
-                        update.fix = None;
-                        update.detail.push_str(&t(
-                            &format!(" Last1 Panel l'a essayée sur ce PC et la retient, elle casserait le bureau : {}. Il la proposera dès que c'est réglé.", reasons.join(" ; ")),
-                            &format!(" Last1 Panel tried it on this PC and holds it back, it would break the desktop: {}. It will offer it as soon as this is fixed.", reasons.join("; ")),
-                        ));
-                    }
-                    crate::system::update_check::Verdict::NeedsConversion => update.detail.push_str(&t(
-                        " Hyprland y passe en Lua : Last1 Panel convertit votre configuration avant (essayée sur ce PC, l'ancienne gardée).",
-                        " Hyprland moves to Lua with it: Last1 Panel converts your configuration first (tried on this PC, the old one kept).",
-                    )),
-                    crate::system::update_check::Verdict::Ok => {}
+            match &check.verdict {
+                Verdict::Untried { reason } => {
+                    // nothing says the desktop would break. held back just in case,
+                    // and we say it like that
+                    let why = update_check::why(std::slice::from_ref(reason));
+                    update.fix = None;
+                    update.detail.push_str(&t(
+                        &format!(" Last1 Panel n'a pas encore pu l'essayer sur ce PC ({why}) ; il la proposera dès que l'essai passe."),
+                        &format!(" Last1 Panel could not try it on this PC yet ({why}); it will offer it as soon as the trial passes."),
+                    ));
                 }
+                Verdict::Blocked { reasons } => {
+                    let why = update_check::why(reasons);
+                    update.fix = None;
+                    update.detail.push_str(&t(
+                        &format!(" Last1 Panel l'a essayée sur ce PC et la retient, elle casserait le bureau : {why}. Il la proposera dès que c'est réglé."),
+                        &format!(" Last1 Panel tried it on this PC and holds it back, it would break the desktop: {why}. It will offer it as soon as this is fixed."),
+                    ));
+                }
+                Verdict::NeedsConversion => update.detail.push_str(&t(
+                    " Hyprland y passe en Lua : Last1 Panel convertit votre configuration avant (essayée sur ce PC, l'ancienne gardée).",
+                    " Hyprland moves to Lua with it: Last1 Panel converts your configuration first (tried on this PC, the old one kept).",
+                )),
+                Verdict::Ok => {}
             }
         }
 
