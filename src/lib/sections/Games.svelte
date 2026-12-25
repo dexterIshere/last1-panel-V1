@@ -381,6 +381,8 @@
                 {t("Absente de cette installation : réinstallez Last1 Panel.", "Missing from this installation: reinstall Last1 Panel.")}
               {:else if fgWanted && frameGen.lsfg}
                 <strong class="risk">{t("Lossless Scaling (lsfg-vk) est installé : il ajoute déjà des images, celle de Last1 Panel ne s'applique pas.", "Lossless Scaling (lsfg-vk) is installed: it already adds frames, Last1 Panel's does not apply.")}</strong>
+              {:else if fgWanted && frameGen.slowScreen !== null}
+                <strong class="risk">{t(`Votre écran montre ${frameGen.slowScreen} images par seconde : pas de place pour d'autres, vos jeux gardent les leurs.`, `Your screen shows ${frameGen.slowScreen} frames a second: no room for more, your games keep their own.`)}</strong>
               {:else if fgWanted && smoothOn}
                 {t("Smooth Motion passe d'abord là où il agit ; celle de Last1 Panel prend le relais dans les autres jeux.", "Smooth Motion comes first where it works; Last1 Panel's takes over in other games.")}
                 <strong class="risk">{t("Jeux en ligne : ajout au jeu parfois interdit, à vos risques.", "Online games: additions to the game are sometimes forbidden, at your own risk.")}</strong>

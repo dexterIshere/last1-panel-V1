@@ -71,8 +71,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Vulkan layer
         run: |
-          cmake -S framegen -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S framegen -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLAST1_FG_TESTS=ON
           ninja -C build
+          ctest --test-dir build --output-on-failure
           lib=build/layer/libVkLayer_last1_framegen.so
           exported=$(nm -D --defined-only "$lib" | awk '$2 ~ /^[TW]$/ {print $3}')
           [ "$exported" = vkNegotiateLoaderLayerInterfaceVersion ] || { echo "::error::exported symbols: $exported"; exit 1; }

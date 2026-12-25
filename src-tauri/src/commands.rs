@@ -473,15 +473,18 @@ pub struct FrameGenInfo {
     installed: bool,
     /// lsfg-vk (Lossless Scaling) installed, so ours doesn't apply.
     lsfg: bool,
+    /// Images a second the screen shows, when that's too few for it.
+    slow_screen: Option<u32>,
     last_games: Vec<last1_panel_core::games::framegen::LastGame>,
 }
 
-fn frame_gen_info() -> Option<FrameGenInfo> {
+fn frame_gen_info(panel: &Panel) -> Option<FrameGenInfo> {
     use last1_panel_core::games::framegen;
     let data = last1_panel_core::paths::data_home();
     framegen::tester(Path::new("/var/lib/gtl")).then(|| FrameGenInfo {
         installed: framegen::installed(&data),
         lsfg: framegen::lsfg_installed(&data),
+        slow_screen: framegen::slow_screens(&panel.outputs().unwrap_or_default()),
         last_games: framegen::last_games(&framegen::log_dir(&data)),
     })
 }
@@ -495,8 +498,9 @@ fn smooth_motion_possible() -> bool {
 }
 
 #[tauri::command]
-pub async fn games() -> Result<GamesInfo> {
-    blocking(|| {
+pub async fn games(panel: State<'_, Arc<Panel>>) -> Result<GamesInfo> {
+    let panel = panel.inner().clone();
+    blocking(move || {
         let root = steam::find_root(&last1_panel_core::paths::home_dir());
         let settings = Settings::load();
         Ok(GamesInfo {
@@ -507,7 +511,7 @@ pub async fn games() -> Result<GamesInfo> {
             launch_option: format!("{} %command%", steam::wrapper()),
             color_profiles: settings.color_profiles,
             color_layer: last1_panel_core::paths::color_layer_installed(),
-            frame_gen: frame_gen_info(),
+            frame_gen: frame_gen_info(&panel),
             smooth_motion: smooth_motion_possible(),
         })
     })

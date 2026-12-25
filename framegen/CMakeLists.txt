@@ -10,6 +10,7 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 
 option(AFMF_WERROR "Treat warnings as errors" ON)
 option(AFMF_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(LAST1_FG_TESTS "Build the pacing test (ctest, no GPU needed)" OFF)
 
 include(GNUInstallDirs)
 
@@ -174,6 +175,17 @@ configure_file(layer/last1-framegen.json.in "${CMAKE_BINARY_DIR}/layer/VkLayer_l
 install(TARGETS afmf-linux LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES "${CMAKE_BINARY_DIR}/layer/VkLayer_last1_framegen.json"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/vulkan/explicit_layer.d")
+
+if(LAST1_FG_TESTS)
+    enable_testing()
+    add_executable(cadence tests/cadence.c src/swapchain_cadence.c)
+    target_include_directories(cadence PRIVATE src)
+    target_link_libraries(cadence PRIVATE Vulkan::Headers Threads::Threads m)
+    target_compile_definitions(cadence PRIVATE _POSIX_C_SOURCE=200809L)
+    target_compile_options(cadence PRIVATE ${AFMF_WARNINGS})
+    target_link_options(cadence PRIVATE -Wl,--wrap=clock_gettime)
+    add_test(NAME cadence COMMAND cadence)
+endif()
 
 if(AFMF_SANITIZE)
     foreach(target afmf-linux)

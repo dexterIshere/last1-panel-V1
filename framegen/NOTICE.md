@@ -29,7 +29,9 @@ Went through a code review (security, robustness, NVIDIA) on 2026-11-04.
 - Dumping frames to disk (`AFMF_DUMP_DIR`) is gone.
 - Log to a file only through `LAST1_FG_LOG_FILE` (append, no symlink, 0600).
 - The game's present mode is kept (vsync isn't forced off anymore).
-- Under 40 real fps, no generation.
+- Under 40 real fps, no generation. When the added frames are what brings the
+  game there (vsync on a slow screen, GPU full), they stay away longer each time
+  instead of coming and going all game long.
 - Can't interpolate: real passthrough (no more repeated frame).
 - Swapchain refused with our extras: the game gets its own, no generation.
 - Layer error: generation stops, nothing goes back to the game (except device
@@ -41,6 +43,9 @@ Went through a code review (security, robustness, NVIDIA) on 2026-11-04.
   swapchain image acquired ahead and presented in turn. No room for the extra
   images, the swapchain stays at ×2.
 - Known screen refresh rate (`LAST1_FG_REFRESH_HZ`): never more frames than the
-  screen shows, the layer goes from ×2 to ×3 and back on its own.
+  screen shows, the layer goes from ×2 to ×3 and back on its own, and to nothing
+  added when the game fills the screen by itself.
+- `tests/cadence.c`: the pacing against a simulated game and screen, no GPU
+  needed (`-DLAST1_FG_TESTS=ON`, then `ctest`).
 - Packed 16-bit SAD turned off on NVIDIA.
 - Hardening compile flags.

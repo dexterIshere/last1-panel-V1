@@ -21,9 +21,9 @@ VkResult afmf_sc_record_frame(struct afmf_device *dev, struct afmf_swapchain *sc
 
 /* swapchain_cadence.c */
 uint64_t afmf_sc_update_cadence(struct afmf_device *dev, struct afmf_swapchain *sc);
-bool afmf_sc_governor_allows(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal);
+uint32_t afmf_sc_companions_for(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal,
+                                bool vsync);
 void afmf_sc_spare_refill(struct afmf_device *dev, struct afmf_swapchain *sc, uint64_t timeout);
-uint32_t afmf_sc_governor_companions(struct afmf_swapchain *sc);
 uint32_t afmf_sc_spare_take(struct afmf_device *dev, struct afmf_swapchain *sc, uint32_t *images,
                             uint32_t want);
 

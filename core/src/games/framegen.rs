@@ -8,6 +8,7 @@
 //! the game from starting.
 
 use super::profile::GameProfile;
+use crate::display::model::Output;
 use crate::paths;
 use serde::Serialize;
 use std::fs;
@@ -73,7 +74,14 @@ pub enum Off {
     SmoothMotion,
     /// lsfg-vk (Lossless Scaling) installed. Never two generators.
     Lsfg,
+    /// The game's screen has no room for more frames ([`SLOW_SCREEN_HZ`]).
+    SlowScreen,
 }
+
+/// Up to this refresh rate, frame gen can't bring anything. With vertical sync each added
+/// frame takes a refresh from the game's own, which ends up at half the screen's rate, and
+/// under 40 fps the layer stops (`min_fps` in framegen/src/config.c).
+pub const SLOW_SCREEN_HZ: u32 = 80;
 
 /// Smooth Motion on for this launch, from our vars (`env`) or the player's.
 pub fn smooth_motion(env: &[(String, String)], existing: impl Fn(&str) -> Option<String>) -> bool {
@@ -85,6 +93,7 @@ pub fn smooth_motion(env: &[(String, String)], existing: impl Fn(&str) -> Option
 /// Layer for this game: only for a tester who turned it on (this game or all),
 /// layer installed, no other generator (lsfg-vk, Smooth Motion). No setting
 /// means off (it froze on a tester's AMD PC back when it was on by default).
+/// Then its screen has a say: [`room_for_more`].
 pub fn decide(
     profile: &GameProfile,
     tester: bool,
@@ -107,9 +116,15 @@ pub fn decide(
     }
 }
 
+/// Can the game's screen show more than the game's own frames? (`None`: rate unknown, the
+/// layer finds out by itself if it slows the game down)
+pub fn room_for_more(refresh_hz: Option<u32>) -> Result<(), Off> {
+    if refresh_hz.is_some_and(|hz| hz <= SLOW_SCREEN_HZ) { Err(Off::SlowScreen) } else { Ok(()) }
+}
+
 /// Launch vars for the decision. Layer vars (`log`: run log) when it
-/// applies. Otherwise none, and if it's off by setting or another generator,
-/// its name gets pulled from the player's `VK_LOADER_LAYERS_ENABLE`.
+/// applies. Otherwise none, and if it's off by setting, another generator or the
+/// screen, its name gets pulled from the player's `VK_LOADER_LAYERS_ENABLE`.
 /// Not a tester: nothing changes.
 pub fn launch_environment(
     env: &mut Vec<(String, String)>,
@@ -131,7 +146,7 @@ pub fn launch_environment(
                 env.extend(environment(&existing, log, gamescope, refresh_hz));
             }
         }
-        Err(Off::Disabled | Off::SmoothMotion | Off::Lsfg) => {
+        Err(Off::Disabled | Off::SmoothMotion | Off::Lsfg | Off::SlowScreen) => {
             if let Some(list) = existing(LOADER_ENABLE)
                 && list.split(',').any(|layer| layer.trim() == paths::FRAMEGEN_LAYER_NAME)
             {
@@ -144,19 +159,37 @@ pub fn launch_environment(
     }
 }
 
-/// Refresh rate of the game's screen, for the layer: the primary one, else the
-/// slowest enabled screen (never more frames than the screen can show).
-/// `None`: unknown, layer stays at 2x.
-pub fn screen_refresh_hz(outputs: &[crate::display::model::Output]) -> Option<u32> {
-    let hz = |o: &crate::display::model::Output| {
-        o.current_mode.as_ref().map(|m| m.refresh_hz().round() as u32).filter(|hz| *hz > 0)
-    };
-    let on: Vec<_> = outputs.iter().filter(|o| o.enabled).collect();
-    let mut primary = on.iter().filter(|o| o.primary);
-    match (primary.next(), primary.next()) {
-        (Some(only), None) => hz(only),
-        _ => on.iter().map(|o| hz(o)).collect::<Option<Vec<u32>>>()?.into_iter().min(),
+fn refresh_hz(output: &Output) -> Option<u32> {
+    output.current_mode.as_ref().map(|m| m.refresh_hz().round() as u32).filter(|hz| *hz > 0)
+}
+
+/// The main screen (Plasma has one, Hyprland doesn't).
+fn main_screen<'a>(on: &[&'a Output]) -> Option<&'a Output> {
+    let mut main = on.iter().filter(|o| o.primary);
+    main.next().filter(|_| main.next().is_none()).copied()
+}
+
+/// Refresh rate of the screen the game opens on, for the layer: the main one, else the one
+/// `in_use` (its name, only asked with several), else the slowest (never more frames than
+/// the screen can show). `None`: unknown, layer stays at 2x.
+pub fn screen_refresh_hz(outputs: &[Output], in_use: impl FnOnce() -> Option<String>) -> Option<u32> {
+    let on: Vec<&Output> = outputs.iter().filter(|o| o.enabled).collect();
+    let named = |name: String| on.iter().find(|o| o.name == name).copied();
+    match main_screen(&on).or_else(|| if on.len() > 1 { in_use().and_then(named) } else { None }) {
+        Some(screen) => refresh_hz(screen),
+        None => on.iter().map(|o| refresh_hz(o)).collect::<Option<Vec<u32>>>()?.into_iter().min(),
     }
+}
+
+/// No screen for frame gen on this PC: the main one is too slow, or they all are. Its refresh
+/// rate, to tell the player why.
+pub fn slow_screens(outputs: &[Output]) -> Option<u32> {
+    let on: Vec<&Output> = outputs.iter().filter(|o| o.enabled).collect();
+    let hz = match main_screen(&on) {
+        Some(main) => refresh_hz(main),
+        None => on.iter().map(|o| refresh_hz(o)).collect::<Option<Vec<u32>>>()?.into_iter().max(),
+    };
+    hz.filter(|_| room_for_more(hz).is_err())
 }
 
 /// Vars that turn the layer on for this game, logging to `log_file`.
@@ -448,17 +481,29 @@ mod tests {
         assert_eq!(var(&env, "LAST1_FG_LOG_FILE").as_deref(), Some(log.to_str().unwrap()));
         assert_eq!(var(&env, "DXVK_HDR").as_deref(), Some("1"));
 
+        // no room on the screen: 42 fps instead of 60 (measured), so never there
+        for hz in [59, 60, 75, 80] {
+            assert_eq!(room_for_more(Some(hz)), Err(Off::SlowScreen));
+        }
+        for hz in [Some(90), Some(120), Some(144), None] {
+            assert_eq!(room_for_more(hz), Ok(()));
+        }
+
         // off: no layer vars at all
-        for decision in [Err(Off::Disabled), Err(Off::SmoothMotion), Err(Off::Lsfg), Err(Off::NotInstalled)] {
+        for decision in
+            [Err(Off::Disabled), Err(Off::SmoothMotion), Err(Off::Lsfg), Err(Off::SlowScreen), Err(Off::NotInstalled)]
+        {
             let mut env = vec![("DXVK_HDR".to_string(), "1".to_string())];
             launch_environment(&mut env, |_| None, decision, Some(log), false, None);
             assert_eq!(env, [("DXVK_HDR".to_string(), "1".to_string())], "{decision:?}");
         }
         // player's own VK_LOADER_LAYERS_ENABLE: keep their layers, drop ours when off
         let user = |n: &str| (n == LOADER_ENABLE).then(|| "VK_LAYER_foo,VK_LAYER_LAST1_framegen".to_string());
-        let mut env = Vec::new();
-        launch_environment(&mut env, user, Err(Off::Disabled), None, false, None);
-        assert_eq!(env, [(LOADER_ENABLE.to_string(), "VK_LAYER_foo".to_string())]);
+        for off in [Off::Disabled, Off::SlowScreen] {
+            let mut env = Vec::new();
+            launch_environment(&mut env, user, Err(off), None, false, None);
+            assert_eq!(env, [(LOADER_ENABLE.to_string(), "VK_LAYER_foo".to_string())]);
+        }
         let mut env = Vec::new();
         launch_environment(
             &mut env,
@@ -486,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn the_games_screen_is_the_main_one_or_the_slowest() {
+    fn the_games_screen_is_the_main_one_then_the_one_in_use() {
         use crate::display::model::{Mode, tests::output};
         let screen = |name: &str, hz: f64, primary: bool, enabled: bool| {
             let mut o = output(name, 0, 2560, 1440, 1.0);
@@ -495,18 +540,28 @@ mod tests {
             o.enabled = enabled;
             o
         };
-        assert_eq!(screen_refresh_hz(&[]), None);
-        assert_eq!(screen_refresh_hz(&[screen("DP-1", 179.96, false, true)]), Some(180));
+        let asked = || -> Option<String> { panic!("nothing to ask") };
+        assert_eq!(screen_refresh_hz(&[], asked), None);
+        assert_eq!(screen_refresh_hz(&[screen("DP-1", 179.96, false, true)], asked), Some(180));
         // primary screen, even if it's the fastest
         let two = [screen("eDP-1", 60.0, false, true), screen("DP-1", 240.0, true, true)];
-        assert_eq!(screen_refresh_hz(&two), Some(240));
-        // no primary (Hyprland): the slowest one, ignoring the disabled one
+        assert_eq!(screen_refresh_hz(&two, asked), Some(240));
+        assert_eq!(slow_screens(&two), None);
+        // no primary (Hyprland): the one in use, not the slow one next to it
         let none = [
-            screen("eDP-1", 60.0, false, false),
+            screen("eDP-1", 30.0, false, false),
             screen("DP-1", 165.0, false, true),
-            screen("DP-2", 144.0, false, true),
+            screen("DP-2", 60.0, false, true),
         ];
-        assert_eq!(screen_refresh_hz(&none), Some(144));
+        assert_eq!(screen_refresh_hz(&none, || Some("DP-1".into())), Some(165));
+        assert_eq!(screen_refresh_hz(&none, || Some("DP-2".into())), Some(60));
+        assert_eq!(slow_screens(&none), None, "it can still open on the fast one");
+        // no answer: the slowest, ignoring the disabled one
+        assert_eq!(screen_refresh_hz(&none, || None), Some(60));
+        // the window says why only when no game could have it
+        assert_eq!(slow_screens(&[screen("DP-1", 59.94, false, true), screen("DP-2", 75.0, false, true)]), Some(75));
+        assert_eq!(slow_screens(&[screen("DP-1", 60.0, true, true), screen("DP-2", 144.0, false, true)]), Some(60));
+        assert_eq!(slow_screens(&[]), None);
     }
 
     #[test]

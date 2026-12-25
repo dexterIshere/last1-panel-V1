@@ -362,13 +362,24 @@ fn run(command: &[String]) -> ExitCode {
         {
             fg_profile.frame_generation = Some(true);
         }
+        let mut refresh_hz = None;
         let decision = framegen::decide(
             &fg_profile,
             framegen::tester(std::path::Path::new("/var/lib/gtl")),
             framegen::installed(&data),
             framegen::lsfg_installed(&data) || smooth_motion::lsfg_env(|name| std::env::var(name).ok()),
             framegen::smooth_motion(&env, |name| std::env::var(name).ok()),
-        );
+        )
+        .and_then(|()| {
+            // no main screen (Hyprland): the game opens on the one in use
+            refresh_hz = framegen::screen_refresh_hz(&outputs, || {
+                use last1_panel_core::games::screen;
+                let desktop = last1_panel_core::system::desktop::Desktop::detect();
+                let exec = SystemExec { timeout: Duration::from_secs(2), ..SystemExec::default() };
+                Some(screen::find(&exec, desktop, std::path::Path::new("/proc"), &outputs)?.screen)
+            });
+            framegen::room_for_more(refresh_hz)
+        });
         let log = decision.ok().and_then(|()| {
             let game = std::env::var("SteamAppId").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| {
                 std::path::Path::new(program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -381,7 +392,7 @@ fn run(command: &[String]) -> ExitCode {
             decision,
             log.as_deref(),
             framegen::under_gamescope(command),
-            framegen::screen_refresh_hz(&outputs),
+            refresh_hz,
         );
         // the plan, read back from the game by the service, so the run report
         // can say if frame generation actually kicked in

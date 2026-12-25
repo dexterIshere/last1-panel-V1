@@ -360,6 +360,8 @@ export interface FrameGenInfo {
   installed: boolean;
   /** lsfg-vk (Lossless Scaling) installed, so ours doesn't apply. */
   lsfg: boolean;
+  /** Images a second the screen shows, when that's too few for it. */
+  slowScreen: number | null;
   /** Last session of each game. */
   lastGames: FrameGenGame[];
 }

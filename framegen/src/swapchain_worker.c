@@ -29,14 +29,15 @@ VkResult afmf_sc_frame_generate(struct afmf_device *dev, struct afmf_swapchain *
      * has for us; with none this frame simply gets no companion, the application never waits. */
     uint32_t count = 0;
     uint32_t js[AFMF_MAX_COMPANIONS] = {0};
+    VkPresentModeKHR mode = job->have_present_mode ? job->present_mode : sc->present_mode;
+    bool vsync = mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     pthread_mutex_lock(&sc->job_lock);
-    bool allowed = afmf_sc_governor_allows(sc, sc->last_delay_ms, job->ordinal);
-    uint32_t want = afmf_sc_governor_companions(sc);
+    uint32_t want = afmf_sc_companions_for(sc, sc->last_delay_ms, job->ordinal, vsync);
     bool have_history = sc->have_history;
     if (!have_history)
         sc->skipped_no_history++;
     pthread_mutex_unlock(&sc->job_lock);
-    if (have_history && allowed) {
+    if (have_history && want > 0) {
         count = afmf_sc_spare_take(dev, sc, js, want);
         if (count == 0) {
             pthread_mutex_lock(&sc->job_lock);
