@@ -149,7 +149,7 @@ impl ksni::Tray for Icon {
                         .unwrap_or_default(),
                     Active::Custom => t("réglage personnel", "custom setting"),
                 };
-                format!("{} : {colors}", screen.label)
+                format!("{}{}{colors}", screen.label, crate::i18n::colon())
             })
             .collect();
         ksni::ToolTip { title: "Last1 Panel".into(), description: lines.join("\n"), ..Default::default() }

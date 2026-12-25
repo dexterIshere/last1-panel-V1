@@ -219,7 +219,7 @@ fn error_text(data: &Value) -> String {
         }
         current = error.get("source").filter(|source| !source.is_null());
     }
-    parts.join(" : ")
+    parts.join(crate::i18n::colon())
 }
 
 fn parse_stats(data: &Value) -> Stats {
@@ -431,7 +431,7 @@ mod tests {
         )]);
         let error = lact.try_config("id", &json!({})).unwrap_err().to_string();
         assert!(
-            error.contains("Could not apply settings : There is an unconfirmed configuration change pending"),
+            error.contains("Could not apply settings : There is an unconfirmed configuration change pending"),
             "{error}"
         );
     }

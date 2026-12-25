@@ -27,3 +27,18 @@ pub fn is_english() -> bool {
 pub fn t(fr: &str, en: &str) -> String {
     if is_english() { en } else { fr }.to_string()
 }
+
+/// Between a name and its value.
+pub fn colon() -> &'static str {
+    if is_english() { ": " } else { " : " }
+}
+
+/// Between two items of a list that already have commas.
+pub fn semicolon() -> &'static str {
+    if is_english() { "; " } else { " ; " }
+}
+
+/// `12 GB`.
+pub fn gb(value: impl std::fmt::Display) -> String {
+    t(&format!("{value} Go"), &format!("{value} GB"))
+}

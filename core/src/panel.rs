@@ -10,7 +10,7 @@ use crate::display::model::{Output, OutputChange};
 use crate::display::{DisplayBackend, Features, ProfileState};
 use crate::error::{CoreError, CoreResult};
 use crate::exec::{Exec, SystemExec};
-use crate::i18n::t;
+use crate::i18n::{colon, semicolon, t};
 use crate::settings::{GamesSettings, OutputSettings, Settings};
 use crate::system::desktop::Desktop;
 use crate::system::gpu::{self, Gpu, SysPaths, Vendor};
@@ -362,8 +362,9 @@ impl Panel {
     pub fn set_vibrance(&self, output: &str, percent: f64) -> CoreResult<()> {
         let _busy = self.busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let gpus = self.gpus();
-        let gpu = gpu::gpu_for_connector(&gpus, output)
-            .ok_or_else(|| CoreError::message(format!("{output} : {}", t("écran introuvable", "screen not found"))))?;
+        let gpu = gpu::gpu_for_connector(&gpus, output).ok_or_else(|| {
+            CoreError::message(format!("{output}{}{}", colon(), t("écran introuvable", "screen not found")))
+        })?;
         let mut values = vibrance_values(&self.settings(), gpu);
         values.insert(output.to_string(), percent);
         vibrance::apply(self.exec.as_ref(), gpu, nvidia_index(&gpus, gpu), &values, &[output.to_string()])?;
@@ -591,7 +592,7 @@ impl Panel {
             let detail: Vec<String> = causes.iter().map(|(cause, n)| format!("{} {n}", cause.label())).collect();
             report.facts.push((
                 t("Shaders refaits (14 jours)", "Shaders rebuilt (14 days)"),
-                format!("{total} : {}", detail.join(", ")),
+                format!("{total}{}{}", colon(), detail.join(", ")),
             ));
         }
 
@@ -642,16 +643,17 @@ impl Panel {
                         None => String::new(),
                     };
                     Some(format!(
-                        "{} {}x{} à {} Hz{vrr}",
+                        "{} {}x{} {} {} Hz{vrr}",
                         output.name,
                         mode.width,
                         mode.height,
+                        t("à", "at"),
                         (f64::from(mode.refresh_mhz) / 1000.0).round()
                     ))
                 })
                 .collect();
             if !screens.is_empty() {
-                report.facts.push((t("Écrans", "Screens"), screens.join(" ; ")));
+                report.facts.push((t("Écrans", "Screens"), screens.join(semicolon())));
             }
         }
 
@@ -666,7 +668,7 @@ impl Panel {
                 .map(|l| l.chars().take(160).collect())
                 .collect();
             if !vars.is_empty() {
-                let mut value = vars.join(" ; ");
+                let mut value = vars.join(semicolon());
                 if value.chars().count() > 480 {
                     value = value.chars().take(479).collect::<String>() + "…";
                 }
@@ -722,7 +724,7 @@ impl Panel {
         let state = self.color_state(output)?;
         if !state.adjust.approx_eq(color) {
             if let Some(reason) = state.color_unavailable {
-                return Err(CoreError::message(format!("{output} : {reason}")));
+                return Err(CoreError::message(format!("{output}{}{reason}", colon())));
             }
             self.set_color(output, color)?;
         }
@@ -769,7 +771,7 @@ impl Panel {
                 let Ok(current) = display.profile(name) else { continue };
                 let ok = current.icc.as_deref().is_some_and(|p| self.is_ours(p) && Path::new(p).exists());
                 if !ok && let Err(error) = self.set_color(name, &saved.color) {
-                    problems.push(format!("{name} : {error}"));
+                    problems.push(format!("{name}{}{error}", colon()));
                 }
             }
         }

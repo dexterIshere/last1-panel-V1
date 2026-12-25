@@ -2,6 +2,7 @@
 //! localconfig.vdf). Read into an ordered tree and written back the way Steam
 //! writes it, so the file only differs by what we changed.
 
+use crate::i18n::t;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,16 +81,20 @@ impl Block {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VdfError {
-    #[error("VDF : guillemet non fermé")]
+    #[error("{}", t("VDF : guillemet non fermé", "VDF: unclosed quote"))]
     UnclosedQuote,
-    #[error("VDF : bloc sans clé")]
+    #[error("{}", t("VDF : bloc sans clé", "VDF: block without a key"))]
     BlockWithoutKey,
-    #[error("VDF : accolade fermante en trop")]
+    #[error("{}", t("VDF : accolade fermante en trop", "VDF: one closing brace too many"))]
     UnexpectedClose,
-    #[error("VDF : accolade non fermée")]
+    #[error("{}", t("VDF : accolade non fermée", "VDF: unclosed brace"))]
     UnclosedBlock,
-    #[error("VDF : clé « {0} » sans valeur")]
+    #[error("{}", key_alone(.0))]
     KeyWithoutValue(String),
+}
+
+fn key_alone(key: &str) -> String {
+    t(&format!("VDF : clé « {key} » sans valeur"), &format!("VDF: key “{key}” without a value"))
 }
 
 enum Token {

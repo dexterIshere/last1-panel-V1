@@ -6,7 +6,7 @@
 
 use crate::exec::Exec;
 use crate::games::profile::LowLatency;
-use crate::i18n::t;
+use crate::i18n::{colon, gb, semicolon, t};
 use crate::settings::Settings;
 use crate::system::desktop::Desktop;
 use crate::system::game_context::GameContext;
@@ -509,7 +509,10 @@ pub fn run(src: &Sources) -> Report {
         ));
     }
     if let Some(mb) = src.last_launch.as_ref().and_then(|last| last.shader_cache_mb) {
-        facts.push((t("Cache des shaders du dernier jeu", "Last game's shader cache"), format!("{mb} Mo")));
+        facts.push((
+            t("Cache des shaders du dernier jeu", "Last game's shader cache"),
+            t(&format!("{mb} Mo"), &format!("{mb} MB")),
+        ));
     }
 
     // Power mode: `performance` all the time (desktop installed by go-to-linux) or just while
@@ -1057,7 +1060,7 @@ pub fn run(src: &Sources) -> Report {
         if several {
             let name = gpu.name.clone().unwrap_or_else(|| gpu.card.clone());
             for check in &mut checks[first..] {
-                check.title = format!("{name} : {}", check.title);
+                check.title = format!("{name}{}{}", colon(), check.title);
             }
         }
     }
@@ -1334,7 +1337,7 @@ pub fn run(src: &Sources) -> Report {
             meminfo.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
         };
         if let Some(total) = kib("MemTotal:") {
-            facts.push((t("Mémoire", "Memory"), format!("{} Go", (total + 524_288) / 1_048_576)));
+            facts.push((t("Mémoire", "Memory"), gb((total + 524_288) / 1_048_576)));
         }
     }
 
@@ -1354,8 +1357,7 @@ pub fn run(src: &Sources) -> Report {
         let priority = fields.get(4).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         let name = fields.first().copied().unwrap_or_default();
         let gib = |kib: u64| (kib + 524_288) / 1_048_576;
-        let in_use = if used >= 524_288 { format!(", {} Go", gib(used)) } else { String::new() };
-        let in_use_en = in_use.replace("Go", "GB");
+        let in_use = if used >= 524_288 { format!(", {}", gb(gib(used))) } else { String::new() };
         if name.starts_with("/dev/zram") {
             zram_on = true;
             zram_kib += used;
@@ -1363,14 +1365,14 @@ pub fn run(src: &Sources) -> Report {
             zram_priority = zram_priority.min(priority);
             swaps.push(t(
                 &format!("zram {} Go (priorité {priority}{in_use})", gib(size)),
-                &format!("zram {} GB (priority {priority}{in_use_en})", gib(size)),
+                &format!("zram {} GB (priority {priority}{in_use})", gib(size)),
             ));
         } else {
             disk_kib += used;
             disk_priority = disk_priority.max(priority);
             swaps.push(t(
                 &format!("{name} {} Go (disque, priorité {priority}{in_use})", gib(size)),
-                &format!("{name} {} GB (disk, priority {priority}{in_use_en})", gib(size)),
+                &format!("{name} {} GB (disk, priority {priority}{in_use})", gib(size)),
             ));
         }
     }
@@ -1387,14 +1389,15 @@ pub fn run(src: &Sources) -> Report {
 
     if !swaps.is_empty() {
         let swappiness = read(&src.proc_dir.join("sys/vm/swappiness")).unwrap_or_else(|| "?".into());
-        facts.push((t("Échange", "Swap"), format!("{} ; vm.swappiness {swappiness}", swaps.join(" ; "))));
+        swaps.push(format!("vm.swappiness {swappiness}"));
+        facts.push((t("Échange", "Swap"), swaps.join(semicolon())));
     }
     let mem_total = read(&src.proc_dir.join("meminfo")).and_then(|m| {
         m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
     });
     let gib = |kib: u64| (kib + 524_288) / 1_048_576;
     if zram_kib >= 1_048_576 {
-        facts.push((t("Mémoire compressée (zram)", "Compressed memory (zram)"), format!("{} Go", gib(zram_kib))));
+        facts.push((t("Mémoire compressée (zram)", "Compressed memory (zram)"), gb(gib(zram_kib))));
     }
 
     // with zram on, disk only gets used once it's full (or keeps what was there before),
@@ -1861,7 +1864,7 @@ pub fn run(src: &Sources) -> Report {
 fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) -> String {
     let mut text = t("Last1 Panel — diagnostic des performances\n\n", "Last1 Panel — performance diagnostic\n\n");
     for (name, value) in facts {
-        text.push_str(&format!("{name} : {value}\n"));
+        text.push_str(&format!("{name}{}{value}\n", colon()));
     }
     text.push('\n');
     for check in checks {
@@ -1888,22 +1891,15 @@ fn text(facts: &[(String, String)], checks: &[Check], sessions: &[GameSession]) 
             };
             // frame gen on top of the measurement: average unknown
             let average = if s.generated_frames { "?".to_string() } else { s.fps_average.to_string() };
-            text.push_str(&format!(
-                "{} — {}, {} min : {} i/s (1 % : {}), {} {} %, {} {} % à {} MHz → {limit}\n",
-                s.program,
-                s.started,
-                s.minutes,
-                average,
-                s.fps_one_percent_low,
-                t("processeur", "CPU"),
-                s.cpu_load,
-                t("carte", "GPU"),
-                s.gpu_load,
-                s.gpu_clock
+            let GameSession { program, started, minutes, fps_one_percent_low: low, .. } = s;
+            let (cpu, gpu, clock) = (s.cpu_load, s.gpu_load, s.gpu_clock);
+            text.push_str(&t(
+                &format!("{program} — {started}, {minutes} min : {average} i/s (1 % : {low}), processeur {cpu} %, carte {gpu} % à {clock} MHz → {limit}\n"),
+                &format!("{program} — {started}, {minutes} min: {average} FPS (1 %: {low}), CPU {cpu} %, GPU {gpu} % at {clock} MHz → {limit}\n"),
             ));
             let details = session_details(s);
             if !details.is_empty() {
-                text.push_str(&format!("    {}\n", details.join(" ; ")));
+                text.push_str(&format!("    {}\n", details.join(semicolon())));
             }
         }
     }
@@ -2344,7 +2340,7 @@ mod tests {
         // versions first so you see right away if the PC is up to date
         assert!(
             report.text.starts_with(
-                "Last1 Panel — diagnostic des performances\n\nLast1 Panel : 0.1.0.r56\ngo-to-linux : 2026.10.19-cf9724f\n"
+                "Last1 Panel — diagnostic des performances\n\nLast1 Panel : 0.1.0.r56\ngo-to-linux : 2026.10.19-cf9724f\n"
             ),
             "{}",
             report.text
@@ -2427,7 +2423,7 @@ mod tests {
         assert!(report.checks.iter().all(|c| c.level == Level::Ok), "{:#?}", report.checks);
         assert!(report.checks.iter().any(|c| c.id == "rebar" && c.detail.contains("16384")));
         assert!(report.text.contains("Cyberpunk 2077, il y a 3 h"), "{}", report.text);
-        assert!(report.text.contains("Cache des shaders du dernier jeu : 1840 Mo"), "{}", report.text);
+        assert!(report.text.contains("Cache des shaders du dernier jeu : 1840 Mo"), "{}", report.text);
 
         // launched by Last1 Panel 5 min ago with no MangoHud log: say so
         sources.last_launch = Some(LastLaunch {
@@ -2599,7 +2595,7 @@ mod tests {
         let swap = small.checks.iter().find(|c| c.id == "swap").unwrap();
         assert_eq!((swap.level, swap.fix), (Level::Warning, Some(Fix::Zram)));
         assert!(small.facts.iter().any(|(name, value)| name == "Échange"
-            && value.starts_with("zram 2 Go (priorité 100, 2 Go) ; /swapfile 16 Go (disque, priorité -2, 7 Go)")));
+            && value.starts_with("zram 2 Go (priorité 100, 2 Go) ; /swapfile 16 Go (disque, priorité -2, 7 Go)")));
 
         // 15 GB RAM, 15 GB zram full, 2 GB went to disk: twice the RAM
         write(pc.proc_dir.join("meminfo"), "MemTotal: 15700000 kB\n");
@@ -2735,19 +2731,19 @@ mod tests {
             timeline: Vec::new(),
             ..GameSession::default()
         };
-        let line = session_details(&session).join(" ; ");
+        let line = session_details(&session).join(" ; ");
         assert_eq!(
             line,
-            "dessinée par GeForce RTX 3070 Laptop GPU ; carte 79.4 W (au plus 80.1 W) ; carte jusqu'à 86 °C ; \
-             processeur jusqu'à 97 °C, 3100 MHz en moyenne ; processeur 35.2 W ; mode du PC balanced ; \
-             processeur en balance_performance ; limite de la carte 80 W sur 125 W possibles ; \
-             carte freinée : limite de puissance ; processeur limité à 35 W, 90 W en pointe ; \
-             processeur bridé par la chaleur ; Razer mode 4/4, processeur 3, carte 2 ; \
-             processeur pris par PioneerGame.exe 520 %, fossilize_repla 300 % ; Steam compilait des shaders ; échange jusqu'à 9.5 Go en mémoire compressée, 0 Go sur le disque ; \
-             mémoire prise par PioneerGame.exe 9.8 Go ; \
-             rangé en mémoire compressée : discord 1.2 Go ; \
-             à 12.5 souris Logitech USB Receiver (récepteur USB 046d:c547) débranché(e) ; \
-             Dynamic Boost (nvidia-powerd) arrêté ; \
+            "dessinée par GeForce RTX 3070 Laptop GPU ; carte 79.4 W (au plus 80.1 W) ; carte jusqu'à 86 °C ; \
+             processeur jusqu'à 97 °C, 3100 MHz en moyenne ; processeur 35.2 W ; mode du PC balanced ; \
+             processeur en balance_performance ; limite de la carte 80 W sur 125 W possibles ; \
+             carte freinée : limite de puissance ; processeur limité à 35 W, 90 W en pointe ; \
+             processeur bridé par la chaleur ; Razer mode 4/4, processeur 3, carte 2 ; \
+             processeur pris par PioneerGame.exe 520 %, fossilize_repla 300 % ; Steam compilait des shaders ; échange jusqu'à 9.5 Go en mémoire compressée, 0 Go sur le disque ; \
+             mémoire prise par PioneerGame.exe 9.8 Go ; \
+             rangé en mémoire compressée : discord 1.2 Go ; \
+             à 12.5 souris Logitech USB Receiver (récepteur USB 046d:c547) débranché(e) ; \
+             Dynamic Boost (nvidia-powerd) arrêté ; \
              image affichée par une autre puce (portable hybride)"
         );
 

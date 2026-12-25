@@ -1061,6 +1061,7 @@ fn watch_game() {
     let sys = std::path::Path::new("/sys");
     let exec = SystemExec { timeout: Duration::from_secs(10), ..SystemExec::default() };
     let mut power = game_power();
+    let gb = |bytes: u64| i18n::gb(format!("{:.1}", bytes as f64 / 1e9));
     use last1_panel_core::system::input_devices;
     let proc_dir = std::path::Path::new("/proc");
     let mut devices = input_devices::detect(proc_dir);
@@ -1200,16 +1201,16 @@ fn watch_game() {
             let mut users: Vec<(&String, &u64)> = memory_peak.iter().collect();
             users.sort_by(|a, b| b.1.cmp(a.1));
             context.memory_users =
-                users.iter().take(6).map(|(name, bytes)| format!("{name} {:.1} Go", **bytes as f64 / 1e9)).collect();
+                users.iter().take(6).map(|(name, bytes)| format!("{name} {}", gb(**bytes))).collect();
             context.zram_used_max = Some(context.zram_used_max.unwrap_or(0.0).max(zram));
             context.swap_disk_max = Some(context.swap_disk_max.unwrap_or(0.0).max(disk));
             context.background_compressed =
-                power.squeezed.iter().map(|(app, bytes)| format!("{app} {:.1} Go", *bytes as f64 / 1e9)).collect();
+                power.squeezed.iter().map(|(app, bytes)| format!("{app} {}", gb(*bytes))).collect();
             if let Some(laptop) = power.laptop.as_ref().filter(|_| !game_context::on_battery(sys)) {
                 context.razer = Some(match (&power.razer_error, razer::state(laptop)) {
-                    (Some(e), _) => format!("refusé : {e}"),
+                    (Some(e), _) => t(&format!("refusé : {e}"), &format!("refused: {e}")),
                     (None, Ok(state)) => state,
-                    (None, Err(e)) => format!("illisible : {e}"),
+                    (None, Err(e)) => t(&format!("illisible : {e}"), &format!("unreadable: {e}")),
                 });
             }
             game_context::save(&log, &context);

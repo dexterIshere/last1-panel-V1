@@ -207,7 +207,7 @@
       <div class="tile panel">
         <span class="label">{t("Ventilateurs", "Fans")}</span>
         <strong class="tile__value">{stats.fanPercent !== null ? `${num(stats.fanPercent)} %` : "—"}</strong>
-        <span class="tile__detail mono">{stats.fanRpm !== null ? `${num(stats.fanRpm)} tr/min` : ""}{stats.fanAuto ? ` · ${t("auto", "auto")}` : ""}</span>
+        <span class="tile__detail mono">{stats.fanRpm !== null ? `${num(stats.fanRpm)} ${t("tr/min", "rpm")}` : ""}{stats.fanAuto ? ` · ${t("auto", "auto")}` : ""}</span>
       </div>
       <div class="tile panel">
         <span class="label">{t("Puissance", "Power")}</span>
@@ -222,7 +222,7 @@
       <div class="tile panel">
         <span class="label">{t("Charge", "Load")}</span>
         <strong class="tile__value">{stats.busyPercent !== null ? `${num(stats.busyPercent)} %` : "—"}</strong>
-        <span class="tile__detail mono">{stats.vramUsed !== null && stats.vramTotal ? `${gib(stats.vramUsed)} / ${gib(stats.vramTotal)} Go` : ""}</span>
+        <span class="tile__detail mono">{stats.vramUsed !== null && stats.vramTotal ? `${gib(stats.vramUsed)} / ${gib(stats.vramTotal)} ${t("Go", "GB")}` : ""}</span>
       </div>
     </div>
   {/if}

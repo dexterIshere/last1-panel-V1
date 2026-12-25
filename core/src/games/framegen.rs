@@ -9,6 +9,7 @@
 
 use super::profile::GameProfile;
 use crate::display::model::Output;
+use crate::i18n::{semicolon, t};
 use crate::paths;
 use serde::Serialize;
 use std::fs;
@@ -355,8 +356,10 @@ pub fn summary(dir: &Path) -> Option<String> {
     let mut parts = vec![game];
     match destroyed.last() {
         Some(last) => parts.push(last.clone()),
-        None if text.trim().is_empty() => parts.push("couche pas chargée (journal vide)".into()),
-        None => parts.push("partie en cours ou arrêtée net".into()),
+        None if text.trim().is_empty() => {
+            parts.push(t("couche pas chargée (journal vide)", "layer not loaded (empty log)"))
+        }
+        None => parts.push(t("partie en cours ou arrêtée net", "game still running or cut short")),
     }
     if let Some(off) = off {
         parts.push(off);
@@ -398,11 +401,11 @@ pub fn player_tools(config_home: &Path) -> Vec<(String, String)> {
             if lines.is_empty() {
                 return None;
             }
-            let mut value = lines.join(" ; ");
+            let mut value = lines.join(semicolon());
             if value.chars().count() > 400 {
                 value = value.chars().take(399).collect::<String>() + "…";
             }
-            Some((format!("Réglages du joueur : {name}"), value))
+            Some((t(&format!("Réglages du joueur : {name}"), &format!("Player's settings: {name}")), value))
         })
         .collect()
 }
@@ -623,15 +626,15 @@ mod tests {
         .unwrap();
         let tools = player_tools(dir.path());
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].0, "Réglages du joueur : lsfg-vk");
+        assert_eq!(tools[0].0, "Réglages du joueur : lsfg-vk");
         assert_eq!(
             tools[0].1,
-            "version = 2 ; [[profile]] ; active_in = \"PioneerGame.exe\" ; multiplier = 2 ; flow_scale = 0.8"
+            "version = 2 ; [[profile]] ; active_in = \"PioneerGame.exe\" ; multiplier = 2 ; flow_scale = 0.8"
         );
         // MangoHud: fps cap goes first so the cut keeps it
         fs::create_dir_all(dir.path().join("MangoHud")).unwrap();
         fs::write(dir.path().join("MangoHud/MangoHud.conf"), "legacy_layout=0\nfont_size=24\nfps_limit=185\n").unwrap();
         let tools = player_tools(dir.path());
-        assert_eq!(tools[1].1, "fps_limit=185 ; legacy_layout=0 ; font_size=24");
+        assert_eq!(tools[1].1, "fps_limit=185 ; legacy_layout=0 ; font_size=24");
     }
 }

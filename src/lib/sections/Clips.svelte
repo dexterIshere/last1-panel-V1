@@ -60,7 +60,9 @@
   }
 
   const size = (bytes: number) =>
-    bytes >= 1e9 ? `${num(bytes / 1e9, 1)} Go` : `${num(Math.max(1, Math.round(bytes / 1e6)))} Mo`;
+    bytes >= 1e9
+      ? `${num(bytes / 1e9, 1)} ${t("Go", "GB")}`
+      : `${num(Math.max(1, Math.round(bytes / 1e6)))} ${t("Mo", "MB")}`;
   const date = (seconds: number) =>
     new Date(seconds * 1000).toLocaleString(i18n.lang === "fr" ? "fr-FR" : "en-US", { dateStyle: "medium", timeStyle: "short" });
 

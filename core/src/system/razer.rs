@@ -8,6 +8,7 @@
 //! /dev/hidraw* is root only: the diagnostic button (Fix::RazerCooling) adds a `uaccess`
 //! udev rule for just these devices.
 
+use crate::i18n::t;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -138,7 +139,11 @@ fn send(laptop: &Laptop, class: u8, command: u8, args: &[u8]) -> io::Result<[u8;
             return Ok(out);
         }
     }
-    Err(io::Error::other(format!("le contrôleur Razer a répondu {:#04x}", response[1])))
+    let answer = response[1];
+    Err(io::Error::other(t(
+        &format!("le contrôleur Razer a répondu {answer:#04x}"),
+        &format!("the Razer controller answered {answer:#04x}"),
+    )))
 }
 
 /// Current mode (Balanced 0, Gaming 1, Creator 2, Custom 4).
@@ -170,7 +175,7 @@ pub fn boost(laptop: &Laptop) -> io::Result<()> {
 }
 
 /// What the EC reports, for the match report:
-/// `mode 4/4, processeur 3, carte 2, ventilateurs 4300/4300 tr/min` (zones 1 and 2).
+/// `mode 4/4, CPU 3, card 2, fans 4300/4300 rpm` (zones 1 and 2).
 pub fn state(laptop: &Laptop) -> io::Result<String> {
     let mode = |zone| send(laptop, 0x0d, 0x82, &[0x00, zone, 0x00, 0x00]).map(|a| a[2]);
     let boost = |part| send(laptop, 0x0d, 0x87, &[0x00, part, 0x00]).map(|a| a[2]);
@@ -179,10 +184,11 @@ pub fn state(laptop: &Laptop) -> io::Result<String> {
     let (m1, m2) = (mode(0x01)?, mode(0x02)?);
     let mut text = format!("mode {m1}/{m2}");
     if m1 == CUSTOM {
-        text.push_str(&format!(", processeur {}, carte {}", boost(0x01)?, boost(0x02)?));
+        let (cpu, gpu) = (boost(0x01)?, boost(0x02)?);
+        text.push_str(&t(&format!(", processeur {cpu}, carte {gpu}"), &format!(", CPU {cpu}, card {gpu}")));
     }
     if let (Ok(f1), Ok(f2)) = (fan(0x01), fan(0x02)) {
-        text.push_str(&format!(", ventilateurs {f1}/{f2} tr/min"));
+        text.push_str(&t(&format!(", ventilateurs {f1}/{f2} tr/min"), &format!(", fans {f1}/{f2} rpm")));
     }
     Ok(text)
 }

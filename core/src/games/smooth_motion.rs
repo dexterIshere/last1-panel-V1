@@ -18,6 +18,7 @@
 //! (system/game_context.rs). If it didn't load, it's set aside for that game
 //! until the driver changes.
 
+use crate::i18n::{colon, t};
 use crate::system::game_context::GameContext;
 use crate::system::gpu::{Gpu, Vendor};
 use std::fs;
@@ -313,16 +314,16 @@ pub fn lsfg_settings(existing: impl Fn(&str) -> Option<String>) -> Option<String
         parts.push(format!("×{m}"));
     }
     if let Some(flow) = get(["LSFGVK_FLOW_SCALE", "LSFG_FLOW_SCALE"]).filter(safe) {
-        parts.push(format!("précision {flow}"));
+        parts.push(t(&format!("précision {flow}"), &format!("precision {flow}")));
     }
     if get(["LSFGVK_PERFORMANCE_MODE", "LSFG_PERFORMANCE_MODE"]).is_some_and(|v| v != "0") {
-        parts.push("mode performance".into());
+        parts.push(t("mode performance", "performance mode"));
     }
     if let Some(pacing) = get(["LSFGVK_PACING_MODE", "LSFG_PACING_MODE"]).filter(safe) {
-        parts.push(format!("cadence {pacing}"));
+        parts.push(t(&format!("cadence {pacing}"), &format!("pacing {pacing}")));
     }
     if parts.is_empty() {
-        parts.push("réglages par défaut".into());
+        parts.push(t("réglages par défaut", "default settings"));
     }
     Some(parts.join(", "))
 }
@@ -480,11 +481,11 @@ pub fn summary(context: &GameContext) -> Option<(String, String)> {
     if plan.is_some_and(|p| p.starts_with("smooth-motion@")) {
         return Some(match loaded {
             Some(_) if has(SMOOTH_MOTION) => (
-                "Smooth Motion actif : couche du pilote chargée dans le jeu (MangoHud ne compte pas ses images)".into(),
+                "Smooth Motion actif : couche du pilote chargée dans le jeu (MangoHud ne compte pas ses images)".into(),
                 "Smooth Motion active: driver layer loaded in the game (MangoHud does not count its frames)".into(),
             ),
             Some(_) => (
-                "Smooth Motion n'a pas agi : couche du pilote pas chargée par le jeu, laissé de côté pour ce jeu"
+                "Smooth Motion n'a pas agi : couche du pilote pas chargée par le jeu, laissé de côté pour ce jeu"
                     .into(),
                 "Smooth Motion did not act: driver layer not loaded by the game, set aside for this game".into(),
             ),
@@ -507,7 +508,7 @@ pub fn summary(context: &GameContext) -> Option<(String, String)> {
             ),
             _ => ("carte non NVIDIA", "not an NVIDIA card"),
         };
-        return Some((format!("Smooth Motion laissé de côté : {fr}"), format!("Smooth Motion set aside: {en}")));
+        return Some((format!("Smooth Motion laissé de côté : {fr}"), format!("Smooth Motion set aside: {en}")));
     }
     if has("Last1") {
         return Some((
@@ -518,7 +519,7 @@ pub fn summary(context: &GameContext) -> Option<(String, String)> {
     // lossless scaling set up by the player: log its settings to compare with
     // ours. Loaded, or asked for through env vars (library not readable)
     if has("lsfg-vk") || context.lsfg_settings.is_some() {
-        let settings = context.lsfg_settings.as_deref().map(|s| format!(" : {s}")).unwrap_or_default();
+        let settings = context.lsfg_settings.as_deref().map(|s| format!("{}{s}", colon())).unwrap_or_default();
         let state = if has("lsfg-vk") {
             ("chargé dans le jeu", "loaded in the game")
         } else {
@@ -560,7 +561,7 @@ mod tests {
         let context = GameContext { lsfg_settings: lsfg_settings(var), ..Default::default() };
         assert_eq!(
             summary(&context).unwrap().0,
-            "Lossless Scaling (lsfg-vk) demandé par le joueur : ×3, précision 0.75, mode performance, cadence vsync"
+            "Lossless Scaling (lsfg-vk) demandé par le joueur : ×3, précision 0.75, mode performance, cadence vsync"
         );
     }
     use crate::system::game_context;
@@ -746,6 +747,6 @@ mod tests {
     fn set_aside_reason_in_the_report() {
         let context =
             GameContext { frame_generation_planned: Some("smooth-motion-off:32-bit".into()), ..Default::default() };
-        assert_eq!(summary(&context).unwrap().0, "Smooth Motion laissé de côté : jeu 32 bits");
+        assert_eq!(summary(&context).unwrap().0, "Smooth Motion laissé de côté : jeu 32 bits");
     }
 }

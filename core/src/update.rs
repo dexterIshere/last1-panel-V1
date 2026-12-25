@@ -14,6 +14,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::exec::{Exec, SystemExec};
+use crate::i18n::{colon, t};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -101,11 +102,8 @@ struct Response {
     manifest: String,
 }
 
-fn refused(detail: &str) -> CoreError {
-    CoreError::message(format!(
-        "{} {detail}",
-        crate::i18n::t("Liste de last1.fun refusée :", "last1.fun list refused:")
-    ))
+fn refused(fr: &str, en: &str) -> CoreError {
+    CoreError::message(t(&format!("Liste de last1.fun refusée : {fr}"), &format!("last1.fun list refused: {en}")))
 }
 
 /// Does the built-in updater apply to this install?
@@ -157,7 +155,7 @@ pub fn update_by_go_to_linux(exec: &dyn Exec) -> CoreResult<()> {
     let output = exec.run("pkexec", &[GTL_UPDATE.into(), "--last1-panel".into()])?;
 
     if output.status == 126 || output.status == 127 {
-        return Err(CoreError::message(crate::i18n::t(
+        return Err(CoreError::message(t(
             "Mise à jour refusée : rien n'a changé.",
             "Update refused: nothing changed.",
         )));
@@ -165,7 +163,7 @@ pub fn update_by_go_to_linux(exec: &dyn Exec) -> CoreResult<()> {
 
     let answer = output.stdout.lines().last().unwrap_or_default().trim();
     if !output.success() || answer == "unpublished" || answer == "absent" {
-        return Err(CoreError::message(crate::i18n::t(
+        return Err(CoreError::message(t(
             "go-to-linux n'a pas pu mettre Last1 Panel à jour (Internet ?). Le détail est dans /var/log/gtl-update.log.",
             "go-to-linux could not update Last1 Panel (Internet?). Details are in /var/log/gtl-update.log.",
         )));
@@ -192,7 +190,7 @@ pub fn install(release: &Release) -> CoreResult<()> {
     command.arg("--integrate").stdin(Stdio::null());
     crate::exec::without_appimage_env(&mut command);
     if !command.env("APPIMAGE_EXTRACT_AND_RUN", "1").status()?.success() {
-        return Err(CoreError::message(crate::i18n::t(
+        return Err(CoreError::message(t(
             "la nouvelle version ne s'est pas installée",
             "the new version did not install",
         )));
@@ -203,44 +201,47 @@ pub fn install(release: &Release) -> CoreResult<()> {
 /// Payload of a "payload.signature" token (base64url) signed by `key`
 /// (32 bytes, base64).
 pub fn verify(token: &str, key: &str) -> CoreResult<Vec<u8>> {
-    let (payload, signature) = token.split_once('.').ok_or_else(|| refused("format"))?;
-    let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| refused("format"))?;
-    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| refused("format"))?;
-    let signature = Signature::from_slice(&signature).map_err(|_| refused("signature"))?;
+    let (payload, signature) = token.split_once('.').ok_or_else(|| refused("format", "format"))?;
+    let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| refused("format", "format"))?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| refused("format", "format"))?;
+    let signature = Signature::from_slice(&signature).map_err(|_| refused("signature", "signature"))?;
     let key: [u8; 32] =
-        STANDARD.decode(key).ok().and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| refused("clé"))?;
-    let key = VerifyingKey::from_bytes(&key).map_err(|_| refused("clé"))?;
-    key.verify_strict(&payload, &signature).map_err(|_| refused("signature"))?;
+        STANDARD.decode(key).ok().and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| refused("clé", "key"))?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| refused("clé", "key"))?;
+    key.verify_strict(&payload, &signature).map_err(|_| refused("signature", "signature"))?;
     Ok(payload)
 }
 
 /// Release version + its AppImage, from a verified payload. The AppImage must
 /// also be in the publisher's statement signed with `release_key`.
 pub fn parse_release(payload: &[u8], now: i64, release_key: &str) -> CoreResult<Release> {
-    let manifest: Manifest = serde_json::from_slice(payload).map_err(|_| refused("contenu"))?;
+    let manifest: Manifest = serde_json::from_slice(payload).map_err(|_| refused("contenu", "content"))?;
     if manifest.typ != "manifest" || manifest.prd != PRODUCT {
-        return Err(refused("pas celle de Last1 Panel"));
+        return Err(refused("pas celle de Last1 Panel", "not Last1 Panel's"));
     }
 
     if manifest.exp <= now {
-        return Err(refused(&crate::i18n::t("expirée (heure du PC ?)", "expired (PC clock?)")));
+        return Err(refused("expirée (heure du PC ?)", "expired (PC clock?)"));
     }
 
     let appimage = manifest
         .downloads
         .into_iter()
         .find(|d| d.name.ends_with(".AppImage") && !d.name.contains('/') && d.sha256.len() == 64)
-        .ok_or_else(|| refused("AppImage absente"))?;
-    let token = manifest.release.as_deref().ok_or_else(|| refused("signature de l'éditeur absente"))?;
-    let statement: ReleaseStatement =
-        serde_json::from_slice(&verify(token, release_key)?).map_err(|_| refused("signature de l'éditeur"))?;
+        .ok_or_else(|| refused("AppImage absente", "no AppImage"))?;
+    let token = manifest
+        .release
+        .as_deref()
+        .ok_or_else(|| refused("signature de l'éditeur absente", "publisher's signature missing"))?;
+    let statement: ReleaseStatement = serde_json::from_slice(&verify(token, release_key)?)
+        .map_err(|_| refused("signature de l'éditeur", "publisher's signature"))?;
     let signed = statement.typ == "release"
         && statement.v == 1
         && statement.prd == PRODUCT
         && statement.rel == manifest.rel
         && statement.files.iter().any(|f| f.name == appimage.name && f.sha256 == appimage.sha256);
     if !signed {
-        return Err(refused("signature de l'éditeur"));
+        return Err(refused("signature de l'éditeur", "publisher's signature"));
     }
     Ok(Release { version: manifest.rel, appimage, critical_since: manifest.critical_since })
 }
@@ -301,7 +302,7 @@ pub fn check(exec: &dyn Exec, now: i64) -> CoreResult<Option<Release>> {
             .map(String::from),
     )?;
 
-    let response: Response = serde_json::from_str(&output.stdout).map_err(|_| refused("réponse"))?;
+    let response: Response = serde_json::from_str(&output.stdout).map_err(|_| refused("réponse", "answer"))?;
     let release = parse_release(&verify(&response.manifest, PUBLIC_KEY)?, now, RELEASE_KEY)?;
     Ok(newer(&release.version, current).then_some(release))
 }
@@ -399,13 +400,13 @@ pub fn wait_for_release(exec: &dyn Exec, seen: &str) -> CoreResult<Option<String
     match status.trim() {
         "204" => Ok(None),
         "200" => {
-            let value: serde_json::Value = serde_json::from_str(body).map_err(|_| refused("réponse"))?;
+            let value: serde_json::Value = serde_json::from_str(body).map_err(|_| refused("réponse", "answer"))?;
             value["versions"][PRODUCT]
                 .as_str()
                 .map(|version| Some(version.to_string()))
-                .ok_or_else(|| refused("réponse"))
+                .ok_or_else(|| refused("réponse", "answer"))
         }
-        other => Err(CoreError::message(format!("last1.fun : {other}"))),
+        other => Err(CoreError::message(format!("last1.fun{}{other}", colon()))),
     }
 }
 
@@ -427,7 +428,7 @@ pub fn download(exec: &dyn Exec, release: &Release, target: &Path) -> CoreResult
         .map_err(|error| {
             CoreError::message(format!(
                 "{} ({error})",
-                crate::i18n::t(
+                t(
                     "Téléchargement de la mise à jour impossible. Si ça continue, retéléchargez Last1 Panel sur last1.fun/last1-panel et ouvrez-le une fois",
                     "The update could not be downloaded. If this keeps happening, download Last1 Panel again from last1.fun/last1-panel and open it once",
                 )
@@ -443,7 +444,7 @@ pub fn download(exec: &dyn Exec, release: &Release, target: &Path) -> CoreResult
 pub fn install_download(temporary: &Path, target: &Path, expected: &Download) -> CoreResult<()> {
     let size = fs::metadata(temporary)?.len();
     if size != expected.size || sha256(temporary)? != expected.sha256 {
-        return Err(CoreError::message(crate::i18n::t(
+        return Err(CoreError::message(t(
             "AppImage téléchargée différente de celle publiée : pas installée.",
             "Downloaded AppImage differs from the published one: not installed.",
         )));

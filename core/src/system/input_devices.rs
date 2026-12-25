@@ -2,7 +2,7 @@
 //! and link for the diagnostic, plus what got plugged or unplugged mid-match
 //! (the game may have lost the mouse right then).
 
-use crate::i18n::t;
+use crate::i18n::{semicolon, t};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -105,13 +105,13 @@ pub fn detect(proc_dir: &Path) -> Vec<Device> {
     parse(&fs::read_to_string(proc_dir.join("bus/input/devices")).unwrap_or_default())
 }
 
-/// Diagnostic facts: one line per kind (`Souris`, `Clavier`, `Manette`), models split by ` ; `.
+/// Diagnostic facts: one line per kind (`Souris`, `Clavier`, `Manette`), models split by a semicolon.
 pub fn facts(devices: &[Device]) -> Vec<(String, String)> {
     let mut facts: Vec<(String, String)> = Vec::new();
     for kind in [Kind::Mouse, Kind::Keyboard, Kind::Gamepad] {
         let names: Vec<String> = devices.iter().filter(|d| d.kind == kind).map(Device::describe).collect();
         if let Some(first) = devices.iter().find(|d| d.kind == kind) {
-            facts.push((first.kind_name(), names.join(" ; ")));
+            facts.push((first.kind_name(), names.join(semicolon())));
         }
     }
     facts
@@ -181,7 +181,7 @@ B: LED=0
             [
                 (
                     "Souris".to_string(),
-                    "Logitech USB Receiver (récepteur USB 046d:c547) ; Razer Razer DeathAdder V2 (câble USB 1532:0084)"
+                    "Logitech USB Receiver (récepteur USB 046d:c547) ; Razer Razer DeathAdder V2 (câble USB 1532:0084)"
                         .to_string()
                 ),
                 ("Clavier".to_string(), "Logitech USB Receiver Keyboard (récepteur USB 046d:c547)".to_string()),
