@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,16 +187,38 @@ pub fn install(release: &Release) -> CoreResult<()> {
         download(&exec, release, &appimage)?;
     }
 
-    let mut command = Command::new(&appimage);
+    integrate(&appimage, &crate::paths::cache_dir().join("extraction"))
+}
+
+/// Runs `appimage --integrate`, unpacked in `folder` (the AppImage runtime unpacks under
+/// TMPDIR) rather than in the /tmp every account shares. `folder` is made new, for this
+/// account only: nothing runs without it. The runtime can leave everything in there, so it
+/// goes afterwards.
+fn integrate(appimage: &Path, folder: &Path) -> CoreResult<()> {
+    let failed = |detail: String| {
+        CoreError::message(t(
+            &format!("la nouvelle version ne s'est pas installée{detail}"),
+            &format!("the new version did not install{detail}"),
+        ))
+    };
+    let unusable = |error: std::io::Error| failed(format!(" ({}{}{error})", folder.display(), colon()));
+
+    let parent = folder.parent().unwrap_or(folder);
+    fs::create_dir_all(parent).map_err(unusable)?;
+    // the window and the session service take turns
+    let turn = fs::File::open(parent).map_err(unusable)?;
+    let _ = turn.lock();
+
+    // left by an install that was cut short
+    let _ = fs::remove_dir_all(folder);
+    fs::DirBuilder::new().mode(0o700).create(folder).map_err(unusable)?;
+
+    let mut command = Command::new(appimage);
     command.arg("--integrate").stdin(Stdio::null());
     crate::exec::without_appimage_env(&mut command);
-    if !command.env("APPIMAGE_EXTRACT_AND_RUN", "1").status()?.success() {
-        return Err(CoreError::message(t(
-            "la nouvelle version ne s'est pas installée",
-            "the new version did not install",
-        )));
-    }
-    Ok(())
+    let status = command.env("APPIMAGE_EXTRACT_AND_RUN", "1").env("TMPDIR", folder).status();
+    let _ = fs::remove_dir_all(folder);
+    if status?.success() { Ok(()) } else { Err(failed(String::new())) }
 }
 
 /// Payload of a "payload.signature" token (base64url) signed by `key`
@@ -634,6 +656,64 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"appimage v2");
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(!temporary.exists());
+    }
+
+    /// The AppImage unpacks in a new folder only this account can open, never in the
+    /// shared /tmp, and nothing is left of it.
+    #[test]
+    fn the_appimage_unpacks_in_a_folder_of_our_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache/last1-panel/extraction");
+        // stand-in for the AppImage runtime: notes where it would unpack, then unpacks
+        let appimage = dir.path().join("last1-panel");
+        let notes = dir.path().join("notes");
+        fs::write(
+            &appimage,
+            format!(
+                "#!/bin/sh\necho \"$1 $APPIMAGE_EXTRACT_AND_RUN $TMPDIR $(stat -c %a \"$TMPDIR\") [$(ls -A \"$TMPDIR\")]\" >> {}\n\
+                 mkdir \"$TMPDIR/appimage_extracted_1\"\necho app > \"$TMPDIR/appimage_extracted_1/AppRun\"\nexit $(cat {})\n",
+                notes.display(),
+                dir.path().join("code").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = format!("--integrate 1 {} 700 []\n", folder.display());
+
+        // first time, then with what an install cut short left behind, open to everyone
+        fs::write(dir.path().join("code"), "0").unwrap();
+        for _ in 0..2 {
+            integrate(&appimage, &folder).unwrap();
+            assert_eq!(fs::read_to_string(&notes).unwrap(), expected);
+            assert!(!folder.exists(), "nothing left");
+            fs::remove_file(&notes).unwrap();
+            fs::create_dir_all(folder.join("appimage_extracted_1")).unwrap();
+            fs::write(folder.join("appimage_extracted_1/AppRun"), "other").unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+
+        // the install fails: said, and nothing left either
+        fs::write(dir.path().join("code"), "1").unwrap();
+        assert!(integrate(&appimage, &folder).is_err());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), expected);
+        assert!(!folder.exists());
+        fs::remove_file(&notes).unwrap();
+
+        // a link in its place goes, not what it points to
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("kept"), "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+        fs::write(dir.path().join("code"), "0").unwrap();
+        integrate(&appimage, &folder).unwrap();
+        assert_eq!(fs::read_to_string(&notes).unwrap(), expected);
+        assert!(elsewhere.join("kept").exists());
+        fs::remove_file(&notes).unwrap();
+
+        // no folder of our own: nothing runs
+        fs::write(&folder, "").unwrap();
+        assert!(integrate(&appimage, &folder).is_err());
+        assert!(!notes.exists());
     }
 
     #[test]
