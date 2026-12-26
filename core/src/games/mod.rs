@@ -1,6 +1,7 @@
 //! Per-game 3D settings: Steam library, launch options, and the env vars
 //! Proton, DXVK, VKD3D-Proton and the drivers read.
 
+pub mod bus;
 pub mod framegen;
 pub mod launch;
 pub mod measure;

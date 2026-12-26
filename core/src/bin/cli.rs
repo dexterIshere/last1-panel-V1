@@ -772,17 +772,14 @@ fn watch() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Main screen for X11 games on Hyprland, once the player picked one: lost when
-/// Xwayland restarts or when that screen is unplugged. Nobody picked one:
-/// nothing is even asked.
+/// Games open on the main screen, once the player picked one: X11's is lost when
+/// Xwayland restarts or when that screen is unplugged (Hyprland), KWin has to ask
+/// what's a game. Nobody picked one: nothing is even asked.
 fn keep_main_screen() {
     loop {
-        let wait = match Panel::keep_main_screen() {
-            Ok(()) => 30,
-            // Xwayland isn't there yet, or just went away
-            Err(_) => 3,
-        };
-        std::thread::sleep(Duration::from_secs(wait));
+        // not picked yet, or the desktop isn't there yet, or just went away
+        let _ = Panel::keep_main_screen();
+        std::thread::sleep(Duration::from_secs(3));
     }
 }
 

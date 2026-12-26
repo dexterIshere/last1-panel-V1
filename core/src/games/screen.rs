@@ -18,8 +18,43 @@ use std::path::Path;
 const PROTON_WINDOW: &str = "steam_app_";
 const WINE_WINDOW: &str = ".exe";
 
+/// Windows programs that start games without being one (their name has "launcher"
+/// in it otherwise).
+const LAUNCHERS: [&str; 10] = [
+    "battle.net",
+    "eadesktop",
+    "galaxyclient",
+    "riotclientservices",
+    "riotclientux",
+    "steam",
+    "steamwebhelper",
+    "ubisoftconnect",
+    "upc",
+    "uplaywebcore",
+];
+
 fn windows_game(class: &str) -> bool {
     class.starts_with(PROTON_WINDOW) || class.to_lowercase().ends_with(WINE_WINDOW)
+}
+
+/// Is this window a game's? By its class, else because Steam launched it: a Linux
+/// game's class says nothing (`cs2`, `hl2_linux`). Never a launcher nor a program of
+/// the system's (a web page opened by a game). display/hypr_main_screen.lua goes by
+/// the same rules.
+pub fn is_game(proc_dir: &Path, pid: u64, class: &str) -> bool {
+    let class = class.to_lowercase();
+    if let Some(program) = class.strip_suffix(WINE_WINDOW) {
+        return !LAUNCHERS.contains(&program) && !program.contains("launcher");
+    }
+    let minecraft = class.strip_prefix("minecraft").map(|rest| rest.strip_prefix('*').unwrap_or(rest));
+    let version =
+        |rest: &str| rest.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let named = class.starts_with(PROTON_WINDOW)
+        || matches!(class.as_str(), "gamescope" | "osu!")
+        || minecraft.is_some_and(|rest| rest.is_empty() || version(rest));
+    let program = fs::read_link(proc_dir.join(pid.to_string()).join("exe")).unwrap_or_default();
+    let system = ["/usr", "/opt", "/app", "/snap"].iter().any(|folder| program.starts_with(folder));
+    named || !system && !class.contains("launcher") && launched_by_steam(proc_dir, pid)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +159,7 @@ fn plasma(exec: &dyn Exec, outputs: &[Output]) -> Option<Spot> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::display::model::tests::output;
     use crate::exec::{FakeExec, Output as Answer};
@@ -146,6 +181,73 @@ mod tests {
 
     fn spot(screen: &str, seen: bool) -> Option<Spot> {
         Some(Spot { screen: screen.into(), seen })
+    }
+
+    /// Windows of games, and of what isn't one: (class, process, is it a game?).
+    /// The Hyprland script is held to the same list (display/hyprland.rs).
+    pub(crate) const WINDOWS: [(&str, u64, bool); 25] = [
+        ("steam_app_1808500", 900, true),
+        ("Overwatch.exe", 900, true),
+        ("gamescope", 900, true),
+        ("osu!", 900, true),
+        ("Minecraft* 1.21.4", 900, true),
+        ("minecraft", 900, true),
+        // Linux games, started by Steam: Counter-Strike 2, a Source game
+        ("cs2", 4002, true),
+        ("hl2_linux", 4002, true),
+        ("", 4002, true),
+        // Steam itself, launchers
+        ("steam", 3000, false),
+        ("steamwebhelper", 3000, false),
+        ("steamwebhelper.exe", 900, false),
+        ("minecraft-launcher", 900, false),
+        ("Paradox Launcher", 4002, false),
+        ("RockstarGamesLauncher.exe", 900, false),
+        ("EpicGamesLauncher.exe", 900, false),
+        ("Battle.net.exe", 900, false),
+        ("upc.exe", 900, false),
+        // ordinary windows, one of them opened by the game
+        ("firefox", 4003, false),
+        ("brave-browser", 4004, false),
+        ("vesktop", 900, false),
+        ("foot", 900, false),
+        ("org.prismlauncher.PrismLauncher", 900, false),
+        ("cs2", 900, false),
+        ("cs2", 77777, false),
+    ];
+
+    /// `/proc` of a session: Steam (3000), its game (4000 to 4002) and the browsers
+    /// that one opened, Discord.
+    pub(crate) fn processes(proc_dir: &Path) {
+        for (pid, parent, program, args) in [
+            (3000, 1, "/home/a/.local/share/Steam/ubuntu12_32/steam", "/home/a/steam\0-silent\0"),
+            (4000, 3000, "/home/a/.steam/reaper", "/home/a/.steam/reaper\0SteamLaunch\0AppId=730\0--\0game.sh\0"),
+            (4001, 4000, "/usr/bin/bash", "/bin/sh\0game.sh\0"),
+            (4002, 4001, "/games/My Games/cs2", "/games/My Games/cs2\0-steam\0"),
+            (4003, 4002, "/usr/lib/firefox/firefox", "/usr/lib/firefox/firefox\0"),
+            (4004, 4002, "/opt/brave-bin/brave", "/opt/brave-bin/brave\0"),
+            (900, 1, "/usr/bin/vesktop", "/usr/bin/vesktop\0"),
+        ] {
+            let dir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cmdline"), args).unwrap();
+            fs::write(dir.join("status"), format!("Name:\tx\nPPid:\t{parent}\n")).unwrap();
+            fs::write(
+                dir.join("maps"),
+                format!("00400000-0040b000 r-xp 00000000 08:01 42                 {program}\n7f00-7f01 rw-p 0 0:0 0\n"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(program, dir.join("exe")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_game_is_told_by_its_name_or_by_steam() {
+        let proc_dir = tempfile::tempdir().unwrap();
+        processes(proc_dir.path());
+        for (class, pid, game) in WINDOWS {
+            assert_eq!(is_game(proc_dir.path(), pid, class), game, "{class} {pid}");
+        }
     }
 
     #[test]

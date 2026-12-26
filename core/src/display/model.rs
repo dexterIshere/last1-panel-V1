@@ -85,6 +85,10 @@ pub struct Output {
     /// there still open wherever the player is.
     #[serde(default)]
     pub primary_by_default: bool,
+    /// Name of the screen it shows the same picture as ("duplicate"): it has no
+    /// place of its own on the desktop, nobody arranges it.
+    #[serde(default)]
+    pub mirror_of: Option<String>,
     /// Available modes, biggest first, highest rate first.
     pub modes: Vec<Mode>,
     pub current_mode: Option<Mode>,
@@ -114,6 +118,11 @@ impl Output {
     /// The main screen, because the player (or Plasma) says so.
     pub fn is_main(&self) -> bool {
         self.primary && !self.primary_by_default
+    }
+
+    /// On, with a place of its own on the desktop.
+    fn is_placed(&self) -> bool {
+        self.enabled && self.mirror_of.is_none()
     }
 
     /// Where it starts and ends on the desktop, across (0) or down (1).
@@ -261,7 +270,7 @@ pub fn relayout(before: &[Output], after: &mut [Output]) {
         .collect();
 
     for horizontal in [true, false] {
-        let mut order: Vec<usize> = (0..after.len()).filter(|&i| after[i].enabled).collect();
+        let mut order: Vec<usize> = (0..after.len()).filter(|&i| after[i].is_placed()).collect();
         order.sort_by_key(|&i| if horizontal { after[i].position.x } else { after[i].position.y });
         for i in order {
             let Some(old) = before.iter().find(|o| o.name == after[i].name) else { continue };
@@ -272,7 +281,7 @@ pub fn relayout(before: &[Output], after: &mut [Output]) {
             }
 
             let (ow, oh) = old.logical_size();
-            let neighbour = before.iter().filter(|n| n.enabled && n.name != old.name).find(|n| {
+            let neighbour = before.iter().filter(|n| n.is_placed() && n.name != old.name).find(|n| {
                 let (nw, nh) = n.logical_size();
                 if horizontal {
                     n.position.x + nw == old.position.x && overlap((n.position.y, nh), (old.position.y, oh))
@@ -290,7 +299,7 @@ pub fn relayout(before: &[Output], after: &mut [Output]) {
             }
             // it got shorter: still facing it, on the same side
             let across = usize::from(horizontal);
-            if next.enabled && after[i].common(&next, across) <= 0 {
+            if next.is_placed() && after[i].common(&next, across) <= 0 {
                 let by = after[i].reach(&next, across);
                 after[i].shift(across, by);
             }
@@ -298,9 +307,10 @@ pub fn relayout(before: &[Output], after: &mut [Output]) {
     }
 }
 
-/// The screens that are on, from the top left corner.
+/// The screens that are on, from the top left corner. Not the ones that show the
+/// same as another: it has their place.
 fn lit(outputs: &[Output]) -> Vec<usize> {
-    let mut lit: Vec<usize> = (0..outputs.len()).filter(|&i| outputs[i].enabled).collect();
+    let mut lit: Vec<usize> = (0..outputs.len()).filter(|&i| outputs[i].is_placed()).collect();
     lit.sort_by_key(|&i| (outputs[i].position.x + outputs[i].position.y, outputs[i].position.x));
     lit
 }
@@ -357,7 +367,7 @@ fn make_room(before: &[Output], after: &mut [Output]) {
         let back = before.iter().any(|o| o.name == after[i].name && !o.enabled && o.position == after[i].position);
         let others: Vec<usize> = lit(after).into_iter().filter(|&other| other != i).collect();
         let taken = |outputs: &[Output]| others.iter().any(|&other| outputs[i].overlaps(&outputs[other]));
-        if !after[i].enabled || !back || !taken(after) {
+        if !after[i].is_placed() || !back || !taken(after) {
             continue;
         }
         let mut roomy = after.to_vec();
@@ -472,6 +482,7 @@ pub(crate) mod tests {
             enabled: true,
             primary: false,
             primary_by_default: false,
+            mirror_of: None,
             modes: vec![mode.clone()],
             current_mode: Some(mode.clone()),
             preferred_mode: Some(mode),
@@ -694,6 +705,31 @@ pub(crate) mod tests {
         let mut apart = side_by_side.clone();
         apart[2].position.x += 500;
         assert_eq!(places(&switched(&apart, "DP-2", false)), places(&apart));
+    }
+
+    #[test]
+    fn a_duplicate_is_never_arranged() {
+        // DP-2 shows what DP-1 does, DP-3 next to them
+        let mut before = vec![
+            output("DP-1", 0, 2560, 1440, 1.0),
+            output("DP-2", 0, 1920, 1080, 1.0),
+            output("DP-3", 2560, 1920, 1080, 1.0),
+        ];
+        before[1].mirror_of = Some("DP-1".into());
+        let arranged = |change: &dyn Fn(&mut [Output]), by_hand: bool| {
+            let mut after = before.clone();
+            change(&mut after);
+            relayout(&before, &mut after);
+            tidy(&before, &mut after, by_hand);
+            places(&after)
+        };
+        // sized, turned, the third one moved to the left, then turned off
+        assert_eq!(arranged(&|o| o[0].scale = 1.25, false), [(0, 0), (0, 0), (2048, 0)]);
+        assert_eq!(arranged(&|o| o[1].scale = 1.5, false), [(0, 0), (0, 0), (2560, 0)]);
+        assert_eq!(arranged(&|o| o[1].rotation = Rotation::Left, false), [(0, 0), (0, 0), (2560, 0)]);
+        let left = |o: &mut [Output]| (o[0].position.x, o[2].position.x) = (1920, 0);
+        assert_eq!(arranged(&left, true), [(1920, 0), (0, 0), (0, 0)]);
+        assert_eq!(arranged(&|o| o[2].enabled = false, false), [(0, 0), (0, 0), (2560, 0)]);
     }
 
     #[test]

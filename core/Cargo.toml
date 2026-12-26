@@ -34,6 +34,8 @@ base64 = "0.22"
 # tray icon (StatusNotifierItem, pure Rust, no GTK) + fallback image when
 # the icon theme doesn't ship ours
 ksni = { version = "0.3", features = ["blocking"] }
+# games told to a KWin script (games/bus.rs), the bus ksni already talks on
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
 png = "0.18"
 # HID report ioctls for the Razer laptop controller (system/razer.rs), and
 # signals to gpu-screen-recorder (clips.rs): save the last minute, start/stop a recording

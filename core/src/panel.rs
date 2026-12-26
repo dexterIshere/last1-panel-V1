@@ -114,11 +114,13 @@ impl Panel {
         Hyprland::new(exec, sys.sys.clone(), crate::paths::user_config_dir().join("hypr")).with_x11(display)
     }
 
-    /// Session service, on Hyprland: the main screen the player picked stays the
-    /// one X11 games see. Returns an error when Xwayland goes away or isn't there
-    /// yet, right away when there's nothing to keep.
+    /// Session service: games go on opening on the main screen the player picked.
+    /// On Hyprland it stays the one X11 games see, on Plasma KWin is told what's a
+    /// game. Returns when Xwayland or KWin goes away or isn't there yet, right away
+    /// when nobody picked one.
     pub fn keep_main_screen() -> std::io::Result<()> {
-        if !Hyprland::main_screen_picked(&crate::paths::user_config_dir().join("hypr")) {
+        let hyprland = Hyprland::main_screen_picked(&crate::paths::user_config_dir().join("hypr"));
+        if !hyprland && !Kde::games_go_to_main(&crate::paths::data_home().join("kwin/scripts")) {
             return Ok(());
         }
         let session = crate::system::desktop::session_env();
@@ -128,7 +130,7 @@ impl Panel {
                 let exec = Self::for_session(session.clone()).exec;
                 Self::hyprland(exec, &SysPaths::default(), lookup("DISPLAY")).keep_main_screen()
             }
-            Desktop::Plasma => Ok(()),
+            Desktop::Plasma => crate::games::bus::serve().map_err(std::io::Error::other),
             // the desktop comes up after the service
             Desktop::Other => Err(std::io::ErrorKind::NotConnected.into()),
         }
@@ -253,11 +255,17 @@ impl Panel {
     /// on top of another, and only one is the main one.
     pub(crate) fn whole_change(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Vec<OutputChange>> {
         let display = self.display()?;
+        // a screen that shows the same as another has the place of that one, and
+        // is the main one through it. A desktop without a main screen has none
+        let source = |name: &str| before.iter().find(|o| o.name == name)?.mirror_of.clone();
+        let main = changes.iter().rfind(|change| change.primary == Some(true) && display.features().primary);
+        let main = main.map(|change| source(&change.name).unwrap_or_else(|| change.name.clone()));
         let mut after: Vec<Output> = before
             .iter()
             .map(|output| match changes.iter().find(|c| c.name == output.name) {
                 Some(change) => {
-                    let mut next = change.applied_to(output);
+                    let position = change.position.filter(|_| output.mirror_of.is_none());
+                    let mut next = OutputChange { position, primary: None, ..change.clone() }.applied_to(output);
                     next.scale = display.normalize_scale(next.current_mode.as_ref(), next.scale);
                     next
                 }
@@ -268,26 +276,26 @@ impl Panel {
         if !after.is_empty() && after.iter().all(|output| !output.enabled) {
             return Err(CoreError::message(t("Gardez au moins un écran allumé.", "Keep at least one screen on.")));
         }
-        if let Some(main) = changes.iter().rfind(|change| change.primary == Some(true)) {
-            if after.iter().any(|output| output.name == main.name && !output.enabled) {
+        let lit: Vec<String> = after.iter().filter(|o| o.enabled).map(|o| o.name.clone()).collect();
+        for output in &mut after {
+            // nothing left to show the same as
+            output.mirror_of = output.mirror_of.take().filter(|source| lit.contains(source));
+        }
+        if let Some(main) = main {
+            if !lit.contains(&main) {
                 return Err(CoreError::message(t(
                     "Cet écran est éteint : allumez-le pour en faire l'écran principal.",
                     "This screen is off: turn it on to make it the main one.",
                 )));
             }
-            for output in after.iter_mut().filter(|output| output.name != main.name) {
-                output.primary = false;
-            }
-        } else {
             // one of them has to be: which one is all there is to say
             for output in &mut after {
-                let old = before.iter().find(|o| o.name == output.name);
-                (output.primary, output.primary_by_default) =
-                    old.map_or((false, false), |old| (old.primary, old.primary_by_default));
+                (output.primary, output.primary_by_default) = (output.name == main, false);
             }
         }
+        let by_hand = changes.iter().any(|change| change.position.is_some() && source(&change.name).is_none());
         crate::display::model::relayout(before, &mut after);
-        crate::display::model::tidy(before, &mut after, changes.iter().any(|change| change.position.is_some()));
+        crate::display::model::tidy(before, &mut after, by_hand);
         Ok(crate::display::model::diff(before, &after))
     }
 

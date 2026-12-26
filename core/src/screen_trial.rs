@@ -245,7 +245,7 @@ mod tests {
 
     impl DisplayBackend for Screens {
         fn features(&self) -> Features {
-            Features { primary: false, bit_depths: vec![], live_color: false, read_only: None }
+            Features { primary: true, bit_depths: vec![], live_color: false, read_only: None }
         }
         fn icc_transfer(&self) -> Transfer {
             Transfer::Srgb

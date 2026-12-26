@@ -25,7 +25,12 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonOutput {
+    #[serde(default)]
+    id: i32,
     name: String,
+    /// Shows the same as the output with this id.
+    #[serde(default)]
+    replication_source: i32,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default = "yes")]
@@ -97,13 +102,21 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
         serde_json::from_str(json).map_err(|error| CoreError::Unreadable(PROGRAM.into(), error.to_string()))?;
     // the lowest one: they start at 0 as long as nobody touched Plasma's screen
     // settings, at 1 afterwards, and a screen that's off keeps its own
-    let lit = config.outputs.iter().filter(|output| output.connected && output.enabled);
-    let main = lit.min_by_key(|output| output.priority).map(|output| output.name.clone());
+    // (one that shows the same as another is the main one through it)
+    let lit = |output: &&JsonOutput| output.connected && output.enabled;
+    let source = |output: &JsonOutput| {
+        let id = output.replication_source;
+        config.outputs.iter().filter(lit).find(|other| id != 0 && other.id == id).map(|other| other.name.clone())
+    };
+    let main = config.outputs.iter().filter(lit).filter(|output| source(output).is_none());
+    let main = main.min_by_key(|output| output.priority).map(|output| output.name.clone());
+    let sources: Vec<Option<String>> = config.outputs.iter().map(source).collect();
     Ok(config
         .outputs
         .into_iter()
-        .filter(|output| output.connected)
-        .map(|json| {
+        .zip(sources)
+        .filter(|(output, _)| output.connected)
+        .map(|(json, mirror_of)| {
             let ids: Vec<(Mode, String)> = json
                 .modes
                 .iter()
@@ -118,6 +131,7 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
                 enabled: json.enabled,
                 primary: main.as_ref() == Some(&json.name),
                 primary_by_default: false,
+                mirror_of,
                 current_mode: find(&json.current_mode_id),
                 preferred_mode: json.preferred_modes.first().and_then(|id| find(id)),
                 modes,
@@ -290,9 +304,10 @@ pub struct Kde {
 }
 
 /// KWin opens a game wherever the player is, unless the game goes to the main
-/// screen by itself (Proton through X11). This script sends the others there. On by
-/// default, so there's nothing to write in the player's KWin settings, where it
-/// can be turned off.
+/// screen by itself (Proton through X11). This script sends the others there, as
+/// long as our session service tells it what's a game (games/bus.rs). On by default,
+/// so there's nothing to write in the player's KWin settings, where it can be turned
+/// off.
 const SCRIPT: &str = "last1-panel-ecran-principal";
 const SCRIPT_FILES: [(&str, &str); 2] = [
     ("contents/code/main.js", include_str!("kwin_main_screen.js")),
@@ -320,6 +335,11 @@ const SCRIPT_FILES: [(&str, &str); 2] = [
 impl Kde {
     pub fn new(exec: Arc<dyn Exec>, sys: PathBuf) -> Self {
         Self { exec, sys, scripts: None }
+    }
+
+    /// Was a main screen picked here on Plasma?
+    pub fn games_go_to_main(scripts: &std::path::Path) -> bool {
+        scripts.join(SCRIPT).exists()
     }
 
     /// `kwin/scripts` in the player's data folder.
@@ -511,6 +531,29 @@ mod tests {
             arguments(&off, &fresh),
             ["output.eDP-1.priority.100", "output.eDP-1.primary", "output.DP-2.disable"]
         );
+    }
+
+    #[test]
+    fn a_duplicate_is_known_and_never_the_main_screen() {
+        // DP-2, the main one, shows what the laptop screen does
+        let twin = |on: bool| {
+            let mut config: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+            let outputs = config["outputs"].as_array_mut().unwrap();
+            let laptop = outputs.iter_mut().find(|o| o["name"] == "eDP-1").unwrap();
+            (laptop["priority"], laptop["enabled"]) = (2.into(), on.into());
+            let id = laptop["id"].clone();
+            let dp = outputs.iter_mut().find(|o| o["name"] == "DP-2").unwrap();
+            (dp["priority"], dp["enabled"], dp["replicationSource"]) = (1.into(), true.into(), id);
+            let screens = parse(&config.to_string()).unwrap();
+            let about = |name: &str| {
+                let (screen, _) = screens.iter().find(|(o, _)| o.name == name).unwrap();
+                (screen.primary, screen.mirror_of.clone())
+            };
+            [about("eDP-1"), about("DP-2")]
+        };
+        assert_eq!(twin(true), [(true, None), (false, Some("eDP-1".into()))]);
+        // the one it showed is off: an ordinary screen
+        assert_eq!(twin(false), [(false, None), (true, None)]);
     }
 
     #[test]
