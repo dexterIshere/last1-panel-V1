@@ -1423,7 +1423,7 @@ fn watch_shaders() {
         // a new recompile: log it along with what changed since last time
         // (games/shader_runs.rs)
         if current.is_none()
-            && let Some((library, app_id)) = shaders::running_game(std::path::Path::new("/proc"))
+            && let Some((library, app_id)) = shaders::running_game(std::path::Path::new("/proc"), root.as_deref())
         {
             use last1_panel_core::games::shader_runs;
             let gpus = gpu::detect(&SysPaths::default());

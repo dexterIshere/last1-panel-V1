@@ -153,15 +153,9 @@ fn running_with(proc_dir: &Path, steam_root: Option<&Path>, cores: u32) -> Optio
         .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
     let running_secs =
         cpu_and_start(&process).zip(uptime).map(|((_, start), uptime)| (uptime as u64).saturating_sub(start / 100));
-    // ".../steamapps/shadercache/<appid>/...": the game and its library
-    let cache = args.iter().find_map(|arg| {
-        let (library, rest) = arg.split_once("/steamapps/shadercache/")?;
-        Some((PathBuf::from(library), rest.split('/').next()?.parse::<u32>().ok()?))
-    });
-    let game = cache.as_ref().map(|(library, id)| {
-        manifest_name(library, *id)
-            .or_else(|| steam_root.and_then(|root| steam::libraries(root).iter().find_map(|l| manifest_name(l, *id))))
-            .unwrap_or_else(|| format!("AppId {id}"))
+    let game = args.iter().find_map(|arg| compiled_app(arg)).map(|id| {
+        let known = steam_root.map(steam::libraries).unwrap_or_default();
+        known.iter().find_map(|library| manifest_name(library, id)).unwrap_or_else(|| format!("AppId {id}"))
     });
 
     let block = control_block(proc_dir, &process);
@@ -181,20 +175,24 @@ fn running_with(proc_dir: &Path, steam_root: Option<&Path>, cores: u32) -> Optio
     })
 }
 
+/// Game in ".../steamapps/shadercache/<appid>/...". Only its number is taken from there: its
+/// files are read in the libraries Steam knows, never in a folder another process names.
+fn compiled_app(arg: &str) -> Option<u32> {
+    arg.split_once("/steamapps/shadercache/")?.1.split('/').next()?.parse().ok()
+}
+
 /// Library and AppId of the game being compiled.
-pub fn running_game(proc_dir: &Path) -> Option<(PathBuf, u32)> {
-    fs::read_dir(proc_dir).ok()?.flatten().find_map(|entry| {
+pub fn running_game(proc_dir: &Path, steam_root: Option<&Path>) -> Option<(PathBuf, u32)> {
+    let id = fs::read_dir(proc_dir).ok()?.flatten().find_map(|entry| {
         let comm = fs::read_to_string(entry.path().join("comm")).ok()?;
         if comm.trim() != "fossilize_repla" {
             return None;
         }
         let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
-        cmdline.split(|&b| b == 0).find_map(|arg| {
-            let arg = String::from_utf8_lossy(arg);
-            let (library, rest) = arg.split_once("/steamapps/shadercache/")?;
-            Some((PathBuf::from(library), rest.split('/').next()?.parse::<u32>().ok()?))
-        })
-    })
+        cmdline.split(|&b| b == 0).find_map(|arg| compiled_app(&String::from_utf8_lossy(arg)))
+    })?;
+    let known = steam::libraries(steam_root?);
+    known.into_iter().find(|library| manifest_name(library, id).is_some()).map(|library| (library, id))
 }
 
 /// Game name from its appmanifest.
@@ -407,7 +405,7 @@ mod tests {
             fs::write(path.join("cmdline"), args.join("\0") + "\0").unwrap();
             path
         };
-        assert_eq!(running_with(&proc_dir, None, 16), None);
+        assert_eq!(running_with(&proc_dir, Some(&library), 16), None);
         // Steam (4100) made the block and unlinked it from /dev/shm but keeps
         // its fd. fossilize_replay closed its own, the block stays mapped.
         let steam = process("4100", "steam", &["steam"]);
@@ -435,8 +433,21 @@ mod tests {
              7f12a0000000-7f12a0011000 rw-s 00000000 00:19 123456                     /dev/shm/fossilize-external-4100-3 (deleted)\n",
         )
         .unwrap();
-        let precache = running_with(&proc_dir, None, 16).unwrap();
-        assert_eq!(running_game(&proc_dir), Some((library.clone(), 1962700)));
+        let precache = running_with(&proc_dir, Some(&library), 16).unwrap();
+        assert_eq!(running_game(&proc_dir, Some(&library)), Some((library.clone(), 1962700)));
+        // a folder Steam doesn't know is never read
+        let steam_root = dir.path().join("Steam");
+        assert_eq!(running_game(&proc_dir, Some(&steam_root)), None);
+        assert_eq!(running_with(&proc_dir, Some(&steam_root), 16).unwrap().game, Some("AppId 1962700".into()));
+        // one it knows is, wherever it is
+        fs::create_dir_all(steam_root.join("steamapps")).unwrap();
+        fs::write(
+            steam_root.join("steamapps/libraryfolders.vdf"),
+            format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}", library.display()),
+        )
+        .unwrap();
+        assert_eq!(running_game(&proc_dir, Some(&steam_root)), Some((library.clone(), 1962700)));
+        assert_eq!(running_with(&proc_dir, Some(&steam_root), 16).unwrap().game, Some("Subnautica 2".into()));
         assert_eq!(
             precache,
             Precache {
@@ -459,17 +470,17 @@ mod tests {
         fs::write(master.join("stat"), stat(1000, 60_000)).unwrap();
         fs::write(proc_dir.join("4242/stat"), stat(250, 61_000)).unwrap();
         fs::write(proc_dir.join("uptime"), "3600.42 1000.00\n").unwrap();
-        let alive = running_with(&proc_dir, None, 16).unwrap();
+        let alive = running_with(&proc_dir, Some(&library), 16).unwrap();
         assert_eq!((alive.processes, alive.cpu_ticks, alive.running_secs), (2, 1350, Some(3000)));
         // other pid namespace (pid in the name isn't the one we see): use
         // fossilize_replay's parent
         fs::rename(&steam, proc_dir.join("4101")).unwrap();
         fs::write(master.join("status"), "Name:\tfossilize_repla\nPPid:\t4101\n").unwrap();
-        assert_eq!(running_with(&proc_dir, None, 16).unwrap().done, Some(25));
+        assert_eq!(running_with(&proc_dir, Some(&library), 16).unwrap().done, Some(25));
         // block not found: still report the compile, just no progress
         fs::remove_file(proc_dir.join("4101/fd/45")).unwrap();
         assert_eq!(
-            running_with(&proc_dir, None, 16),
+            running_with(&proc_dir, Some(&library), 16),
             Some(Precache {
                 game: Some("Subnautica 2".into()),
                 done: None,

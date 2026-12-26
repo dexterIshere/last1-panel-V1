@@ -5,6 +5,10 @@
 use crate::i18n::t;
 use std::fmt::Write;
 
+/// Blocks inside one another, at most (Steam's files stop around ten): copying, writing or
+/// dropping the tree goes one call deeper per block. Past that the file is a broken one.
+const MAX_DEPTH: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Text(String),
@@ -89,6 +93,8 @@ pub enum VdfError {
     UnexpectedClose,
     #[error("{}", t("VDF : accolade non fermée", "VDF: unclosed brace"))]
     UnclosedBlock,
+    #[error("{}", t("VDF : trop de blocs imbriqués", "VDF: too many nested blocks"))]
+    TooDeep,
     #[error("{}", key_alone(.0))]
     KeyWithoutValue(String),
 }
@@ -165,6 +171,9 @@ pub fn parse(text: &str) -> Result<Block, VdfError> {
             },
             Token::Open => {
                 let key = pending.take().ok_or(VdfError::BlockWithoutKey)?;
+                if stack.len() >= MAX_DEPTH {
+                    return Err(VdfError::TooDeep);
+                }
                 stack.push((key, std::mem::take(&mut current)));
             }
             Token::Close => {
@@ -304,6 +313,14 @@ mod tests {
         assert_eq!(parse("}").unwrap_err(), VdfError::UnexpectedClose);
         assert_eq!(parse("{ }").unwrap_err(), VdfError::BlockWithoutKey);
         assert_eq!(parse("\"a").unwrap_err(), VdfError::UnclosedQuote);
+    }
+
+    #[test]
+    fn too_many_nested_blocks_are_refused() {
+        let nested = |blocks: usize| parse(&("a{".repeat(blocks) + &"}".repeat(blocks)));
+        assert_eq!(serialize(&nested(MAX_DEPTH).unwrap()).matches('{').count(), MAX_DEPTH);
+        assert_eq!(nested(MAX_DEPTH + 1).unwrap_err(), VdfError::TooDeep);
+        assert_eq!(nested(200_000).unwrap_err(), VdfError::TooDeep);
     }
 
     #[test]
