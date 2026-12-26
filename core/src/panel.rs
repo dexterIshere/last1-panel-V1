@@ -91,12 +91,11 @@ impl Panel {
 
         let sys = SysPaths::default();
         let display: Option<Box<dyn DisplayBackend>> = match desktop {
-            Desktop::Plasma => Some(Box::new(Kde::new(exec.clone(), sys.sys.clone()))),
-            Desktop::Hyprland => Some(Box::new(Hyprland::new(
-                exec.clone(),
-                sys.sys.clone(),
-                crate::paths::user_config_dir().join("hypr"),
-            ))),
+            Desktop::Plasma => {
+                let scripts = crate::paths::data_home().join("kwin/scripts");
+                Some(Box::new(Kde::new(exec.clone(), sys.sys.clone()).with_scripts(scripts)))
+            }
+            Desktop::Hyprland => Some(Box::new(Self::hyprland(exec.clone(), &sys, lookup("DISPLAY")))),
             Desktop::Other => None,
         };
 
@@ -109,6 +108,46 @@ impl Panel {
             display,
             busy: Mutex::new(()),
         }
+    }
+
+    fn hyprland(exec: Arc<dyn Exec>, sys: &SysPaths, display: Option<String>) -> Hyprland {
+        Hyprland::new(exec, sys.sys.clone(), crate::paths::user_config_dir().join("hypr")).with_x11(display)
+    }
+
+    /// Session service, on Hyprland: the main screen the player picked stays the
+    /// one X11 games see. Returns an error when Xwayland goes away or isn't there
+    /// yet, right away when there's nothing to keep.
+    pub fn keep_main_screen() -> std::io::Result<()> {
+        if !Hyprland::main_screen_picked(&crate::paths::user_config_dir().join("hypr")) {
+            return Ok(());
+        }
+        let session = crate::system::desktop::session_env();
+        let lookup = |name: &str| session.get(name).cloned().or_else(|| std::env::var(name).ok());
+        match Desktop::from_env(lookup) {
+            Desktop::Hyprland => {
+                let exec = Self::for_session(session.clone()).exec;
+                Self::hyprland(exec, &SysPaths::default(), lookup("DISPLAY")).keep_main_screen()
+            }
+            Desktop::Plasma => Ok(()),
+            // the desktop comes up after the service
+            Desktop::Other => Err(std::io::ErrorKind::NotConnected.into()),
+        }
+    }
+
+    /// Remembers that the main screen is the player's choice, and has games open
+    /// there.
+    pub(crate) fn note_main_screen(&self, changes: &[OutputChange]) -> CoreResult<()> {
+        if changes.iter().all(|change| change.primary != Some(true)) {
+            return Ok(());
+        }
+        if !self.settings().main_screen_picked {
+            self.update(|settings| settings.main_screen_picked = true)?;
+        }
+        // the screen is the main one already; at the next login otherwise
+        if let Err(error) = self.display()?.send_games_to_main() {
+            eprintln!("last1-panel: {error}");
+        }
+        Ok(())
     }
 
     /// For tests: system and desktop passed in.
@@ -199,8 +238,19 @@ impl Panel {
         self.display()?.outputs()
     }
 
+    /// The same for the window, which says where games open: only on the main
+    /// screen once it was picked here, Plasma having its own from the start.
+    pub fn shown_outputs(&self) -> CoreResult<Vec<Output>> {
+        let mut outputs = self.outputs()?;
+        if !self.settings().main_screen_picked {
+            outputs.iter_mut().for_each(|output| output.primary_by_default = output.primary);
+        }
+        Ok(outputs)
+    }
+
     /// These changes and what comes with them: neighbor screens get lined back up
-    /// side by side if a size changes (resolution, scale, rotation).
+    /// side by side if a size changes (resolution, scale, rotation), none ends up
+    /// on top of another, and only one is the main one.
     pub(crate) fn whole_change(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Vec<OutputChange>> {
         let display = self.display()?;
         let mut after: Vec<Output> = before
@@ -218,7 +268,26 @@ impl Panel {
         if !after.is_empty() && after.iter().all(|output| !output.enabled) {
             return Err(CoreError::message(t("Gardez au moins un écran allumé.", "Keep at least one screen on.")));
         }
+        if let Some(main) = changes.iter().rfind(|change| change.primary == Some(true)) {
+            if after.iter().any(|output| output.name == main.name && !output.enabled) {
+                return Err(CoreError::message(t(
+                    "Cet écran est éteint : allumez-le pour en faire l'écran principal.",
+                    "This screen is off: turn it on to make it the main one.",
+                )));
+            }
+            for output in after.iter_mut().filter(|output| output.name != main.name) {
+                output.primary = false;
+            }
+        } else {
+            // one of them has to be: which one is all there is to say
+            for output in &mut after {
+                let old = before.iter().find(|o| o.name == output.name);
+                (output.primary, output.primary_by_default) =
+                    old.map_or((false, false), |old| (old.primary, old.primary_by_default));
+            }
+        }
         crate::display::model::relayout(before, &mut after);
+        crate::display::model::tidy(before, &mut after, changes.iter().any(|change| change.position.is_some()));
         Ok(crate::display::model::diff(before, &after))
     }
 
@@ -734,7 +803,10 @@ impl Panel {
     /// Puts right what an older version of ours left wrong on the screens.
     pub fn repair_screens(&self) -> CoreResult<()> {
         match &self.display {
-            Some(display) if !self.trial_pending() => display.repair(),
+            Some(display) if !self.trial_pending() => {
+                display.repair()?;
+                if self.settings().main_screen_picked { display.send_games_to_main() } else { Ok(()) }
+            }
             _ => Ok(()),
         }
     }

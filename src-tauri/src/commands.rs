@@ -97,7 +97,7 @@ pub fn set_language(lang: String) {
 #[tauri::command]
 pub async fn outputs(panel: State<'_, Arc<Panel>>) -> Result<Vec<Output>> {
     let panel = panel.inner().clone();
-    blocking(move || panel.outputs()).await
+    blocking(move || panel.shown_outputs()).await
 }
 
 /// A screen change shown, not kept yet.
@@ -152,7 +152,7 @@ pub async fn apply_outputs(panel: State<'_, Arc<Panel>>, changes: Vec<OutputChan
 /// The compositor applies outputs right after it replies.
 fn settled_outputs(panel: &Panel) -> std::result::Result<Vec<Output>, CoreError> {
     std::thread::sleep(Duration::from_millis(400));
-    panel.outputs()
+    panel.shown_outputs()
 }
 
 #[tauri::command]

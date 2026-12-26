@@ -14,6 +14,7 @@ pub mod hypr_scripts;
 pub mod hyprland;
 pub mod kde;
 pub mod model;
+pub mod x11;
 
 use crate::color::icc::Transfer;
 use crate::error::CoreResult;
@@ -34,7 +35,7 @@ pub struct ProfileState {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Features {
-    /// Primary screen (Plasma).
+    /// The player can pick the main screen.
     pub primary: bool,
     /// Bit depths on offer (0 = auto).
     pub bit_depths: Vec<u32>,
@@ -72,6 +73,11 @@ pub trait DisplayBackend: Send + Sync {
     /// Puts right what an older version of ours left wrong (once per login,
     /// never during a game).
     fn repair(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Games open on the main screen from now on: the player picked it. Again at
+    /// each login, ours may be newer.
+    fn send_games_to_main(&self) -> CoreResult<()> {
         Ok(())
     }
     /// Current color profile of an output.

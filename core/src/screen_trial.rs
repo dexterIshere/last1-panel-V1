@@ -96,11 +96,12 @@ impl Panel {
         let display = self.display()?;
         if keep { display.keep(&trial.before, &trial.changes) } else { display.undo(&trial.before) }?;
         fs::remove_file(self.trial_file())?;
-        Ok(())
+        if keep { self.note_main_screen(&trial.changes) } else { Ok(()) }
     }
 
     /// Shows these changes until `answer_outputs`, or until the time runs out.
-    /// True if there's something to answer. The caller starts a guard
+    /// True if there's something to answer: moving screens around or picking the
+    /// main one can't lose the picture, that's kept right away. The caller starts a guard
     /// (`watch_trial`) for when it's gone itself.
     pub fn try_outputs(&self, changes: &[OutputChange], owner: Owner) -> CoreResult<bool> {
         self.start_trial(changes, owner, false, Duration::from_secs(SECONDS) + MARGIN)
@@ -119,8 +120,16 @@ impl Panel {
         }
 
         let before = self.outputs()?;
-        let changes = self.whole_change(&before, changes)?;
+        let asked = changes;
+        let changes = self.whole_change(&before, asked)?;
         if changes.is_empty() {
+            // the main screen Plasma had already: now it's the player's choice
+            self.note_main_screen(asked)?;
+            return Ok(false);
+        }
+        if changes.iter().all(OutputChange::is_harmless) {
+            self.display()?.apply(&changes)?;
+            self.note_main_screen(&changes)?;
             return Ok(false);
         }
         let until = SystemTime::now() + wait;
@@ -251,8 +260,14 @@ mod tests {
                 })
                 .collect())
         }
-        fn apply(&self, _: &[OutputChange]) -> CoreResult<()> {
-            unreachable!("nothing is kept without an answer")
+        fn apply(&self, changes: &[OutputChange]) -> CoreResult<()> {
+            assert!(changes.iter().all(OutputChange::is_harmless), "nothing else is kept without an answer");
+            let told = changes.iter().map(|c| match (c.position, c.primary) {
+                (Some(at), _) => format!("{} at {},{}", c.name, at.x, at.y),
+                (None, main) => format!("{} main {}", c.name, main.unwrap()),
+            });
+            self.log.lock().unwrap().push(told.collect::<Vec<_>>().join(", "));
+            Ok(())
         }
         fn show(&self, changes: &[OutputChange], _: SystemTime) -> CoreResult<()> {
             if changes.iter().any(|change| change.scale == Some(3.0)) {
@@ -340,6 +355,146 @@ mod tests {
         let off = |name: &str| OutputChange { name: name.into(), enabled: Some(false), ..Default::default() };
         assert!(panel.try_outputs(&[off("DP-1"), off("DP-2")], me).is_err(), "one screen stays on");
         assert!(take(&log).is_empty() && !pending(dir.path()));
+    }
+
+    #[test]
+    fn a_place_or_the_main_screen_is_kept_right_away() {
+        let me = Owner::this_process();
+        let at = |name: &str, x: i32, y: i32| OutputChange {
+            name: name.into(),
+            position: Some(Position { x, y }),
+            ..Default::default()
+        };
+        let main = |name: &str| OutputChange { name: name.into(), primary: Some(true), ..Default::default() };
+        let (dir, panel, log) = setup();
+        // traded, then the same dropped on the other's left, too close, and as they are
+        for places in [[at("DP-1", 1920, 0), at("DP-2", 0, 0)], [at("DP-1", 0, 0), at("DP-2", -1800, 0)]] {
+            assert!(!panel.try_outputs(&places, me.clone()).unwrap());
+            assert_eq!(take(&log), ["DP-1 at 1920,0, DP-2 at 0,0"]);
+        }
+        assert!(!panel.try_outputs(&[at("DP-1", 0, 0), at("DP-2", 2560, 0)], me.clone()).unwrap());
+        assert!(take(&log).is_empty() && !panel.settings_path.exists());
+        assert!(!panel.try_outputs(&[main("DP-2")], me.clone()).unwrap());
+        assert_eq!(take(&log), ["DP-2 main true"]);
+        assert!(!pending(dir.path()) && panel.settings().main_screen_picked);
+
+        // an older window doesn't ask either
+        assert!(!panel.apply_outputs_unanswered(&[main("DP-1")], me.clone()).unwrap());
+        assert_eq!(take(&log), ["DP-1 main true"]);
+        // off, it can't be the main one
+        let off = OutputChange { enabled: Some(false), ..main("DP-2") };
+        assert!(panel.try_outputs(&[off], me.clone()).is_err() && take(&log).is_empty());
+
+        // with a new size, all of it waits for the answer, and goes back at once
+        let (dir, panel, log) = setup();
+        let [bigger] = bigger();
+        let mixed = [
+            OutputChange { position: Some(Position { x: 1920, y: 0 }), primary: Some(true), ..bigger },
+            at("DP-2", 0, 0),
+        ];
+        assert!(panel.try_outputs(&mixed, me).unwrap() && pending(dir.path()));
+        let shown = panel.outputs().unwrap();
+        assert_eq!((shown[0].position.x, shown[1].position.x, shown[0].primary), (1920, 0, true));
+        panel.answer_outputs(false).unwrap();
+        assert_eq!(take(&log), ["show", "undo to 1"]);
+        assert!(!panel.settings().main_screen_picked);
+        assert_eq!(panel.outputs().unwrap()[1].position.x, 2560);
+    }
+
+    /// The desktop of the one who asked for it, on Plasma: upright on the left,
+    /// the 240 Hz one on the right.
+    #[test]
+    fn two_screens_trade_places_on_plasma() {
+        let screen = |name: &str, priority: u32, x: i32, (w, h, hz): (u32, u32, f64), rotation: u32, scale: f64| {
+            serde_json::json!({
+                "name": name, "connected": true, "enabled": true, "priority": priority, "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "refreshRate": hz, "size": { "width": w, "height": h } },
+                    { "id": "2", "refreshRate": 60.0, "size": { "width": 1280, "height": 720 } }
+                ],
+                "pos": { "x": x, "y": 0 }, "scale": scale, "rotation": rotation
+            })
+        };
+        let plasma = |scale: f64| {
+            let outputs = [
+                screen("DP-1", 1, 0, (1920, 1080, 60.0), 2, 1.0),
+                screen("DP-2", 2, 1080, (2560, 1440, 240.0), 1, scale),
+            ];
+            let exec = Arc::new(
+                crate::exec::FakeExec::new()
+                    .on("kscreen-doctor", &serde_json::json!({ "outputs": outputs }).to_string()),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let kde = crate::display::kde::Kde::new(exec.clone(), dir.path().join("sys"));
+            let panel = Panel::with(
+                exec.clone(),
+                Desktop::Plasma,
+                SysPaths { sys: dir.path().join("sys"), pci_ids: vec![] },
+                dir.path().join("settings.json"),
+                dir.path().join("icc"),
+                Some(Box::new(kde)),
+            );
+            (dir, panel, exec)
+        };
+        let orders = |exec: &crate::exec::FakeExec| {
+            exec.calls().into_iter().map(|(_, args)| args.join(" ")).filter(|args| args != "-j").collect::<Vec<_>>()
+        };
+        let at = |name: &str, x: i32| OutputChange {
+            name: name.into(),
+            position: Some(Position { x, y: 0 }),
+            ..Default::default()
+        };
+        let me = Owner::this_process();
+
+        for (scale, width) in [(1.0, 2560), (1.25, 2048)] {
+            let (_dir, panel, exec) = plasma(scale);
+            // both in one command, the main one with them
+            let swap = [at("DP-1", width), OutputChange { primary: Some(true), ..at("DP-2", 0) }];
+            assert!(!panel.try_outputs(&swap, me.clone()).unwrap());
+            assert_eq!(
+                orders(&exec),
+                [format!(
+                    "output.DP-1.position.{width},0 output.DP-2.position.0,0 output.DP-2.priority.100 output.DP-2.primary"
+                )]
+            );
+            assert!(panel.settings().main_screen_picked);
+        }
+
+        // the one Plasma has already: nothing to change, but games go there now
+        let (_dir, panel, exec) = plasma(1.0);
+        let main = |panel: &Panel| {
+            let shown = panel.shown_outputs().unwrap();
+            shown.iter().filter(|o| o.primary).map(|o| (o.name.clone(), o.primary_by_default)).collect::<Vec<_>>()
+        };
+        assert_eq!(main(&panel), [("DP-1".to_string(), true)]);
+        let same = OutputChange { name: "DP-1".into(), primary: Some(true), ..Default::default() };
+        assert!(!panel.try_outputs(&[same], me.clone()).unwrap());
+        assert_eq!(main(&panel), [("DP-1".to_string(), false)]);
+        assert!(orders(&exec).is_empty());
+
+        // with a new mode: no answer puts places and main screen back too
+        let (_dir, panel, exec) = plasma(1.0);
+        let small = OutputChange {
+            mode: Some(crate::display::model::Mode::new(1280, 720, 60.0)),
+            primary: Some(true),
+            ..at("DP-2", 0)
+        };
+        assert!(panel.try_outputs(&[at("DP-1", 1280), small], me).unwrap());
+        panel.answer_outputs(false).unwrap();
+        let orders = orders(&exec);
+        assert_eq!(
+            orders[0],
+            "output.DP-1.position.1280,0 output.DP-2.mode.2 output.DP-2.position.0,0 output.DP-2.priority.100 output.DP-2.primary"
+        );
+        for back in [
+            "output.DP-1.position.0,0",
+            "output.DP-1.priority.100 output.DP-1.primary",
+            "output.DP-2.position.1080,0",
+            "output.DP-2.mode.1",
+        ] {
+            assert!(orders[1].contains(back), "{}", orders[1]);
+        }
+        assert!(!orders[1].contains("DP-2.primary") && orders.len() == 2);
     }
 
     #[test]

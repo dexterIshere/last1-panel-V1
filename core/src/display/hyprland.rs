@@ -9,6 +9,12 @@
 //!   Everything goes live with `hyprctl reload`: `hl.monitor` only adds to a
 //!   rule already loaded, it can't take a color profile off.
 //!
+//! Hyprland has no main screen. The one the player picks is written in
+//! `last1-panel-ecran-principal.txt`: X11 games (Proton) see it as RandR's
+//! primary output (x11.rs, kept by the session service), and on 0.57 and up
+//! `last1-panel-ecran-principal.lua` (hypr_main_screen.lua) opens games there
+//! and starts the session on it. Nobody picked one: none of this exists.
+//!
 //! A change is shown first and only written once the player keeps it: whatever
 //! happens in between, a reload brings back the screens as they were.
 //!
@@ -17,7 +23,7 @@
 //! replaces that header so the player's setting wins; colors alone don't.
 
 use super::model::{self, Mode, Output, OutputChange, Position, Rotation, Vrr};
-use super::{DisplayBackend, Features, ProfileState};
+use super::{DisplayBackend, Features, ProfileState, x11};
 use crate::color::icc::Transfer;
 use crate::error::{CoreError, CoreResult};
 use crate::exec::Exec;
@@ -39,6 +45,12 @@ const SCRIPT: &str = "last1-panel-monitors.lua";
 const COLOURS: &str = "last1-panel-couleurs.txt";
 /// Rules being tried, the first line says until when (0.57 and up).
 const TRY: &str = "last1-panel-essai.txt";
+/// The main screen the player picked, "DP-1 = make model serial".
+const MAIN: &str = "last1-panel-ecran-principal.txt";
+/// What 0.57 and up does with it (hypr_main_screen.lua).
+const MAIN_SCRIPT: &str = "last1-panel-ecran-principal.lua";
+/// The one being tried, in `TRY`.
+const TRY_MAIN: &str = "# écran principal : ";
 /// Rule of a screen that's off, kept as a comment so it comes back as it was.
 const SAVED: &str = "# last1-panel, écran éteint : ";
 const HEADER: [&str; 3] = [
@@ -65,10 +77,52 @@ struct Monitor {
     transform: u32,
     #[serde(default)]
     disabled: bool,
+    /// Shows the same thing as this one: takes no place on the desktop.
+    #[serde(default)]
+    mirror_of: String,
     #[serde(default)]
     current_format: String,
     #[serde(default)]
     available_modes: Vec<String>,
+}
+
+impl Monitor {
+    /// On, with a place of its own.
+    fn active(&self) -> bool {
+        !self.disabled && matches!(self.mirror_of.as_str(), "" | "none")
+    }
+}
+
+/// The main screen, as the player picked it.
+#[derive(Debug, Clone, PartialEq)]
+struct Main {
+    connector: String,
+    /// Make, model and serial, to know it on another connector. Empty: Hyprland
+    /// doesn't know them.
+    description: String,
+}
+
+impl Main {
+    fn parse(line: &str) -> Option<Self> {
+        let (connector, description) = line.split_once('=')?;
+        let connector = connector.trim().to_string();
+        (!connector.is_empty()).then(|| Self { connector, description: description.trim().to_string() })
+    }
+
+    fn line(&self) -> String {
+        format!("{} = {}", self.connector, self.description)
+    }
+
+    /// Where it is now: the same screen on any connector, else whichever took
+    /// its place (hypr_main_screen.lua looks for it the same way).
+    fn among<'a>(&self, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
+        let mut same: Vec<&Monitor> =
+            monitors.iter().filter(|m| !m.description.is_empty() && m.description == self.description).collect();
+        same.sort_by_key(|m| m.name != self.connector);
+        same.into_iter()
+            .find(|m| m.active())
+            .or_else(|| monitors.iter().find(|m| m.active() && m.name == self.connector))
+    }
 }
 
 /// "2560x1440@165.00Hz" to a mode.
@@ -401,11 +455,18 @@ pub struct Hyprland {
     sys: PathBuf,
     /// ~/.config/hypr
     config_dir: PathBuf,
+    /// Socket of its Xwayland.
+    x11: Option<PathBuf>,
 }
 
 impl Hyprland {
     pub fn new(exec: Arc<dyn Exec>, sys: PathBuf, config_dir: PathBuf) -> Self {
-        Self { exec, sys, config_dir }
+        Self { exec, sys, config_dir, x11: None }
+    }
+
+    /// With the display X11 games are on (`DISPLAY`).
+    pub fn with_x11(self, display: Option<String>) -> Self {
+        Self { x11: display.and_then(|display| x11::socket(&display)), ..self }
     }
 
     fn monitors_conf(&self) -> PathBuf {
@@ -477,6 +538,43 @@ impl Hyprland {
         }
     }
 
+    /// Did the player pick a main screen?
+    pub fn main_screen_picked(config_dir: &std::path::Path) -> bool {
+        config_dir.join(MAIN).exists()
+    }
+
+    /// The main screen picked by the player, or being tried.
+    fn main(&self) -> Option<Main> {
+        let read = |name: &str| player_file::read(&self.config_dir.join(name)).unwrap_or_default();
+        let try_file = read(TRY);
+        let until = try_file.lines().next().and_then(|line| line.rsplit(' ').next()?.parse().ok()).unwrap_or(0);
+        let current = SystemTime::now() < SystemTime::UNIX_EPOCH + Duration::from_secs(until);
+        let tried = try_file.lines().filter(|_| current).find_map(|line| Main::parse(line.strip_prefix(TRY_MAIN)?));
+        tried.or_else(|| read(MAIN).lines().filter(|line| !line.starts_with('#')).find_map(Main::parse))
+    }
+
+    /// Name of the main screen the player picked, `None` if nobody did or if
+    /// it isn't there.
+    pub fn main_screen(&self) -> Option<String> {
+        let main = self.main()?;
+        Some(main.among(&self.monitors().ok()?)?.name.clone())
+    }
+
+    /// Main screen right away for X11 games. The session service does it again
+    /// when it's lost (`keep_main_screen`), so no failure here.
+    fn show_main(&self) {
+        if let (Some(socket), Some(name)) = (&self.x11, self.main_screen()) {
+            let _ = x11::set_primary(socket, &name);
+        }
+    }
+
+    /// Keeps the main screen the player picked as the one X11 games see, until
+    /// Xwayland goes away.
+    pub fn keep_main_screen(&self) -> std::io::Result<()> {
+        let socket = self.x11.as_ref().ok_or(std::io::ErrorKind::NotConnected)?;
+        x11::keep_primary(socket, || self.main_screen())
+    }
+
     fn to_output(
         &self,
         monitor: &Monitor,
@@ -517,6 +615,7 @@ impl Hyprland {
                 .unwrap_or_else(|| if monitor.model.is_empty() { monitor.name.clone() } else { monitor.model.clone() }),
             enabled: !monitor.disabled,
             primary: false,
+            primary_by_default: false,
             preferred_mode: modes.first().cloned(),
             modes,
             current_mode,
@@ -550,8 +649,8 @@ impl Hyprland {
     /// Full rule for a screen after a change: the rule Hyprland uses (or the one
     /// saved when it was turned off), then whatever changed between `before` and
     /// `after`. Args we don't touch stay as written (mirrored rotations,
-    /// `vrr, 3`, args added by hand, `auto`).
-    fn rule_for(&self, before: &Output, after: &Output, file: &MonitorsFile, description: &str) -> Rule {
+    /// `vrr, 3`, args added by hand, `auto`), the `also` ones excepted.
+    fn rule_for(&self, before: &Output, after: &Output, file: &MonitorsFile, description: &str, also: Also) -> Rule {
         let applied = file.applied(&after.name, description);
         let name = applied.as_ref().map_or_else(|| after.name.clone(), |rule| rule.name.clone());
         let mut rule =
@@ -569,7 +668,10 @@ impl Hyprland {
         let turned_on = after.enabled && !before.enabled;
         let resized = after.current_mode != before.current_mode || after.scale != before.scale;
         // a new size goes with its place, or the neighbours end up on top of it
-        let placed = resized || after.position != before.position || after.rotation != before.rotation;
+        let placed = resized
+            || also == Also::PlaceAndSize
+            || after.position != before.position
+            || after.rotation != before.rotation;
         if (resized || placed && !turned_on || rule.mode.is_empty())
             && let Some(mode) = &after.current_mode
         {
@@ -578,11 +680,15 @@ impl Hyprland {
         let position = format!("{}x{}", after.position.x, after.position.y);
         // its old place may be taken since
         let taken = turned_on && !rule.position.starts_with("auto") && rule.position != position;
-        if placed || taken || rule.position.is_empty() {
+        if placed || taken || also != Also::Nothing || rule.position.is_empty() {
             rule.position = position;
         }
         if resized || placed && !turned_on || rule.scale.is_empty() {
             rule.scale = format_number(after.scale, 4);
+        }
+        // put somewhere else, it stops showing what the other one shows
+        if after.position != before.position {
+            rule.set_extra("mirror", None);
         }
 
         if !after.enabled {
@@ -632,11 +738,48 @@ impl Hyprland {
     /// rules that change.
     fn plan(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<Plan> {
         let monitors = self.monitors()?;
-        let mut plan = Plan { file: self.file()?, colours: self.colours()?, rules: Vec::new() };
-        for change in changes {
-            let Some(output) = before.iter().find(|o| o.name == change.name) else { continue };
-            let description = monitors.iter().find(|m| m.name == change.name).map_or("", |m| &m.description);
-            let mut rule = self.rule_for(output, &change.applied_to(output), &plan.file, description);
+        let mut plan = Plan { file: self.file()?, colours: self.colours()?, rules: Vec::new(), main: None };
+        let described = |name: &str| monitors.iter().find(|m| m.name == name).map_or("", |m| &m.description);
+
+        // Hyprland lines up screens in `auto` after all those with a place:
+        // once one has its place written, they all do. One that's turned off
+        // finds its own when it comes back
+        let places = changes.iter().any(|c| {
+            let sized = c.mode.is_some() || c.scale.is_some() || c.rotation.is_some();
+            c.position.is_some() || sized || c.enabled == Some(false)
+        });
+        // our script isn't there yet: monitors.conf may be an old one nobody reads
+        let unread = self.lua() && !super::hypr_lua::is_required(&self.config_dir, SCRIPT);
+        // kept as they were tried
+        let tried = MonitorsFile::parse(&player_file::read(&self.config_dir.join(TRY)).unwrap_or_default());
+
+        for output in before {
+            let change = changes.iter().find(|c| c.name == output.name);
+            let after = change.map_or_else(|| output.clone(), |change| change.applied_to(output));
+            let description = described(&output.name);
+            if change.is_some_and(|change| change.primary == Some(true)) {
+                let alone = monitors.iter().filter(|m| m.description == *description).count() == 1;
+                let description = if alone { description.to_string() } else { String::new() };
+                plan.main = Some(Main { connector: output.name.clone(), description });
+            }
+
+            let rule = plan.file.applied(&output.name, description).map(Rule::sane);
+            let name = rule.as_ref().map_or(&output.name, |rule| &rule.name).clone();
+            let loose = rule.is_none_or(|rule| rule.position.is_empty() || rule.position.starts_with("auto"));
+            // one being turned off already is by the time it's kept
+            let there = output.enabled && monitors.iter().any(|m| m.name == output.name && (m.active() || m.disabled));
+            let also = match places && there {
+                true if unread => Also::PlaceAndSize,
+                true if loose => Also::Place,
+                _ => Also::Nothing,
+            };
+            let nothing = OutputChange { name: output.name.clone(), ..Default::default() };
+            let asked = change.is_some_and(|change| OutputChange { primary: None, ..change.clone() } != nothing);
+            let mut rule = match tried.rule(&name) {
+                Some(rule) if !asked => rule,
+                _ if asked || also != Also::Nothing => self.rule_for(output, &after, &plan.file, description, also),
+                _ => continue,
+            };
 
             // Hyprland drops HDR for a color profile: it waits aside
             if rule.is_hdr() {
@@ -659,11 +802,10 @@ impl Hyprland {
     fn hyprctl(&self, args: &[&str]) -> CoreResult<()> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
         let output = self.exec.run_ok(PROGRAM, &args)?;
-        let answer = output.stdout.trim();
-        if answer == "ok" || answer.is_empty() {
-            Ok(())
-        } else {
-            Err(CoreError::ToolFailed { program: PROGRAM.into(), detail: answer.to_string() })
+        // several orders at once, several answers
+        match output.stdout.lines().map(str::trim).find(|answer| !matches!(*answer, "" | "ok")) {
+            Some(answer) => Err(CoreError::ToolFailed { program: PROGRAM.into(), detail: answer.to_string() }),
+            None => Ok(()),
         }
     }
 
@@ -679,17 +821,32 @@ impl Hyprland {
         self.hyprctl(&["dispatch", reload])
     }
 
-    fn script(&self) -> String {
-        let folder = format!("{}/", self.config_dir.display());
-        include_str!("hypr_screens.lua").replace("@DOSSIER@", &super::hypr_lua::string(&folder))
+    /// Has hyprland.lua load this script of ours. True if it wasn't already the
+    /// case.
+    fn load(&self, name: &str, script: &str) -> CoreResult<bool> {
+        let folder = super::hypr_lua::string(&format!("{}/", self.config_dir.display()));
+        let changed = player_file::write(&self.config_dir.join(name), &script.replace("@DOSSIER@", &folder))?;
+        let loaded = super::hypr_lua::is_required(&self.config_dir, name);
+        super::hypr_lua::ensure_required(&self.config_dir, name)?;
+        Ok(changed || !loaded)
     }
 
-    /// Has hyprland.lua load our script. True if it wasn't already the case.
     fn load_script(&self) -> CoreResult<bool> {
-        let changed = player_file::write(&self.config_dir.join(SCRIPT), &self.script())?;
-        let loaded = super::hypr_lua::is_required(&self.config_dir, SCRIPT);
-        super::hypr_lua::ensure_required(&self.config_dir, SCRIPT)?;
-        Ok(changed || !loaded)
+        self.load(SCRIPT, include_str!("hypr_screens.lua"))
+    }
+
+    fn load_main_script(&self) -> CoreResult<bool> {
+        self.load(MAIN_SCRIPT, include_str!("hypr_main_screen.lua"))
+    }
+
+    /// Writes the main screen down, and has hyprland.lua load what follows it.
+    fn write_main(&self, main: &Main) -> CoreResult<()> {
+        let text = format!(
+            "# Écran principal choisi dans Last1 Panel : les jeux s'y ouvrent.\n# Supprimez ce fichier pour ne plus en avoir.\n{}\n",
+            main.line()
+        );
+        player_file::write(&self.config_dir.join(MAIN), &text)?;
+        if self.lua() { self.load_main_script().map(drop) } else { Ok(()) }
     }
 
     fn end_try(&self) -> CoreResult<()> {
@@ -709,39 +866,39 @@ impl Hyprland {
     }
 }
 
+/// What a rule says about a screen that didn't change (`Hyprland::rule_for`).
+#[derive(Clone, Copy, PartialEq)]
+enum Also {
+    Nothing,
+    Place,
+    PlaceAndSize,
+}
+
 /// See `Hyprland::plan`.
 struct Plan {
     file: MonitorsFile,
     colours: BTreeMap<String, String>,
     rules: Vec<Rule>,
+    main: Option<Main>,
 }
 
-/// Screens that are off get a free place, the one they had if nothing took it.
+/// Screens that are off keep the place they had (`model::tidy` has the others make
+/// room for them), or get one at the end.
 fn place_disabled(outputs: &mut [Output], places: &BTreeMap<String, Position>) {
-    let rect = |output: &Output| {
-        let (w, h) = output.logical_size();
-        (output.position.x, output.position.y, w, h)
-    };
-    let mut taken: Vec<_> = outputs.iter().filter(|o| o.enabled).map(rect).collect();
+    let end = |output: &Output| (output.position.x + output.logical_size().0, output.position.y);
+    let mut last = outputs.iter().filter(|o| o.enabled).map(end).max_by_key(|(x, _)| *x);
     for output in outputs.iter_mut().filter(|o| !o.enabled) {
-        let free = |(x, y, w, h): (i32, i32, i32, i32), taken: &[(i32, i32, i32, i32)]| {
-            taken.iter().all(|(tx, ty, tw, th)| x >= tx + tw || *tx >= x + w || y >= ty + th || *ty >= y + h)
-        };
-        let old = places.get(&output.name).copied();
-        if let Some(old) = old {
-            output.position = old;
-        }
-        if old.is_none() || !free(rect(output), &taken) {
-            let last = taken.iter().max_by_key(|(x, _, w, _)| x + w);
-            output.position = last.map_or(Position::default(), |(x, y, w, _)| Position { x: x + w, y: *y });
-        }
-        taken.push(rect(output));
+        output.position = places.get(&output.name).copied().unwrap_or_else(|| {
+            let (x, y) = last.unwrap_or_default();
+            Position { x, y }
+        });
+        last = last.into_iter().chain([end(output)]).max_by_key(|(x, _)| *x);
     }
 }
 
 impl DisplayBackend for Hyprland {
     fn features(&self) -> Features {
-        Features { primary: false, bit_depths: vec![8, 10], live_color: false, read_only: None }
+        Features { primary: true, bit_depths: vec![8, 10], live_color: false, read_only: None }
     }
 
     fn icc_transfer(&self) -> Transfer {
@@ -771,6 +928,21 @@ impl DisplayBackend for Hyprland {
             Some((monitor.name.clone(), Position { x: x.ok()?, y: y.ok()? }))
         });
         place_disabled(&mut outputs, &places.collect());
+
+        // nobody picked one: the one X11 games take, the first to have come in
+        // unless a tool of the player's says otherwise
+        let picked = self.main().and_then(|main| Some(main.among(&monitors)?.name.clone()));
+        let several = monitors.iter().filter(|m| m.active()).count() > 1;
+        let theirs = || {
+            let socket = self.x11.as_ref().filter(|_| several)?;
+            let name = x11::primary(socket).ok()??;
+            monitors.iter().any(|m| m.active() && m.name == name).then_some(name)
+        };
+        let main = picked.clone().or_else(theirs).or_else(|| Some(monitors.iter().find(|m| m.active())?.name.clone()));
+        for output in &mut outputs {
+            output.primary = main.as_ref() == Some(&output.name);
+            output.primary_by_default = output.primary && picked.is_none();
+        }
         Ok(outputs)
     }
 
@@ -786,15 +958,26 @@ impl DisplayBackend for Hyprland {
 
     fn show(&self, changes: &[OutputChange], until: SystemTime) -> CoreResult<()> {
         let plan = self.plan(&self.outputs()?, changes)?;
-        let shown = if self.lua() {
+        if self.lua() || plan.main.is_some() {
             let until = until.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
             let mut text = format!("# réglage à l'essai jusqu'à {until}\n");
+            plan.main.iter().for_each(|main| text.push_str(&format!("{TRY_MAIN}{}\n", main.line())));
             plan.rules.iter().for_each(|rule| text.push_str(&format!("{}\n", rule.line())));
-            self.load_script()?;
             player_file::write(&self.config_dir.join(TRY), &text)?;
-            self.reload()
-        } else {
-            plan.rules.iter().try_for_each(|rule| self.hyprctl(&["keyword", "monitor", &rule.arguments()]))
+        }
+        let shown = match plan.rules.as_slice() {
+            // nothing moves on screen
+            [] => Ok(()),
+            _ if self.lua() => self.load_script().and_then(|_| self.reload()),
+            // in one go: one after the other, they'd be on top of each other
+            // in between
+            rules => {
+                let orders: Vec<String> = rules.iter().map(|r| format!("keyword monitor {}", r.arguments())).collect();
+                match orders.as_slice() {
+                    [_] => self.hyprctl(&["keyword", "monitor", &rules[0].arguments()]),
+                    _ => self.hyprctl(&["--batch", &orders.join(" ; ")]),
+                }
+            }
         };
         // refused halfway: the other screens don't stay changed either
         if shown.is_err() {
@@ -810,12 +993,18 @@ impl DisplayBackend for Hyprland {
     }
 
     fn keep(&self, before: &[Output], changes: &[OutputChange]) -> CoreResult<()> {
-        let written = self.plan(before, changes).and_then(|plan| self.write(&plan));
+        let written = self.plan(before, changes).and_then(|plan| {
+            if !plan.rules.is_empty() {
+                self.write(&plan)?;
+            }
+            plan.main.iter().try_for_each(|main| self.write_main(main))
+        });
         self.end_try()?;
         // 0.57 and up: from the try to the file, nothing moves on screen
         if self.lua() || written.is_err() {
             self.reload()?;
         }
+        self.show_main();
         written
     }
 
@@ -856,7 +1045,7 @@ impl DisplayBackend for Hyprland {
         let icc = state.icc.clone().filter(|path| !path.is_empty());
 
         let (mut file, mut colours) = (self.file()?, self.colours()?);
-        let mut rule = self.rule_for(screen, screen, &file, description);
+        let mut rule = self.rule_for(screen, screen, &file, description, Also::Nothing);
         // aside on 0.57 and up, and as long as HDR (or a screen that's off)
         // can't have it
         let aside = self.lua() || rule.is_hdr() || !screen.enabled;
@@ -874,7 +1063,7 @@ impl DisplayBackend for Hyprland {
         if !aside {
             self.hyprctl(&["keyword", "monitor", &rule.arguments()])?;
         }
-        self.write(&Plan { file, colours, rules: Vec::new() })?;
+        self.write(&Plan { file, colours, rules: Vec::new(), main: None })?;
         if self.lua() {
             self.reload()?;
         }
@@ -886,7 +1075,7 @@ impl DisplayBackend for Hyprland {
         let mut colours = self.colours()?;
         let mut changed = file.repair(self.default_vrr() == 3, &mut colours);
         if changed {
-            self.write(&Plan { file: file.clone(), colours: colours.clone(), rules: Vec::new() })?;
+            self.write(&Plan { file: file.clone(), colours: colours.clone(), rules: Vec::new(), main: None })?;
         }
         if !self.lua() {
             return Ok(());
@@ -897,6 +1086,9 @@ impl DisplayBackend for Hyprland {
         let coloured = !colours.is_empty() || file.rules().iter().any(|rule| rule.extra("icc").is_some());
         if coloured || self.config_dir.join(SCRIPT).exists() {
             changed |= self.load_script()?;
+        }
+        if self.main().is_some() {
+            changed |= self.load_main_script()?;
         }
         if changed {
             self.reload()?;
@@ -985,6 +1177,75 @@ mod tests {
         Some(String::from_utf8(run.stdout).unwrap().lines().map(str::to_string).collect())
     }
 
+    /// A monitor as hyprctl tells it.
+    fn monitor(
+        name: &str,
+        description: &str,
+        size: (u32, u32, f64),
+        at: (i32, i32),
+        scale: f64,
+        transform: u32,
+    ) -> String {
+        format!(
+            r#"{{"name":"{name}","description":"{description}","model":"{name}","width":{},"height":{},"refreshRate":{},
+                "x":{},"y":{},"scale":{scale},"transform":{transform},"disabled":false,"mirrorOf":"none",
+                "availableModes":["{}x{}@{}Hz"]}}"#,
+            size.0, size.1, size.2, at.0, at.1, size.0, size.1, size.2
+        )
+    }
+
+    const DELL: &str = "Dell Inc. DELL P2422H 5F8K2M3";
+    const P27: &str = "Xiaomi Corporation P2710S 1070P2700";
+
+    /// The desktop of the one who asked for it: DELL upright on the left, the
+    /// 240 Hz one on the right.
+    fn dell_and_p27(scale: f64) -> String {
+        let p27 = monitor("DP-2", P27, (2560, 1440, 240.0), (1080, 0), scale, 0);
+        format!("[{},{p27}]", monitor("DP-1", DELL, (1920, 1080, 60.0), (0, 0), 1.0, 1))
+    }
+
+    /// The same settings, with these screens now.
+    fn with(dir: &tempfile::TempDir, monitors: &str) -> (Arc<FakeExec>, Hyprland) {
+        let (_, fake, _) = setup_with(None, monitors, 3);
+        (fake.clone(), Hyprland::new(fake, PathBuf::from("/nonexistent"), dir.path().to_path_buf()))
+    }
+
+    fn to(name: &str, x: i32, y: i32) -> OutputChange {
+        OutputChange { name: name.into(), position: Some(Position { x, y }), ..Default::default() }
+    }
+
+    fn main(name: &str) -> OutputChange {
+        OutputChange { name: name.into(), primary: Some(true), ..Default::default() }
+    }
+
+    fn mains(outputs: &[Output]) -> Vec<(&str, bool)> {
+        outputs.iter().filter(|o| o.primary).map(|o| (o.name.as_str(), o.primary_by_default)).collect()
+    }
+
+    /// What our main screen script does in Hyprland 0.57 with these screens
+    /// ("name description"), then `steps`. `None` without a Lua to run it.
+    fn session(dir: &tempfile::TempDir, screens: &[(&str, &str)], steps: &str) -> Option<Vec<String>> {
+        let quoted = super::super::hypr_lua::string;
+        let screens: Vec<String> =
+            screens.iter().map(|(n, d)| format!("{{ name = {}, description = {} }}", quoted(n), quoted(d))).collect();
+        let test = dir.path().join("test.lua");
+        fs::write(
+            &test,
+            format!(
+                "{}\nscreens = {{ {} }}\ndofile({})\n{steps}\n",
+                include_str!("../../tests/fixtures/hyprland-stub.lua"),
+                screens.join(", "),
+                quoted(&dir.path().join(MAIN_SCRIPT).to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let run = ["lua", "lua5.4", "lua5.5"]
+            .iter()
+            .find_map(|lua| std::process::Command::new(lua).arg(&test).output().ok())?;
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        Some(String::from_utf8(run.stdout).unwrap().lines().map(str::to_string).collect())
+    }
+
     const GTL_AUTO_FILE: &str = "# gtl:auto\n# Écrans réglés par go-to-linux à chaque connexion (définition native, fréquence\n# maximale). Pour garder vos propres réglages : nwg-displays, ou supprimez la 1re ligne.\nmonitor = DP-1, 2560x1440@165.0, auto, auto\nmonitor = HDMI-A-1, 3840x2160@143.99, auto, auto\n";
 
     #[test]
@@ -1039,10 +1300,244 @@ mod tests {
         assert!(text.starts_with(HEADER[0]));
         // VRR already "fullscreen" (misc:vrr), nothing to write
         assert!(text.contains("monitor = DP-1, 2560x1440@143.91, 0x0, 1, bitdepth, 10\n"), "{text}");
-        assert!(text.contains("monitor = HDMI-A-1, 3840x2160@143.99, auto, auto\n"), "other screens stay put");
+        // in `auto`, the other one would jump past every screen with a place
+        assert!(text.contains("monitor = HDMI-A-1, 3840x2160@143.99, 2560x0, auto\n"), "other screens stay put");
         assert_eq!(text.matches("monitor =").count(), 2);
-        let keyword = fake.calls().into_iter().find(|(_, args)| args[0] == "keyword").unwrap();
-        assert_eq!(keyword.1, ["keyword", "monitor", "DP-1, 2560x1440@143.91, 0x0, 1, bitdepth, 10"]);
+        assert_eq!(
+            orders(&fake),
+            [
+                "--batch keyword monitor DP-1, 2560x1440@143.91, 0x0, 1, bitdepth, 10 ; keyword monitor HDMI-A-1, 3840x2160@143.99, 2560x0, auto"
+            ]
+        );
+    }
+
+    #[test]
+    fn two_screens_trade_places_in_one_go() {
+        let auto = "# gtl:auto\n# a\n# b\nmonitor = DP-1, 1920x1080@60, auto, auto, transform, 1\nmonitor = DP-2, 2560x1440@240, auto, auto\n";
+        for (scale, dell_at) in [(1.0, 2560), (1.25, 2048)] {
+            let scale_text = format_number(scale, 4);
+            let written = format!(
+                "monitor = DP-1, 1920x1080@60, {dell_at}x0, 1, transform, 1\nmonitor = DP-2, 2560x1440@240, 0x0, {scale_text}\n"
+            );
+            let swap = [to("DP-1", dell_at, 0), to("DP-2", 0, 0)];
+
+            // both at once: one after the other, they'd be on top of each other
+            let (dir, fake, hypr) = setup_with(Some(auto), &dell_and_p27(scale), 3);
+            hypr.apply(&swap).unwrap();
+            assert_eq!(conf(&dir), format!("{}\n{written}", HEADER.join("\n")));
+            assert_eq!(
+                orders(&fake),
+                [format!(
+                    "--batch keyword monitor DP-1, 1920x1080@60, {dell_at}x0, 1, transform, 1 ; keyword monitor DP-2, 2560x1440@240, 0x0, {scale_text}"
+                )]
+            );
+
+            // 0.57 and up
+            let (dir, _fake, _) = setup_lua(Some(auto));
+            with(&dir, &dell_and_p27(scale)).1.apply(&swap).unwrap();
+            assert_eq!(conf(&dir), format!("{}\n{written}", HEADER.join("\n")));
+            if let Some(loaded) = loaded(&dir) {
+                assert_eq!(
+                    loaded,
+                    [
+                        format!(
+                            "disabled=false mode=1920x1080@60 output=DP-1 position={dell_at}x0 scale=1 transform=1"
+                        ),
+                        format!("disabled=false mode=2560x1440@240 output=DP-2 position=0x0 scale={scale_text}"),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_is_written_for_every_screen_or_none() {
+        // only the right one changes: the left one, in `auto`, would jump past it
+        let auto = "monitor = , preferred, auto, auto\n";
+        let slower =
+            OutputChange { name: "DP-2".into(), mode: Some(Mode::new(2560, 1440, 120.0)), ..Default::default() };
+        let (dir, _fake, hypr) = setup_with(Some(auto), &dell_and_p27(1.0), 2);
+        hypr.apply(&[slower]).unwrap();
+        assert_eq!(
+            conf(&dir),
+            format!("{auto}monitor = DP-1, preferred, 0x0, auto\nmonitor = DP-2, 2560x1440@120, 1080x0, 1\n")
+        );
+        // nothing about places: they stay in `auto`
+        let vrr = OutputChange { name: "DP-2".into(), vrr: Some(Vrr::Never), ..Default::default() };
+        let (dir, _fake, hypr) = setup_with(Some(auto), &dell_and_p27(1.0), 2);
+        hypr.apply(&[vrr]).unwrap();
+        assert_eq!(conf(&dir), format!("{auto}monitor = DP-2, preferred, auto, auto, vrr, 0\n"));
+
+        // a monitors.conf left from before 0.57 that nothing reads: our script
+        // will, so every screen is written the way it is now
+        let old = "monitor = DP-1, 1280x720@60, 0x0, 2\nmonitor = DP-2, 640x480@60, 640x0, 1\n";
+        let (dir, _fake, _) = setup_lua(Some(old));
+        let (_, hypr) = with(&dir, &dell_and_p27(1.0));
+        hypr.apply(&[to("DP-1", 0, 480)]).unwrap();
+        assert_eq!(conf(&dir), "monitor = DP-1, 1920x1080@60, 0x480, 1\nmonitor = DP-2, 2560x1440@240, 1080x0, 1\n");
+
+        // showed the same thing as the other: put next to it, it no longer does
+        let twin = "monitor = DP-1, 1920x1080@60, 0x0, 1\nmonitor = DP-2, 2560x1440@240, auto, 1, mirror, DP-1\n";
+        let (dir, _fake, hypr) = setup_with(Some(twin), &dell_and_p27(1.0), 2);
+        hypr.apply(&[to("DP-2", 1920, 0)]).unwrap();
+        assert!(!conf(&dir).contains("mirror"), "{}", conf(&dir));
+    }
+
+    #[test]
+    fn nobody_picked_a_main_screen_nothing_changes() {
+        for (dir, fake, hypr) in [setup(None), setup_lua(None)] {
+            // Hyprland has none: the first to have come in stands for it
+            let outputs = hypr.outputs().unwrap();
+            assert_eq!(mains(&outputs), [("DP-1", true)]);
+            assert!(outputs.iter().all(|o| !o.is_main()) && hypr.features().primary);
+            hypr.repair().unwrap();
+            hypr.apply(&[]).unwrap();
+            assert_eq!(hypr.main_screen(), None);
+            assert!(!Hyprland::main_screen_picked(dir.path()));
+            let ours = fs::read_dir(dir.path()).unwrap().flatten().map(|f| f.file_name().into_string().unwrap());
+            assert_eq!(ours.filter(|name| name.starts_with("last1-panel") || name == "monitors.conf").count(), 0);
+            assert!(orders(&fake).iter().all(|order| order == "reload"));
+        }
+        // a tool of the player's says which one X11 games take
+        let (dir, _fake, hypr) = setup(None);
+        let (socket, screens) = x11::tests::xwayland(dir.path(), &["DP-1", "HDMI-A-1"]);
+        let hypr = Hyprland { x11: Some(socket), ..hypr };
+        assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-1", true)]);
+        screens.lock().unwrap().primary = Some("HDMI-A-1");
+        assert_eq!(mains(&hypr.outputs().unwrap()), [("HDMI-A-1", true)]);
+    }
+
+    #[test]
+    fn the_main_screen_is_the_players() {
+        // up to 0.56, X11 games are told, nothing else to load
+        let (dir, fake, _) = setup_with(None, &dell_and_p27(1.0), 3);
+        let (socket, screens) = x11::tests::xwayland(dir.path(), &["DP-1", "DP-2"]);
+        let hypr = Hyprland { x11: Some(socket), ..Hyprland::new(fake.clone(), PathBuf::new(), dir.path().into()) };
+        hypr.apply(&[main("DP-2")]).unwrap();
+        assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-2", false)]);
+        assert_eq!(screens.lock().unwrap().primary, Some("DP-2"));
+        assert!(orders(&fake).is_empty() && conf(&dir).is_empty(), "nothing moves on screen");
+        assert!(!dir.path().join(MAIN_SCRIPT).exists() && !dir.path().join(TRY).exists());
+
+        // 0.57 and up: a script of its own, monitors.conf stays as it is
+        let (dir, _fake, _) = setup_lua(Some(GTL_AUTO_FILE));
+        let (fake, hypr) = with(&dir, &dell_and_p27(1.0));
+        hypr.apply(&[main("DP-2")]).unwrap();
+        assert_eq!(conf(&dir), GTL_AUTO_FILE);
+        assert_eq!(orders(&fake), ["reload"]);
+        assert!(!dir.path().join(SCRIPT).exists());
+        let picked = fs::read_to_string(dir.path().join(MAIN)).unwrap();
+        assert!(picked.ends_with(&format!("\nDP-2 = {P27}\n")), "{picked}");
+        assert!(super::super::hypr_lua::is_required(dir.path(), MAIN_SCRIPT));
+        // our script comes back if it's lost, once
+        fs::remove_file(dir.path().join(MAIN_SCRIPT)).unwrap();
+        let (fake, hypr) = with(&dir, &dell_and_p27(1.0));
+        hypr.repair().unwrap();
+        hypr.repair().unwrap();
+        assert_eq!(orders(&fake), ["reload"]);
+
+        // unplugged or off, another one stands in; plugged back in, even on
+        // another connector, it's the main one again
+        let dell = monitor("DP-1", DELL, (1920, 1080, 60.0), (0, 0), 1.0, 1);
+        let p27 = |name: &str| monitor(name, P27, (2560, 1440, 240.0), (1080, 0), 1.0, 0);
+        let seen = |monitors: &[String]| {
+            let outputs = with(&dir, &format!("[{}]", monitors.join(","))).1.outputs().unwrap();
+            mains(&outputs).into_iter().map(|(name, default)| (name.to_string(), default)).collect::<Vec<_>>()
+        };
+        let one = |name: &str, default: bool| vec![(name.to_string(), default)];
+        assert_eq!(seen(std::slice::from_ref(&dell)), one("DP-1", true));
+        let off = p27("DP-2").replace("\"disabled\":false", "\"disabled\":true");
+        assert_eq!(seen(&[dell.clone(), off]), one("DP-1", true));
+        let twin = p27("DP-2").replace("\"mirrorOf\":\"none\"", "\"mirrorOf\":\"0\"");
+        assert_eq!(seen(&[dell.clone(), twin]), one("DP-1", true));
+        assert_eq!(seen(&[dell.clone(), p27("HDMI-A-1")]), one("HDMI-A-1", false));
+        // cables traded: DP-2 is the other one now
+        let traded = [p27("DP-1"), monitor("DP-2", DELL, (1920, 1080, 60.0), (0, 0), 1.0, 1)];
+        assert_eq!(seen(&traded), one("DP-1", false));
+        // a new one took its place on the same connector
+        let new = monitor("DP-2", "New Screen 1", (3840, 2160, 240.0), (1080, 0), 1.0, 0);
+        assert_eq!(seen(&[dell, new]), one("DP-2", false));
+
+        // two that nothing tells apart: the connector does
+        let twins = format!("[{},{}]", p27("DP-1"), p27("DP-2"));
+        let (dir, _fake, hypr) = setup_with(None, &twins, 3);
+        hypr.apply(&[main("DP-2")]).unwrap();
+        assert!(fs::read_to_string(dir.path().join(MAIN)).unwrap().ends_with("\nDP-2 = \n"));
+        assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-2", false)]);
+    }
+
+    #[test]
+    fn a_main_screen_tried_with_a_new_mode_goes_back_with_it() {
+        let soon = SystemTime::now() + Duration::from_secs(20);
+        let mine = "monitor = DP-1, 1920x1080@60, 0x0, 1, transform, 1\nmonitor = DP-2, 2560x1440@240, 1080x0, 1\n";
+        let slower = OutputChange { mode: Some(Mode::new(2560, 1440, 120.0)), ..main("DP-2") };
+        for lua in [false, true] {
+            let (dir, _fake, _) = if lua { setup_lua(Some(mine)) } else { setup(Some(mine)) };
+            let (_, hypr) = with(&dir, &dell_and_p27(1.0));
+            let before = hypr.outputs().unwrap();
+            hypr.show(std::slice::from_ref(&slower), soon).unwrap();
+            assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-2", false)], "the window shows it");
+            assert!(!dir.path().join(MAIN).exists());
+            hypr.undo(&before).unwrap();
+            assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-1", true)]);
+            assert_eq!(conf(&dir), mine);
+            // nobody left to undo it: it's over by itself
+            hypr.show(std::slice::from_ref(&slower), SystemTime::now() - Duration::from_secs(1)).unwrap();
+            assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-1", true)]);
+            hypr.keep(&before, std::slice::from_ref(&slower)).unwrap();
+            assert_eq!(mains(&hypr.outputs().unwrap()), [("DP-2", false)]);
+            assert!(conf(&dir).contains("DP-2, 2560x1440@120") && !dir.path().join(TRY).exists());
+        }
+    }
+
+    #[test]
+    fn games_and_the_session_go_to_the_main_screen() {
+        let (dir, _fake, _) = setup_lua(None);
+        with(&dir, &dell_and_p27(1.0)).1.apply(&[main("DP-2")]).unwrap();
+        let both = [("DP-1", DELL), ("DP-2", P27)];
+        // Hyprland says it started before the second screen is there
+        let start = "screens = { screens[1] }\nfire('hyprland.start')\nscreens = all\nfire('monitor.added')\nrun()";
+        let start = format!("all = screens\n{start}");
+        let Some(done) = session(&dir, &[], "run()") else { return };
+        assert!(done.is_empty(), "no screen yet: {done:?}");
+        assert_eq!(session(&dir, &both, &start).unwrap(), ["rule to DP-2 true", "swap DP-1 DP-2", "focus DP-2",]);
+        // a reload isn't a start
+        assert_eq!(session(&dir, &both, "fire('monitor.added') run()").unwrap(), ["rule to DP-2 true"]);
+        // nothing done during an event: Hyprland closing would crash
+        assert_eq!(
+            session(&dir, &both, "hl.get_windows = nil hl.get_monitors = nil fire('window.destroy')").unwrap(),
+            ["rule to DP-2 true"]
+        );
+        // unplugged, then back on another connector
+        let unplug = "screens = { all[1] } fire('monitor.removed') run()\n\
+                      all[2].name = 'HDMI-A-1' screens = all fire('monitor.added') run()";
+        assert_eq!(
+            session(&dir, &both, &format!("all = screens\n{unplug}")).unwrap(),
+            ["rule to DP-2 true", "rule false", "rule to HDMI-A-1 true"]
+        );
+        // the player put the game elsewhere: its next windows open there too
+        let moved = "windows = { { class = 'steam_app_1', monitor = screens[1] }, { class = 'firefox', monitor = screens[1] } }\n\
+                     fire('window.move_to_workspace') run() windows = { windows[2] } fire('window.destroy') run()";
+        assert_eq!(session(&dir, &both, moved).unwrap(), ["rule to DP-2 true", "rule false", "rule true"]);
+
+        // the player's own rules come first
+        let own = |file: &str, text: &str| {
+            let path = dir.path().join(file);
+            let before = fs::read_to_string(&path).ok();
+            fs::write(&path, format!("{}{text}\n", before.clone().unwrap_or_default())).unwrap();
+            let done = session(&dir, &both, &start).unwrap();
+            before.map_or_else(|| fs::remove_file(&path), |text| fs::write(&path, text)).unwrap();
+            done
+        };
+        assert_eq!(own("workspaces.conf", "workspace = 1, monitor:DP-1, default:true"), ["rule to DP-2 true"]);
+        assert_eq!(
+            own("hyprland.lua", "hl.workspace_rule({ workspace = '1', monitor = 'DP-1' })"),
+            ["rule to DP-2 true"]
+        );
+        assert_eq!(own("hyprland.lua", "hl.config({ cursor = { default_monitor = 'DP-1' } })"), ["rule to DP-2 true"]);
+        let placed = "hl.window_rule({ match = { class = 'steam_app_1' },\n  monitor = 'DP-1' })";
+        assert_eq!(own("hyprland.lua", placed), ["swap DP-1 DP-2", "focus DP-2"]);
+        assert_eq!(own("hyprland.lua", &format!("-- {}", placed.replace('\n', " "))).len(), 3, "only a comment");
     }
 
     #[test]
@@ -1156,7 +1651,10 @@ mod tests {
 
     #[test]
     fn a_change_is_only_written_once_kept() {
-        let mine = "monitor = DP-1, 2560x1440@165, 0x0, 1\n";
+        const OTHER: &str = "monitor = HDMI-A-1, 3840x2160@60, 2560x0, 1.5\n";
+        let mine = format!("monitor = DP-1, 2560x1440@165, 0x0, 1\n{OTHER}");
+        let mine = mine.as_str();
+        let kept = format!("monitor = DP-1, 2560x1440@165, 0x0, 1.25\n{OTHER}");
         let change = [OutputChange { name: "DP-1".into(), scale: Some(1.25), ..Default::default() }];
         let soon = SystemTime::now() + Duration::from_secs(20);
 
@@ -1168,24 +1666,25 @@ mod tests {
         assert_eq!(orders(&fake), ["keyword monitor DP-1, 2560x1440@165, 0x0, 1.25", "reload"]);
         assert_eq!(conf(&dir), mine);
         hypr.keep(&before, &change).unwrap();
-        assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1.25\n");
+        assert_eq!(conf(&dir), kept);
 
         // 0.57 and up: the same, through our script
+        let other = "disabled=false mode=3840x2160@60 output=HDMI-A-1 position=2560x0 scale=1.5";
         let (dir, fake, hypr) = setup_lua(Some(mine));
         hypr.show(&change, soon).unwrap();
         assert_eq!((conf(&dir).as_str(), orders(&fake)), (mine, vec!["reload".to_string()]));
         if let Some(loaded) = loaded(&dir) {
-            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1.25"]);
+            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1.25", other]);
         }
         hypr.undo(&before).unwrap();
         assert!(!dir.path().join(TRY).exists());
         // nobody left to undo it: the next load goes back by itself
         hypr.show(&change, SystemTime::now() - Duration::from_secs(1)).unwrap();
         if let Some(loaded) = loaded(&dir) {
-            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1"]);
+            assert_eq!(loaded, ["disabled=false mode=2560x1440@165 output=DP-1 position=0x0 scale=1", other]);
         }
         hypr.keep(&before, &change).unwrap();
-        assert_eq!(conf(&dir), "monitor = DP-1, 2560x1440@165, 0x0, 1.25\n");
+        assert_eq!(conf(&dir), kept);
         assert!(!dir.path().join(TRY).exists());
         assert!(fs::read_to_string(dir.path().join("hyprland.lua")).unwrap().contains(SCRIPT));
     }
@@ -1323,13 +1822,45 @@ mod tests {
         monitors.to_string()
     }
 
+    /// Three in a row, all in `auto`: the middle one is turned off, then on again.
+    #[test]
+    fn a_screen_turned_off_comes_back_between_the_others() {
+        let row = |middle: &str, last: i32| {
+            let screen = |name, x| monitor(name, P27, (2560, 1440, 240.0), (x, 0), 1.0, 0);
+            let off = screen("DP-2", 2560).replace("\"disabled\":false", middle);
+            format!("[{},{off},{}]", screen("DP-1", 0), screen("DP-3", last))
+        };
+        // tried first: Hyprland has already done it when it's kept
+        let (on, off) = (row("\"disabled\":false", 5120), row("\"disabled\":true", 2560));
+        let switch = |dir: &tempfile::TempDir, was: &str, is: &str, enabled: bool| {
+            let before = with(dir, was).1.outputs().unwrap();
+            let mut after = before.clone();
+            after[1].enabled = enabled;
+            super::super::model::relayout(&before, &mut after);
+            super::super::model::tidy(&before, &mut after, false);
+            with(dir, is).1.keep(&before, &super::super::model::diff(&before, &after)).unwrap();
+            conf(dir)
+        };
+        let (dir, _fake, _hypr) = setup_with(None, &on, 3);
+        let text = switch(&dir, &on, &off, false);
+        assert!(text.contains(&format!("{SAVED}monitor = DP-2, 2560x1440@240, 2560x0, 1")), "{text}");
+        assert!(text.contains("monitor = DP-3, 2560x1440@240, 2560x0, 1"), "{text}");
+
+        let text = switch(&dir, &off, &on, true);
+        for (name, x) in [("DP-1", 0), ("DP-2", 2560), ("DP-3", 5120)] {
+            assert!(text.contains(&format!("\nmonitor = {name}, 2560x1440@240, {x}x0, 1")), "{text}");
+        }
+    }
+
     #[test]
     fn a_screen_turned_back_on_finds_its_size_and_place() {
-        let on = [OutputChange { name: "DP-1".into(), enabled: Some(true), ..Default::default() }];
         let turn_on = |text: &str| {
             let (dir, _fake, hypr) = setup_with(Some(text), &dp1_off(), 3);
             let before = hypr.outputs().unwrap();
-            hypr.keep(&before, &on).unwrap();
+            let mut after = before.clone();
+            after[0].enabled = true;
+            super::super::model::tidy(&before, &mut after, false);
+            hypr.keep(&before, &super::super::model::diff(&before, &after)).unwrap();
             let text = conf(&dir);
             (before[0].clone(), text.lines().find(|line| line.starts_with("monitor = DP-1")).unwrap().to_string())
         };

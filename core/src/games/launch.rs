@@ -50,6 +50,8 @@ pub struct Context {
     pub mangohud_hides_logging: bool,
     /// A screen is in HDR (the games' "Automatic" HDR follows it).
     pub hdr_screen: bool,
+    /// The main screen, once the player picked one here.
+    pub main_screen: Option<String>,
     /// Smooth Motion picked for this launch (games/smooth_motion.rs): card,
     /// driver, layer and game all checked.
     pub smooth_motion: bool,
@@ -344,6 +346,11 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
         plan.set("PROTON_ENABLE_WAYLAND", "1");
         plan.set("PROTON_ENABLE_HDR", "1");
         plan.set("DXVK_HDR", "1");
+    }
+    // Wine's Wayland driver has no main screen to ask for: it takes the one at
+    // the top left, or guesses (Proton CachyOS, GE-Proton), unless it's told
+    if let Some(screen) = context.main_screen.as_ref().filter(|_| context.proton) {
+        plan.set("WAYLANDDRV_PRIMARY_MONITOR", screen.clone());
     }
 
     // gaming GPU isn't drawing the desktop: send the game to it (Vulkan and
@@ -784,6 +791,17 @@ mod tests {
         context.hdr_screen = false;
         assert!(get(&env(&plan(&game, &context)), "PROTON_ENABLE_HDR").is_none());
         assert_eq!(get(&env(&plan(&global, &context)), "PROTON_ENABLE_HDR").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn games_are_told_the_main_screen_the_player_picked() {
+        let mut context = ctx(true, false, &[]);
+        let told = |context: &Context| get(&env(&plan(&GameProfile::default(), context)), "WAYLANDDRV_PRIMARY_MONITOR");
+        assert_eq!(told(&context), None);
+        context.main_screen = Some("DP-2".into());
+        assert_eq!(told(&context).as_deref(), Some("DP-2"));
+        context.proton = false;
+        assert_eq!(told(&context), None);
     }
 
     #[test]

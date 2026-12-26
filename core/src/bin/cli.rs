@@ -302,6 +302,7 @@ fn run(command: &[String]) -> ExitCode {
         skip_measure,
         mangohud_hides_logging,
         hdr_screen: outputs.iter().any(|output| output.enabled && output.hdr == Some(true)),
+        main_screen: settings.main_screen(&outputs).map(|output| output.name.clone()),
         ..Context::default()
     }
     .with_gpus(&gpus);
@@ -707,6 +708,7 @@ fn watch() -> ExitCode {
     std::thread::spawn(watch_own_update);
     std::thread::spawn(watch_game);
     std::thread::spawn(clips);
+    std::thread::spawn(keep_main_screen);
     let tray = last1_panel_core::tray::spawn();
     std::thread::sleep(Duration::from_secs(3));
     // change left on screen by a power cut or a restart of this service
@@ -768,6 +770,20 @@ fn watch() -> ExitCode {
     }
     let _ = child.kill();
     ExitCode::SUCCESS
+}
+
+/// Main screen for X11 games on Hyprland, once the player picked one: lost when
+/// Xwayland restarts or when that screen is unplugged. Nobody picked one:
+/// nothing is even asked.
+fn keep_main_screen() {
+    loop {
+        let wait = match Panel::keep_main_screen() {
+            Ok(()) => 30,
+            // Xwayland isn't there yet, or just went away
+            Err(_) => 3,
+        };
+        std::thread::sleep(Duration::from_secs(wait));
+    }
 }
 
 /// `clip save` (F8) or `clip toggle` (F9), run by the desktop shortcut: the

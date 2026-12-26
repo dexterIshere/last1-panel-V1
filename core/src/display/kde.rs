@@ -88,12 +88,17 @@ struct Known {
     ids: Vec<(Mode, String)>,
     /// Wide gamut, `None` if the screen can't.
     wcg: Option<bool>,
+    priority: u32,
 }
 
 /// Outputs from `kscreen-doctor -j`.
 fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
     let config: Config =
         serde_json::from_str(json).map_err(|error| CoreError::Unreadable(PROGRAM.into(), error.to_string()))?;
+    // the lowest one: they start at 0 as long as nobody touched Plasma's screen
+    // settings, at 1 afterwards, and a screen that's off keeps its own
+    let lit = config.outputs.iter().filter(|output| output.connected && output.enabled);
+    let main = lit.min_by_key(|output| output.priority).map(|output| output.name.clone());
     Ok(config
         .outputs
         .into_iter()
@@ -111,7 +116,8 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
             let output = Output {
                 label: json.name.clone(),
                 enabled: json.enabled,
-                primary: json.priority == 1,
+                primary: main.as_ref() == Some(&json.name),
+                primary_by_default: false,
                 current_mode: find(&json.current_mode_id),
                 preferred_mode: json.preferred_modes.first().and_then(|id| find(id)),
                 modes,
@@ -133,7 +139,7 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
                 icc_profile: json.icc_profile_path,
                 name: json.name,
             };
-            (output, Known { ids, wcg: json.wcg })
+            (output, Known { ids, wcg: json.wcg, priority: json.priority })
         })
         .collect())
 }
@@ -142,6 +148,17 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
 /// unknown mode gets asked by name).
 fn arguments(changes: &[OutputChange], outputs: &[(Output, Known)]) -> Vec<String> {
     let mut args = Vec::new();
+    // last, then first: `primary` alone means priority 1, which does nothing for
+    // the second screen when they're counted from 0
+    let main = |name: &str| ["priority.100", "primary"].map(|order| format!("output.{name}.{order}"));
+    // counted from 0, a screen turned off would come back as the main one: it
+    // keeps its number, the others are counted again from 1
+    let counted_from_0 = outputs.iter().find(|(output, known)| output.primary && known.priority == 0);
+    if let Some((output, _)) = counted_from_0
+        && changes.iter().any(|change| change.enabled == Some(false))
+    {
+        args.extend(main(&output.name));
+    }
     for change in changes {
         let known = outputs.iter().find(|(output, _)| output.name == change.name).map(|(_, known)| known);
         let prefix = format!("output.{}", change.name);
@@ -202,7 +219,7 @@ fn arguments(changes: &[OutputChange], outputs: &[(Output, Known)]) -> Vec<Strin
             push(if bits == 0 { "maxbpc.automatic".into() } else { format!("maxbpc.{bits}") });
         }
         if change.primary == Some(true) {
-            push("primary".into());
+            args.extend(main(&change.name));
         }
     }
     args
@@ -268,11 +285,46 @@ fn check(output: &crate::exec::Output) -> CoreResult<()> {
 pub struct Kde {
     exec: Arc<dyn Exec>,
     sys: PathBuf,
+    /// The player's own KWin scripts.
+    scripts: Option<PathBuf>,
 }
+
+/// KWin opens a game wherever the player is, unless the game goes to the main
+/// screen by itself (Proton through X11). This script sends the others there. On by
+/// default, so there's nothing to write in the player's KWin settings, where it
+/// can be turned off.
+const SCRIPT: &str = "last1-panel-ecran-principal";
+const SCRIPT_FILES: [(&str, &str); 2] = [
+    ("contents/code/main.js", include_str!("kwin_main_screen.js")),
+    (
+        "metadata.json",
+        r#"{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [{ "Name": "Last1 Panel" }],
+        "Description": "Games open on the main screen picked in Last1 Panel",
+        "Description[fr]": "Les jeux s'ouvrent sur l'écran principal choisi dans Last1 Panel",
+        "EnabledByDefault": true,
+        "Id": "last1-panel-ecran-principal",
+        "Name": "Games on the main screen",
+        "Name[fr]": "Jeux sur l'écran principal",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}
+"#,
+    ),
+];
 
 impl Kde {
     pub fn new(exec: Arc<dyn Exec>, sys: PathBuf) -> Self {
-        Self { exec, sys }
+        Self { exec, sys, scripts: None }
+    }
+
+    /// `kwin/scripts` in the player's data folder.
+    pub fn with_scripts(self, scripts: PathBuf) -> Self {
+        Self { scripts: Some(scripts), ..self }
     }
 
     fn read(&self) -> CoreResult<Vec<(Output, Known)>> {
@@ -309,6 +361,25 @@ impl DisplayBackend for Kde {
 
     fn apply(&self, changes: &[OutputChange]) -> CoreResult<()> {
         self.run(arguments(changes, &self.read()?))
+    }
+
+    fn send_games_to_main(&self) -> CoreResult<()> {
+        let Some(scripts) = &self.scripts else { return Ok(()) };
+        let mut changed = false;
+        for (name, text) in SCRIPT_FILES {
+            changed |= crate::player_file::write(&scripts.join(SCRIPT).join(name), text)?;
+        }
+        if changed {
+            // now rather than at the next login; `start` drops it again if the
+            // player turned it off
+            let main = scripts.join(SCRIPT).join(SCRIPT_FILES[0].0).to_string_lossy().into_owned();
+            for order in [vec!["unloadScript", "s", SCRIPT], vec!["loadScript", "ss", &main, SCRIPT], vec!["start"]] {
+                let kwin = ["--user", "call", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting"];
+                let args: Vec<String> = kwin.into_iter().chain(order).map(String::from).collect();
+                self.exec.run_ok("busctl", &args)?;
+            }
+        }
+        Ok(())
     }
 
     /// HDR we turned on without the wide colors, or off leaving them on.
@@ -375,6 +446,25 @@ mod tests {
     }
 
     #[test]
+    fn the_main_screen_has_the_lowest_priority() {
+        let main = |priorities: [(u32, bool); 3]| {
+            let outputs: Vec<_> = (0..3)
+                .map(|n| {
+                    let (priority, enabled) = priorities[n];
+                    serde_json::json!({ "name": format!("DP-{n}"), "enabled": enabled, "priority": priority })
+                })
+                .collect();
+            let outputs = parse(&serde_json::json!({ "outputs": outputs }).to_string()).unwrap();
+            outputs.iter().filter(|(o, _)| o.primary).map(|(o, _)| o.name.clone()).collect::<Vec<_>>().join(" ")
+        };
+        // nobody chose anything yet (what KWin 6.8.4 says), then somebody did
+        assert_eq!(main([(2, true), (1, true), (0, true)]), "DP-2");
+        assert_eq!(main([(1, true), (3, true), (2, true)]), "DP-0");
+        // off, it keeps its number
+        assert_eq!(main([(1, false), (2, true), (1, true)]), "DP-2");
+    }
+
+    #[test]
     fn builds_one_command_for_all_changes() {
         let outputs = parse(FIXTURE).unwrap();
         let changes = vec![
@@ -404,6 +494,7 @@ mod tests {
                 "output.DP-2.hdr.enable",
                 "output.DP-2.wcg.enable",
                 "output.DP-2.maxbpc.10",
+                "output.DP-2.priority.100",
                 "output.DP-2.primary",
                 "output.eDP-1.position.0,360",
                 "output.eDP-1.rotation.left",
@@ -412,6 +503,38 @@ mod tests {
         let off =
             vec![OutputChange { name: "eDP-1".into(), enabled: Some(false), scale: Some(2.0), ..Default::default() }];
         assert_eq!(arguments(&off, &outputs), ["output.eDP-1.disable"]);
+        // nobody touched Plasma's screen settings yet
+        let mut fresh = parse(FIXTURE).unwrap();
+        (fresh[0].1.priority, fresh[1].1.priority) = (0, 1);
+        let off = [OutputChange { name: "DP-2".into(), enabled: Some(false), ..Default::default() }];
+        assert_eq!(
+            arguments(&off, &fresh),
+            ["output.eDP-1.priority.100", "output.eDP-1.primary", "output.DP-2.disable"]
+        );
+    }
+
+    #[test]
+    fn games_go_to_the_main_screen_once_it_is_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeExec::new().on("busctl", ""));
+        let kde = Kde::new(fake.clone(), PathBuf::from("/nonexistent"));
+        kde.send_games_to_main().unwrap();
+        assert!(fake.calls().is_empty());
+
+        let kde = kde.with_scripts(dir.path().to_path_buf());
+        kde.send_games_to_main().unwrap();
+        let script = dir.path().join(SCRIPT);
+        let about: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(script.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(about["KPlugin"]["Id"], SCRIPT);
+        assert_eq!(about["KPlugin"]["EnabledByDefault"], true);
+        assert!(script.join("contents/code/main.js").is_file());
+        // already there at the next login: KWin is left alone
+        kde.send_games_to_main().unwrap();
+        let asked: Vec<String> = fake.calls().iter().map(|(_, args)| args[5..].join(" ")).collect();
+        let main = script.join("contents/code/main.js");
+        let load = format!("loadScript ss {} {SCRIPT}", main.display());
+        assert_eq!(asked, [format!("unloadScript s {SCRIPT}"), load, "start".into()]);
     }
 
     #[test]

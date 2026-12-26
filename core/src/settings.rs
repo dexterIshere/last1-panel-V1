@@ -37,6 +37,10 @@ pub struct Settings {
     pub share_reports: Option<bool>,
     /// Mouse pointer (input/pointer.rs), reapplied at every login.
     pub mouse: MouseSettings,
+    /// The player picked the main screen here: games that would guess theirs
+    /// are told (games/launch.rs). Which one it is stays with the desktop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub main_screen_picked: bool,
     /// Game clips (clips.rs). None means on as soon as gpu-screen-recorder is
     /// installed, false means the player turned them off.
     pub clips: Option<bool>,
@@ -61,6 +65,7 @@ impl Default for Settings {
             tray: true,
             share_reports: None,
             mouse: MouseSettings::default(),
+            main_screen_picked: false,
             clips: None,
         }
     }
@@ -166,8 +171,14 @@ impl Settings {
             .map(Some)
     }
 
-    /// Colors of the screen a game shows up on, curves + vibrance: the primary
-    /// one, else the first tuned one (gaming PCs usually have one). A screen
+    /// The main screen, once the player picked one here and has several on.
+    pub fn main_screen<'a>(&self, screens: &'a [Output]) -> Option<&'a Output> {
+        let several = screens.iter().filter(|screen| screen.enabled).count() > 1;
+        screens.iter().find(|screen| self.main_screen_picked && several && screen.enabled && screen.is_main())
+    }
+
+    /// Colors of the screen a game shows up on, curves + vibrance: the main one,
+    /// else the first tuned one (gaming PCs usually have one). A screen
     /// that's off or unplugged doesn't count, `screens` empty if unknown.
     pub fn screen_colors(&self, screens: &[Output]) -> (ColorAdjust, f64) {
         let neutral = (ColorAdjust::default(), 50.0);
@@ -184,8 +195,8 @@ impl Settings {
             (if screen.hdr == Some(true) { ColorAdjust::default() } else { color }, vibrance)
         };
         let on = screens.iter().filter(|screen| screen.enabled);
-        match on.clone().find(|screen| screen.primary) {
-            Some(primary) => shown(primary),
+        match on.clone().find(|screen| screen.is_main()) {
+            Some(main) => shown(main),
             None => on.map(shown).find(tuned).unwrap_or(neutral),
         }
     }
@@ -306,9 +317,27 @@ mod tests {
         };
         assert_eq!(with(|screens| screens[0].enabled = false), (gamma(1.2), 60.0));
         assert_eq!(with(|screens| screens[1].primary = true), (gamma(1.2), 60.0));
+        let stand_in = |screens: &mut [Output]| (screens[1].primary, screens[1].primary_by_default) = (true, true);
+        assert_eq!(with(stand_in), (gamma(1.1), 60.0), "nobody picked it");
         // HDR: the curves wait, vibrance doesn't
         assert_eq!(with(|screens| screens[0].hdr = Some(true)), (ColorAdjust::default(), 60.0));
         assert_eq!(settings.screen_colors(&[output("HDMI-A-1", 0, 1920, 1080, 1.0)]), (ColorAdjust::default(), 50.0));
+    }
+
+    #[test]
+    fn the_main_screen_counts_once_picked_here() {
+        use crate::display::model::tests::output;
+        let mut screens = [output("DP-1", 0, 1920, 1080, 1.0), output("DP-2", 1920, 2560, 1440, 1.0)];
+        screens[1].primary = true;
+        let mut settings = Settings::default();
+        // Plasma's own, never touched: games go on as before
+        assert_eq!(settings.main_screen(&screens), None);
+        assert!(!serde_json::to_string(&settings).unwrap().contains("mainScreen"));
+        settings.main_screen_picked = true;
+        assert_eq!(settings.main_screen(&screens).map(|s| s.name.as_str()), Some("DP-2"));
+        screens[1].primary_by_default = true;
+        assert_eq!(settings.main_screen(&screens), None, "it's away, another one stands in");
+        assert_eq!(settings.main_screen(&screens[1..]), None);
     }
 
     #[test]

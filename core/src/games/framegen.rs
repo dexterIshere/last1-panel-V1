@@ -164,9 +164,9 @@ fn refresh_hz(output: &Output) -> Option<u32> {
     output.current_mode.as_ref().map(|m| m.refresh_hz().round() as u32).filter(|hz| *hz > 0)
 }
 
-/// The main screen (Plasma has one, Hyprland doesn't).
+/// The main screen (Plasma always has one, Hyprland once the player picked it).
 fn main_screen<'a>(on: &[&'a Output]) -> Option<&'a Output> {
-    let mut main = on.iter().filter(|o| o.primary);
+    let mut main = on.iter().filter(|o| o.is_main());
     main.next().filter(|_| main.next().is_none()).copied()
 }
 
@@ -559,6 +559,11 @@ mod tests {
         assert_eq!(screen_refresh_hz(&none, || Some("DP-1".into())), Some(165));
         assert_eq!(screen_refresh_hz(&none, || Some("DP-2".into())), Some(60));
         assert_eq!(slow_screens(&none), None, "it can still open on the fast one");
+        // one stands in for the main screen nobody picked: the same
+        let mut stand_in = none.clone();
+        (stand_in[2].primary, stand_in[2].primary_by_default) = (true, true);
+        assert_eq!(screen_refresh_hz(&stand_in, || Some("DP-1".into())), Some(165));
+        assert_eq!(slow_screens(&stand_in), None);
         // no answer: the slowest, ignoring the disabled one
         assert_eq!(screen_refresh_hz(&none, || None), Some(60));
         // the window says why only when no game could have it
