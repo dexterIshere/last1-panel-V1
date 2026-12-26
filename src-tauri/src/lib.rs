@@ -53,7 +53,7 @@ pub fn run() {
         }))
         .setup(|app| {
             app.manage(Arc::new(Panel::system()));
-            integrate_appimage();
+            install_then_wake();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -137,8 +137,20 @@ fn open_instead(program: &Path) -> std::io::Error {
     command.exec()
 }
 
+/// In the background, so the window isn't held up: the AppImage installs itself, then the
+/// session service starts if it's stopped.
+fn install_then_wake() {
+    let spawned = std::thread::Builder::new().name("last1-panel-install".into()).spawn(|| {
+        integrate_appimage();
+        wake_service(&SystemExec::default());
+    });
+    if let Err(error) = spawned {
+        eprintln!("Last1 Panel: couldn't start the install: {error}");
+    }
+}
+
 /// Installs or updates the AppImage for the user (menu entry, game wrapper,
-/// session service) in the background so the window isn't held up.
+/// session service).
 fn integrate_appimage() {
     let (Some((appimage, appdir)), Some(layout)) = (install::running_appimage(), Layout::for_user()) else {
         return;
@@ -146,25 +158,19 @@ fn integrate_appimage() {
     if install::outdated(&appimage, &layout, RELEASE) {
         return;
     }
-    let spawned = std::thread::Builder::new().name("last1-panel-install".into()).spawn(move || {
-        match install::integrate(&appimage, &appdir, &layout, RELEASE) {
-            Ok(report) => {
-                if report.restart_service {
-                    restart_service();
-                }
-                if report.outcome == Outcome::Installed {
-                    notify(&t(
-                        "Last1 Panel est installé : il est dans le menu des applications, et vos réglages reviennent à chaque connexion.",
-                        "Last1 Panel is installed: it's in the applications menu, and your settings come back at every login.",
-                    ));
-                }
+    match install::integrate(&appimage, &appdir, &layout, RELEASE) {
+        Ok(report) => {
+            if report.restart_service {
+                restart_service();
             }
-            Err(error) => eprintln!("Last1 Panel: install failed: {error}"),
+            if report.outcome == Outcome::Installed {
+                notify(&t(
+                    "Last1 Panel est installé : il est dans le menu des applications, et vos réglages reviennent à chaque connexion.",
+                    "Last1 Panel is installed: it's in the applications menu, and your settings come back at every login.",
+                ));
+            }
         }
-    });
-
-    if let Err(error) = spawned {
-        eprintln!("Last1 Panel: couldn't start the install: {error}");
+        Err(error) => eprintln!("Last1 Panel: install failed: {error}"),
     }
 }
 
@@ -178,7 +184,7 @@ fn integrate_only() -> i32 {
     match install::integrate(&appimage, &appdir, &layout, RELEASE) {
         Ok(report) => {
             if report.restart_service {
-                systemctl(&["daemon-reload"]);
+                systemctl(&SystemExec::default(), &["daemon-reload"]);
             }
             0
         }
@@ -191,18 +197,26 @@ fn integrate_only() -> i32 {
 
 /// Reloads and restarts the session service (new wrapper, or the package's one).
 pub(crate) fn restart_service() {
-    systemctl(&["daemon-reload"]);
-    systemctl(&["restart", "last1-panel-apply.service"]);
+    let exec = SystemExec::default();
+    systemctl(&exec, &["daemon-reload"]);
+    systemctl(&exec, &["restart", "last1-panel-apply.service"]);
 }
 
-/// Stops the session service (the tray icon goes away). It's back on next login.
+/// Stops the session service (the tray icon goes away). It's back when the window opens
+/// again (`wake_service`), or on next login.
 pub(crate) fn stop_service() {
-    systemctl(&["--no-block", "stop", "last1-panel-apply.service"]);
+    systemctl(&SystemExec::default(), &["--no-block", "stop", "last1-panel-apply.service"]);
 }
 
-fn systemctl(args: &[&str]) {
+/// Starts the session service if it's stopped, does nothing otherwise. "Quit" stops it, and
+/// without it there's no tray icon, no clip key, and a replugged screen loses its settings.
+fn wake_service(exec: &dyn Exec) {
+    systemctl(exec, &["--no-block", "start", "last1-panel-apply.service"]);
+}
+
+fn systemctl(exec: &dyn Exec, args: &[&str]) {
     let args: Vec<String> = ["--user"].iter().chain(args).map(|arg| arg.to_string()).collect();
-    if let Err(error) = SystemExec::default().run_ok("systemctl", &args) {
+    if let Err(error) = exec.run_ok("systemctl", &args) {
         eprintln!("Last1 Panel: systemctl {}: {error}", args.join(" "));
     }
 }
@@ -210,4 +224,20 @@ fn systemctl(args: &[&str]) {
 fn notify(message: &str) {
     let args = ["--app-name=Last1 Panel", "--icon=last1-panel", "Last1 Panel", message].map(String::from);
     let _ = SystemExec::default().run("notify-send", &args);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use last1_panel_core::exec::FakeExec;
+
+    /// "Quit" stops the service: opening the window again brings it back, tray icon
+    /// included. `start` leaves a running one alone (`restart` would cut a game's clips).
+    #[test]
+    fn opening_the_window_wakes_the_service() {
+        let exec = FakeExec::new().on("systemctl", "");
+        wake_service(&exec);
+        let expected = ["--user", "--no-block", "start", "last1-panel-apply.service"].map(String::from).to_vec();
+        assert_eq!(exec.calls(), [("systemctl".to_string(), expected)]);
+    }
 }

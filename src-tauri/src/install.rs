@@ -147,7 +147,9 @@ pub fn integrate(appimage: &Path, appdir: &Path, layout: &Layout, version: Optio
         std::os::unix::fs::symlink(layout.cli(), &layout.command)?;
     }
 
-    write_if_changed(&layout.icon, ICON)?;
+    if write_if_changed(&layout.icon, ICON)? {
+        icons_changed(&layout.icon);
+    }
     write_if_changed(&layout.desktop_entry, desktop_entry(&layout.binary).as_bytes())?;
     restart_service |= write_if_changed(&layout.unit(), service_unit(&layout.cli()).as_bytes())?;
 
@@ -265,6 +267,18 @@ fn sync_dir(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Tells running programs the icon isn't the same: GTK (bars, menus) only looks at the date
+/// of the theme's own folder (`hicolor`), three levels above, and shows the old one until
+/// it restarts otherwise.
+fn icons_changed(icon: &Path) {
+    let theme = icon.ancestors().nth(3).and_then(|theme| fs::File::open(theme).ok());
+    if let Some(theme) = theme
+        && let Err(error) = theme.set_modified(std::time::SystemTime::now())
+    {
+        eprintln!("Last1 Panel: icon theme date: {error}");
+    }
+}
+
 /// Writes `content` if it differs. True if written.
 fn write_if_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
     if fs::read(path).is_ok_and(|current| current == content) {
@@ -378,6 +392,29 @@ mod tests {
         assert_eq!(fs::read(layout.cli()).unwrap(), b"cli v2");
         assert!(!layout.lib.join("nvibrant/nvibrant-570.86.16").exists());
         assert!(layout.lib.join("nvibrant/nvibrant-580.76.05").is_file());
+    }
+
+    /// A new logo shows in the bar without logging out: the theme's folder gets a new date,
+    /// only when the icon really changed.
+    #[test]
+    fn a_new_icon_is_announced() {
+        let (_dir, layout, appimage, appdir) = setup();
+        integrate(&appimage, &appdir, &layout, None).unwrap();
+        let theme = layout.icon.ancestors().nth(3).unwrap();
+        assert!(theme.ends_with("icons/hicolor"));
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let date = || fs::metadata(theme).unwrap().modified().unwrap();
+        let age = || fs::File::open(theme).unwrap().set_modified(long_ago).unwrap();
+
+        age();
+        integrate(&appimage, &appdir, &layout, None).unwrap();
+        assert_eq!(date(), long_ago);
+
+        fs::write(&layout.icon, b"old logo").unwrap();
+        age();
+        integrate(&appimage, &appdir, &layout, None).unwrap();
+        assert!(date() > long_ago);
+        assert_eq!(fs::read(&layout.icon).unwrap(), ICON);
     }
 
     /// An AppImage from months ago, opened again from the downloads.

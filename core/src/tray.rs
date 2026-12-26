@@ -25,7 +25,8 @@ enum Request {
         profile: Option<String>,
     },
     Hide,
-    /// Close everything: window, then icon and service (back at next login).
+    /// Close everything: window, then icon and service (back when the window opens
+    /// again, or at next login).
     Quit,
     ScreensChanged,
 }
@@ -95,7 +96,8 @@ impl Icon {
     }
 }
 
-/// Pixel icon, for when the icon theme has no "last1-panel".
+/// The icon itself, never its name in the icon theme: Waybar and other GTK bars keep
+/// the picture a name had when they started, the old logo after an update.
 static PIXMAP: LazyLock<Vec<ksni::Icon>> = LazyLock::new(|| {
     let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/tray.png")));
     let Ok(mut reader) = decoder.read_info() else { return Vec::new() };
@@ -122,10 +124,6 @@ impl ksni::Tray for Icon {
 
     fn title(&self) -> String {
         "Last1 Panel".into()
-    }
-
-    fn icon_name(&self) -> String {
-        "last1-panel".into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -397,7 +395,7 @@ fn serve(sender: Sender<Request>, requests: Receiver<Request>) {
                     icon.shutdown().wait();
                 }
                 // clean exit so systemd doesn't restart us (Restart=on-failure),
-                // we're back at next login
+                // we're back when the window opens again, or at next login
                 std::process::exit(0);
             }
             Ok(Request::ScreensChanged) => screens_read = Instant::now() - Duration::from_secs(3600),
@@ -505,6 +503,16 @@ mod tests {
         assert!(items.contains(&"(x) Valeurs par défaut".to_string()));
         assert!(items.contains(&"Vos profils se créent dans Couleurs".to_string()));
         assert_eq!(items[items.len() - 2..], ["Masquer cette icône", "Quitter Last1 Panel"]);
+    }
+
+    /// A bar keeps the picture it has for a name: with one, an update left the old logo.
+    #[test]
+    fn the_bar_gets_the_picture_not_a_name() {
+        use ksni::Tray;
+        let (requests, _) = mpsc::channel();
+        let icon = Icon { model: Model::default(), requests };
+        assert_eq!(icon.icon_name(), "");
+        assert_eq!(icon.icon_pixmap().len(), 1);
     }
 
     #[test]

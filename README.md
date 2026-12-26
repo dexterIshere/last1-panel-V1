@@ -85,8 +85,8 @@ blue from a guide, say).
 The tray icon (Plasma, Waybar on Hyprland) puts a profile on the screen on
 right click and opens the window on left click. You can hide it from its menu
 and bring it back from **Colors**. "Quit Last1 Panel" (tray menu, or "Quit" at
-the bottom of the window) closes the window and the icon; the icon comes back
-at next login.
+the bottom of the window) closes the window and the icon; both come back
+when you open Last1 Panel again, and the icon at next login too.
 
 ## In-game performance
 
