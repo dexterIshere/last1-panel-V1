@@ -94,6 +94,8 @@
 
   /* motion */
   --duration-fast: 150ms;
+  /* a screen making room for another */
+  --duration-move: 220ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 
   /* app only (neutral grays, like go-to-linux) */
@@ -127,6 +129,7 @@
 @media (prefers-reduced-motion: reduce) {
   :root {
     --duration-fast: 0ms;
+    --duration-move: 0ms;
   }
 }
 

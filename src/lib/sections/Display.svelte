@@ -1,9 +1,10 @@
 <!-- Screens: a drawing of the desk, then the picked one's refresh rate and resolution
      as buttons, the best marked. The rest is folded. A change waits for Apply, then
-     for an answer: without one, the screen goes back as it was. -->
+     for an answer: without one, the screen goes back as it was. The place of a screen and
+     the main one can't cost the picture: done on the spot. -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
-  import type { Mode, Output, Rotation, Vrr } from "$lib/api/types";
+  import type { Mode, Output, OutputChange, Rotation, Vrr } from "$lib/api/types";
   import ScreenMap from "$lib/components/ScreenMap.svelte";
   import PageHead from "$lib/components/layout/PageHead.svelte";
   import ApplyBar from "$lib/components/ui/ApplyBar.svelte";
@@ -14,10 +15,10 @@
   import Setting from "$lib/components/ui/Setting.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import { num, percent, t } from "$lib/i18n.svelte";
-  import { answer, atSize, changes, rates, sizeKey, sizes } from "$lib/screens";
+  import { answer, atSize, changes, placed, rates, rebase, sizeKey, sizes, together } from "$lib/screens";
   import { app } from "$lib/state/app.svelte";
   import { spoken } from "$lib/state/spoken";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
 
   /** Resolutions shown before "See all". */
   const FEW = 4;
@@ -32,6 +33,7 @@
   /** Seconds to answer for the change on screen. The core counts too, and puts the
    * screens back whatever happens to this window (core/src/screen_trial.rs). */
   let asking = $state<number | null>(null);
+  let map = $state<ScreenMap>();
 
   const features = $derived(app.system?.features ?? null);
   const current = $derived(outputs.find((o) => o.name === selected) ?? null);
@@ -39,6 +41,8 @@
   const off = $derived(!draft?.enabled || !!features?.readOnly);
   /** The only screen lit: it can't be turned off from here. */
   const last = $derived(!!current?.enabled && outputs.filter((o) => o.enabled).length === 1);
+  /** Where games open, when there's a choice. */
+  const main = $derived(outputs.filter((o) => o.enabled).length > 1 ? outputs.find((o) => o.enabled && o.primary) : undefined);
 
   const sizeList = $derived(draft ? sizes(draft) : []);
   const sizesShown = $derived(
@@ -57,6 +61,7 @@
     try {
       outputs = await api.outputs();
       if (!outputs.some((o) => o.name === selected)) selected = outputs.find((o) => o.enabled)?.name ?? outputs[0]?.name ?? "";
+      reset();
     } catch (e) {
       error = { text: errorMessage(e) };
     }
@@ -75,30 +80,80 @@
     draft = current ? structuredClone($state.snapshot(current)) : null;
   };
 
-  $effect(() => {
-    reset();
+  function pick(name: string) {
+    if (name === selected) return;
+    selected = name;
     allSizes = false;
-  });
+    reset();
+  }
+
+  /** The screens as the core gives them back. What waits for Apply still waits. */
+  function adopt(next: Output[]) {
+    const before = current;
+    outputs = next;
+    if (!current) selected = outputs.find((o) => o.enabled)?.name ?? outputs[0]?.name ?? "";
+    if (before && draft && current?.name === before.name) draft = $state.snapshot(rebase(before, draft, current)) as Output;
+    else reset();
+  }
+
+  /** Places and main screen not sent yet, and the sending under way: one at a time, the
+   * last wish wins. */
+  let wishes: OutputChange[] = [];
+  let sending: Promise<void> | null = null;
+
+  function arrange(wish: OutputChange[]) {
+    adopt(placed(outputs, wish));
+    wishes = [...wishes, ...wish];
+    sending ??= send().finally(() => (sending = null));
+  }
+
+  async function send() {
+    error = null;
+    try {
+      while (wishes.length > 0) {
+        const wish = together(wishes);
+        wishes = [];
+        const trial = await api.tryOutputs(wish);
+        // moved again meanwhile: what comes back is already old
+        if (wishes.length === 0) adopt(trial.outputs);
+        if (trial.seconds > 0) asking = trial.seconds;
+      }
+    } catch (e) {
+      wishes = [];
+      error = { title: t("Réglage refusé", "Setting refused"), text: errorMessage(e) };
+      adopt(await api.outputs().catch(() => outputs));
+    }
+  }
+
+  async function makeMain(output: Output) {
+    arrange([{ name: output.name, primary: true }]);
+    // its button is gone
+    await tick();
+    map?.focus();
+  }
 
   async function apply() {
     if (!change) return;
     applying = true;
+    // a screen moved just before goes first
+    await sending;
     error = null;
     try {
-      const trial = await api.tryOutputs([$state.snapshot(change)]);
+      const trial = await api.tryOutputs(change ? [$state.snapshot(change)] : []);
       outputs = trial.outputs;
       asking = trial.seconds > 0 ? trial.seconds : null;
     } catch (e) {
       error = { title: t("Réglage refusé", "Setting refused"), text: errorMessage(e) };
       outputs = await api.outputs().catch(() => outputs);
     }
+    reset();
     applying = false;
   }
 
   async function reply(keep: boolean) {
     asking = null;
     const end = await answer(keep, api.confirmOutputs, api.outputs);
-    if (end.outputs) outputs = end.outputs;
+    if (end.outputs) adopt(end.outputs);
     if (end.refused !== null) error = { text: errorMessage(end.refused) };
   }
 
@@ -143,7 +198,7 @@
 {:else if outputs.length === 0}
   <Callout kind="warning" title={t("Aucun écran à régler", "No screen to set")}>{t("Le bureau n'a donné aucun écran.", "The desktop reported no screen.")}</Callout>
 {:else}
-  <ScreenMap {outputs} {selected} onpick={(name) => (selected = name)} />
+  <ScreenMap bind:this={map} {outputs} {selected} movable={!!features && !features.readOnly && !applying && asking === null} onpick={pick} onmove={arrange} />
 
   {#if draft}
     {@const screen = draft}
@@ -153,6 +208,14 @@
           {#snippet actions()}<button class="btn" disabled={!!features?.readOnly} onclick={() => (screen.enabled = true)}>{t("L'allumer", "Turn it on")}</button>{/snippet}
         </Callout>
       {:else}
+        {#if main && current && features?.primary}
+          {@const here = current}
+          <Callout icon="jeux" title={here.primary ? t("Les jeux s'ouvrent sur cet écran", "Games open on this screen") : t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)}>
+            {#snippet actions()}
+              {#if !here.primary}<button class="btn" disabled={applying} onclick={() => makeMain(here)}>{t("En faire l'écran principal", "Make it the main screen")}</button>{/if}
+            {/snippet}
+          </Callout>
+        {/if}
         <Setting icon="frequence" label={t("Fréquence", "Refresh rate")} under={rateList.length > 4} hint={t("Plus elle est haute, plus l'image est fluide.", "The higher it is, the smoother the picture.")}>
           <Choices
             label={t("Fréquence", "Refresh rate")}
@@ -217,11 +280,6 @@
                 options={features.bitDepths.map((bits) => ({ value: bits, label: bits === 0 ? t("Automatique", "Automatic") : t(`${bits} bits`, `${bits}-bit`) }))}
                 onchoose={(bits) => (screen.bitDepth = bits)}
               />
-            </Setting>
-          {/if}
-          {#if features?.primary}
-            <Setting icon="bureau" label={t("Écran principal", "Main screen")} hint={t("Celui où s'ouvrent les jeux et la barre des tâches.", "Where games and the taskbar open.")}>
-              <button class="switch" role="switch" aria-checked={screen.primary} aria-label={t("Écran principal", "Main screen")} disabled={off || current?.primary} onclick={() => (screen.primary = !screen.primary)}></button>
             </Setting>
           {/if}
         {/if}

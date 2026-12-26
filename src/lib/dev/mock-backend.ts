@@ -17,6 +17,9 @@
 //   ?ratbag=absent|vide   libratbag not installed, or no gaming mouse
 //   ?jeux=0|60            empty library, or a big one
 //   ?essai=tard           screens already back when the player says Keep
+//   ?ecrans=portrait      a DELL turned on its side, a P2710S on its right
+//   ?ecrans=trois|quatre|eteint|un   more screens, one that's off, only one
+//   ?ecrans=refus         the core refuses to move screens
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
@@ -31,6 +34,7 @@ import type {
   SystemInfo,
   Tuning,
 } from "$lib/api/types";
+import { places, tidied, tidy } from "$lib/screens";
 import { app, type Section } from "$lib/state/app.svelte";
 
 /** A made-up picture: a sky, a sun, hills. Always the same one for a number. */
@@ -61,7 +65,7 @@ export function installMockBackend(): void {
     desktop: plasma ? "plasma" : "hyprland",
     features: plasma
       ? { primary: true, bitDepths: [0, 8, 10], liveColor: true, readOnly: null }
-      : { primary: false, bitDepths: [8, 10], liveColor: false, readOnly: null },
+      : { primary: true, bitDepths: [8, 10], liveColor: false, readOnly: null },
     // ?gpus=hybride: Ryzen laptop (Vega iGPU) + GTX 1650
     gpus: params.get("gpus") === "hybride" ? [
       { card: "card0", pciSlot: "0000:05:00.0", vendor: "amd", name: "Radeon Vega Series / Radeon Vega Mobile Series", driver: "amdgpu", driverVersion: null, bootVga: true, integrated: true, games: false },
@@ -109,6 +113,47 @@ export function installMockBackend(): void {
       iccProfile: "",
     },
   ];
+  const desk = params.get("ecrans");
+  if (desk) {
+    const like = (over: Partial<Output>): Output => ({ ...structuredClone(outputs[0]), primary: false, ...over });
+    const p2710s = like({
+      name: "DP-2",
+      label: "P2710S",
+      modes: [2560, 1920, 1680, 1600].flatMap((w, i) => [240, 165, 144, 120, 60].map((hz) => mode(w, [1440, 1080, 1050, 900][i], hz))),
+      currentMode: mode(2560, 1440, 240),
+      preferredMode: mode(2560, 1440, 240),
+      position: { x: 1080, y: 0 },
+    });
+    const dell = like({
+      name: "DP-1",
+      label: "DELL P2422H",
+      primary: true,
+      modes: [mode(1920, 1080, 60), mode(1920, 1080, 50), mode(1280, 720, 60)],
+      currentMode: mode(1920, 1080, 60),
+      preferredMode: mode(1920, 1080, 60),
+      rotation: "left",
+      vrr: null,
+      hdr: null,
+    });
+    const tv = { ...outputs[1], position: { x: 3640, y: 0 } };
+    const laptop = like({ name: "eDP-1", label: "NE156QHM", scale: 1.25, currentMode: mode(1920, 1080, 60), position: { x: 1080, y: 1440 } });
+    outputs =
+      desk === "un" ? [p2710s] : desk === "trois" ? [dell, p2710s, tv] : desk === "quatre" ? [dell, p2710s, tv, laptop] : desk === "eteint" ? [dell, p2710s, { ...tv, enabled: false }] : [dell, p2710s];
+  }
+
+  /** The main screen the player picked, by name. Off, another one stands in for it. */
+  let main = outputs.find((o) => o.primary)?.name ?? "";
+  const settle = (list: Output[]): Output[] => {
+    const lit = list.filter((o) => o.enabled);
+    const on = lit.find((o) => o.name === main) ?? lit[0];
+    const { screens } = places(lit);
+    const stand = tidied(screens) ? screens : tidy(screens);
+    const [left, top] = [Math.min(...stand.map((p) => p.x)), Math.min(...stand.map((p) => p.y))];
+    return list.map((o) => {
+      const place = stand.find((p) => p.name === o.name);
+      return { ...o, primary: lit.length > 1 && o === on, position: place ? { x: place.x - left, y: place.y - top } : o.position };
+    });
+  };
 
   /** Language the core was told (set_language). */
   let coreLang: string = params.get("lang") ?? "fr";
@@ -120,10 +165,9 @@ export function installMockBackend(): void {
   const say = (fr: string, english: string) => (coreLang === "en" ? english : fr);
 
   const neutral = { brightness: 50, contrast: 50, gamma: 1 };
-  const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = {
-    "DP-1": { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 },
-    "HDMI-A-1": { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 },
-  };
+  const colors: Record<string, { adjust: ColorAdjust; vibrance: number }> = Object.fromEntries(
+    outputs.map((o) => [o.name, { adjust: { red: { ...neutral }, green: { ...neutral }, blue: { ...neutral } }, vibrance: 50 }]),
+  );
 
   let tuning: Tuning = { powerCap: null, fans: { mode: "auto" }, gpuOffset: null, memOffset: null };
   let pending: Tuning | null = null;
@@ -257,7 +301,6 @@ export function installMockBackend(): void {
         : {
             ...o,
             enabled: c.enabled ?? o.enabled,
-            primary: c.primary ?? o.primary,
             currentMode: c.mode ?? o.currentMode,
             position: c.position ?? o.position,
             scale: c.scale ?? o.scale,
@@ -278,7 +321,14 @@ export function installMockBackend(): void {
       clearTimeout(trial?.timer);
       const before = trial?.before ?? structuredClone(outputs);
       const text = JSON.stringify(outputs);
-      (args.changes as OutputChange[]).forEach(applyChange);
+      const changes = args.changes as OutputChange[];
+      // only places and the main screen: nothing to lose the picture for, kept at once
+      const safe = changes.every((c) => Object.keys(c).every((key) => ["name", "position", "primary"].includes(key)));
+      if (safe && desk === "refus") throw say("Le bureau n'a pas voulu ranger les écrans ainsi. Rien n'a changé.", "The desktop wouldn't arrange the screens this way. Nothing changed.");
+      changes.forEach(applyChange);
+      main = changes.find((c) => c.primary)?.name ?? main;
+      outputs = settle(outputs);
+      if (safe && !trial) return { outputs, seconds: 0 };
       const changed = JSON.stringify(outputs) !== text;
       // the core leaves the window 5 s more to answer first
       const timer = setTimeout(() => ((outputs = before), (trial = null)), lateTrial ? 1_000 : (TRIAL_SECONDS + 5) * 1_000);
@@ -292,7 +342,10 @@ export function installMockBackend(): void {
         return outputs;
       }
       clearTimeout(trial.timer);
-      if (!args.keep) outputs = trial.before;
+      if (!args.keep) {
+        outputs = trial.before;
+        main = outputs.find((o) => o.primary)?.name ?? main;
+      }
       trial = null;
       return outputs;
     },

@@ -20,6 +20,7 @@ export interface Gpu {
 }
 
 export interface Features {
+  /** The player can pick the main screen. */
   primary: boolean;
   bitDepths: number[];
   liveColor: boolean;
@@ -101,10 +102,12 @@ export interface Output {
   name: string;
   label: string;
   enabled: boolean;
+  /** Exactly one of the lit screens, when there are several. */
   primary: boolean;
   modes: Mode[];
   currentMode: Mode | null;
   preferredMode: Mode | null;
+  /** On the desktop, in its own pixels (scaled and turned). */
   position: Position;
   scale: number;
   rotation: Rotation;
@@ -131,7 +134,8 @@ export interface OutputChange {
 export interface OutputsTrial {
   /** Screens as they are now. */
   outputs: Output[];
-  /** Seconds left to answer, else the screens go back by themselves. 0: nothing changed. */
+  /** Seconds left to answer, else the screens go back by themselves. 0: nothing to answer,
+   * either nothing changed or it's kept already (only places, or the main screen). */
   seconds: number;
 }
 
