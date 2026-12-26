@@ -4,7 +4,7 @@
 <script lang="ts">
   import type { Output, OutputChange } from "$lib/api/types";
   import { num, t } from "$lib/i18n.svelte";
-  import { drop, neighbour, places, positions, step, toward, type Place, type Way } from "$lib/screens";
+  import { drop, neighbour, placeable, places, positions, step, toward, type Place, type Way } from "$lib/screens";
 
   let {
     outputs,
@@ -45,17 +45,17 @@
   let dragged = false;
   let said = $state("");
 
-  const several = $derived(outputs.filter((o) => o.enabled).length > 1);
+  const several = $derived(outputs.filter(placeable).length > 1);
   const free = $derived(movable && several);
   const plan = $derived(places(outputs));
   const view = $derived(held?.plan ?? plan);
-  const lit = $derived(view.screens.filter((p) => outputs.some((o) => o.name === p.name && o.enabled)));
+  const lit = $derived(view.screens.filter((p) => outputs.some((o) => o.name === p.name && placeable(o))));
   const desk = $derived(held ? drop(lit, held.name, held.at, MAGNET / held.scale) : lit);
   const slot = $derived(held && desk.find((p) => p.name === held!.name));
   const right = (all: Place[]) => Math.max(0, ...all.map((p) => p.x + p.width));
 
-  /** Where a screen is drawn: under the pointer, in its place, or off, on the right of the
-   * others. */
+  /** Where a screen is drawn: under the pointer, in its place, or without one, on the right
+   * of the others. */
   function spot(place: Place): { x: number; y: number } {
     if (held?.name === place.name) return held.drawn;
     return desk.find((p) => p.name === place.name) ?? { x: place.x + right(desk) - right(lit), y: place.y };
@@ -67,7 +67,7 @@
 
   function down(e: PointerEvent & { currentTarget: HTMLElement }, output: Output) {
     dragged = false;
-    if (!free || !output.enabled || e.button !== 0 || !e.isPrimary) return;
+    if (!free || !placeable(output) || e.button !== 0 || !e.isPrimary) return;
     const page = (stage.closest("main") ?? document.documentElement).getBoundingClientRect();
     press = { id: e.pointerId, name: output.name, x: e.clientX, y: e.clientY, reach: e.pointerType === "mouse" ? THRESHOLD.mouse : THRESHOLD.touch, box: e.currentTarget.getBoundingClientRect(), page };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -128,7 +128,7 @@
     e.preventDefault();
     if (held) return;
     if (e.shiftKey) {
-      const next = free && output.enabled ? step(lit, output.name, way) : null;
+      const next = free && placeable(output) ? step(lit, output.name, way) : null;
       if (next) put(output.name, lit, next);
       return;
     }
@@ -162,9 +162,11 @@
   const mode = (o: Output) =>
     !o.enabled
       ? [t("Éteint", "Off")]
-      : o.currentMode
-        ? [`${o.currentMode.width} × ${o.currentMode.height}`, `${num(Math.round(o.currentMode.refreshMhz / 1000))} Hz`]
-        : [];
+      : o.mirrorOf !== null
+        ? [t(`Même image que ${label(o.mirrorOf)}`, `Same picture as ${label(o.mirrorOf)}`)]
+        : o.currentMode
+          ? [`${o.currentMode.width} × ${o.currentMode.height}`, `${num(Math.round(o.currentMode.refreshMhz / 1000))} Hz`]
+          : [];
 </script>
 
 <svelte:window onkeydowncapture={escape} onblur={stop} />
@@ -179,12 +181,12 @@
         <button
           role="radio"
           aria-checked={on}
-          aria-describedby={free && output.enabled ? `${id}-keys` : undefined}
-          aria-keyshortcuts={free && output.enabled ? "Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown" : undefined}
+          aria-describedby={free && placeable(output) ? `${id}-keys` : undefined}
+          aria-keyshortcuts={free && placeable(output) ? "Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown" : undefined}
           tabindex={on ? 0 : -1}
           data-screen={place.name}
-          class:off={!output.enabled}
-          class:free={free && output.enabled}
+          class:off={!placeable(output)}
+          class:free={free && placeable(output)}
           class:held={held?.name === place.name}
           style={vars(spot(place), place)}
           onpointerdown={(e) => down(e, output)}

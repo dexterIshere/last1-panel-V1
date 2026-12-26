@@ -15,7 +15,7 @@
   import Setting from "$lib/components/ui/Setting.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import { num, percent, t } from "$lib/i18n.svelte";
-  import { answer, atSize, changes, placed, rates, rebase, sizeKey, sizes, together } from "$lib/screens";
+  import { answer, atSize, changes, placeable, placed, rates, rebase, sizeKey, sizes, together } from "$lib/screens";
   import { app } from "$lib/state/app.svelte";
   import { spoken } from "$lib/state/spoken";
   import { onMount, tick } from "svelte";
@@ -41,8 +41,8 @@
   const off = $derived(!draft?.enabled || !!features?.readOnly);
   /** The only screen lit: it can't be turned off from here. */
   const last = $derived(!!current?.enabled && outputs.filter((o) => o.enabled).length === 1);
-  /** Several lit: one can be the main screen. */
-  const several = $derived(outputs.filter((o) => o.enabled).length > 1);
+  /** Several with their own picture: one can be the main screen. */
+  const several = $derived(outputs.filter(placeable).length > 1);
   /** The main screen the player picked, where games open. Until then, they open where the player is. */
   const main = $derived(outputs.find((o) => o.enabled && o.primary && !o.primaryByDefault));
 
@@ -215,7 +215,7 @@
           {#snippet actions()}<button class="btn" disabled={!!features?.readOnly} onclick={() => (screen.enabled = true)}>{t("L'allumer", "Turn it on")}</button>{/snippet}
         </Callout>
       {:else}
-        {#if several && current?.enabled && features?.primary}
+        {#if several && current && placeable(current) && features?.primary}
           {@const here = current}
           <Callout
             icon="jeux"

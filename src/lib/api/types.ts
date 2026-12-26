@@ -106,6 +106,8 @@ export interface Output {
   primary: boolean;
   /** `primary` only because nobody picked one: games open where the player is. */
   primaryByDefault: boolean;
+  /** The screen it shows the same picture as: it has no place of its own. */
+  mirrorOf: string | null;
   modes: Mode[];
   currentMode: Mode | null;
   preferredMode: Mode | null;

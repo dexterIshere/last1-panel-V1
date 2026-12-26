@@ -78,11 +78,14 @@ function box(o: Output): { width: number; height: number } {
   return o.rotation === "left" || o.rotation === "right" ? { width: height, height: width } : { width, height };
 }
 
+/** It has a place on the desk: lit, and not the double of another. */
+export const placeable = (o: Output) => o.enabled && o.mirrorOf === null;
+
 /** Where each screen stands, in the desktop's pixels from the top-left corner. Screens
- * that are off have no place: they go on the right. */
+ * that are off, or that double another, have no place: they go on the right. */
 export function places(outputs: Output[]): { width: number; height: number; screens: Place[] } {
-  const screens = home(outputs.filter((o) => o.enabled).map((o) => ({ name: o.name, ...o.position, ...box(o) })));
-  for (const o of outputs.filter((o) => !o.enabled)) {
+  const screens = home(outputs.filter(placeable).map((o) => ({ name: o.name, ...o.position, ...box(o) })));
+  for (const o of outputs.filter((o) => !placeable(o))) {
     screens.push({ name: o.name, x: Math.max(0, ...screens.map((s) => s.x + s.width)), y: 0, ...box(o) });
   }
   return {

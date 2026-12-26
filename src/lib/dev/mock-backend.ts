@@ -34,7 +34,7 @@ import type {
   SystemInfo,
   Tuning,
 } from "$lib/api/types";
-import { places, tidied, tidy } from "$lib/screens";
+import { placeable, places, tidied, tidy } from "$lib/screens";
 import { app, type Section } from "$lib/state/app.svelte";
 
 /** A made-up picture: a sky, a sun, hills. Always the same one for a number. */
@@ -86,6 +86,7 @@ export function installMockBackend(): void {
       enabled: true,
       primary: true,
       primaryByDefault: true,
+      mirrorOf: null,
       modes: [mode(2560, 1440, 280), mode(2560, 1440, 240), mode(2560, 1440, 165), mode(2560, 1440, 144), mode(2560, 1440, 59.951), mode(1920, 1080, 240), mode(1920, 1080, 60), mode(1280, 720, 60)],
       currentMode: mode(2560, 1440, 165),
       preferredMode: mode(2560, 1440, 280),
@@ -103,6 +104,7 @@ export function installMockBackend(): void {
       enabled: true,
       primary: false,
       primaryByDefault: false,
+      mirrorOf: null,
       modes: [mode(3840, 2160, 120), mode(3840, 2160, 60), mode(3840, 2160, 59.94), mode(1920, 1080, 120), mode(1920, 1080, 60)],
       currentMode: mode(3840, 2160, 60),
       preferredMode: mode(3840, 2160, 60),
@@ -131,6 +133,7 @@ export function installMockBackend(): void {
       label: "DELL P2422H",
       primary: true,
       primaryByDefault: true,
+      mirrorOf: null,
       modes: [mode(1920, 1080, 60), mode(1920, 1080, 50), mode(1280, 720, 60)],
       currentMode: mode(1920, 1080, 60),
       preferredMode: mode(1920, 1080, 60),
@@ -141,7 +144,7 @@ export function installMockBackend(): void {
     const tv = { ...outputs[1], position: { x: 3640, y: 0 } };
     const laptop = like({ name: "eDP-1", label: "NE156QHM", scale: 1.25, currentMode: mode(1920, 1080, 60), position: { x: 1080, y: 1440 } });
     outputs =
-      desk === "un" ? [p2710s] : desk === "trois" ? [dell, p2710s, tv] : desk === "quatre" ? [dell, p2710s, tv, laptop] : desk === "eteint" ? [dell, p2710s, { ...tv, enabled: false }] : [dell, p2710s];
+      desk === "un" ? [p2710s] : desk === "trois" ? [dell, p2710s, tv] : desk === "quatre" ? [dell, p2710s, tv, laptop] : desk === "eteint" ? [dell, p2710s, { ...tv, enabled: false }] : desk === "double" ? [dell, p2710s, { ...tv, mirrorOf: "DP-2", position: p2710s.position }] : [dell, p2710s];
   }
 
   /** The main screen the player picked, by name. Off, another one stands in for it. */
@@ -149,7 +152,7 @@ export function installMockBackend(): void {
   /** ?principal=choisi: the player picked it already. */
   let picked = params.get("principal") === "choisi";
   const settle = (list: Output[]): Output[] => {
-    const lit = list.filter((o) => o.enabled);
+    const lit = list.filter(placeable);
     const on = lit.find((o) => o.name === main) ?? lit[0];
     const { screens } = places(lit);
     const stand = tidied(screens) ? screens : tidy(screens);

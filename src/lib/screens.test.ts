@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Output, OutputChange } from "$lib/api/types";
-import { answer, atSize, changes, drop, neighbour, placed, places, positions, rates, rebase, sizes, step, tidied, tidy, together, toward, type Place } from "./screens";
+import { answer, atSize, changes, drop, neighbour, placeable, placed, places, positions, rates, rebase, sizes, step, tidied, tidy, together, toward, type Place } from "./screens";
 
 const mode = (width: number, height: number, hz: number) => ({ width, height, refreshMhz: hz * 1000 });
 const screen = (over: Partial<Output> = {}): Output => ({
@@ -9,6 +9,7 @@ const screen = (over: Partial<Output> = {}): Output => ({
   enabled: true,
   primary: false,
   primaryByDefault: false,
+  mirrorOf: null,
   modes: [mode(1920, 1080, 60), mode(2560, 1440, 144), mode(2560, 1440, 280), mode(1920, 1080, 240)],
   currentMode: mode(2560, 1440, 144),
   preferredMode: mode(2560, 1440, 144),
@@ -105,6 +106,14 @@ test("several moves in a row: the last place and the last main screen win", () =
     [1080, false],
     [0, true],
   ]);
+});
+
+test("a screen doubling another has no place: drawn on the right, never sent", () => {
+  const desk = [screen(), screen({ name: "DP-2", position: { x: 2560, y: 0 } }), screen({ name: "HDMI-A-1", mirrorOf: "DP-1" })];
+  expect(desk.map(placeable)).toEqual([true, true, false]);
+  expect(places(desk).screens.map((p) => [p.name, p.x])).toEqual([["DP-1", 0], ["DP-2", 2560], ["HDMI-A-1", 5120]]);
+  const lit = places(desk.filter(placeable)).screens;
+  expect(positions(lit, drop(lit, "DP-2", { x: -2000, y: 0 }, 0))?.map((c) => c.name).sort()).toEqual(["DP-1", "DP-2"]);
 });
 
 test("nobody picked the main screen: moving one doesn't pick it, clicking does", () => {
