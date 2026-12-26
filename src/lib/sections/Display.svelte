@@ -220,11 +220,11 @@
           <Callout
             icon="jeux"
             title={here === main
-              ? t("Les jeux s'ouvrent sur cet écran", "Games open on this screen")
+              ? t("Les jeux Steam et Windows s'ouvrent sur cet écran", "Steam and Windows games open on this screen")
               : main
                 ? main.label !== here.label
-                  ? t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)
-                  : t("Les jeux s'ouvrent sur l'autre écran, marqué Principal", "Games open on the other screen, marked Main")
+                  ? t(`Les jeux Steam et Windows s'ouvrent sur ${main.label}`, `Steam and Windows games open on ${main.label}`)
+                  : t("Les jeux Steam et Windows s'ouvrent sur l'autre écran, marqué Principal", "Steam and Windows games open on the other screen, marked Main")
                 : t("Les jeux s'ouvrent sur l'écran où vous êtes", "Games open on the screen you're on")}
           >
             {#snippet actions()}
