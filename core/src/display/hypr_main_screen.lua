@@ -4,10 +4,10 @@
 -- donné à un écran, `cursor.default_monitor`. Last1 Panel remet ce fichier.
 local dir, program = @DOSSIER@, @PROGRAMME@
 
-local function read(path)
+local function read(path, size)
     local file = io.open(path, "r")
     if not file then return "" end
-    local all = file:read("a")
+    local all = file:read(size or "a")
     file:close()
     return all or ""
 end
@@ -24,32 +24,52 @@ for line in text("last1-panel-ecran-principal.txt"):gmatch("[^\n]+") do
 end
 if not connector then return end
 
--- ce que le joueur a écrit, sans les commentaires
-local lua = (text("hyprland.lua") .. "\n" .. text("last1-panel-perso.lua")):gsub("%-%-[^\n]*", "")
-local conf = "\n" .. text("monitors.conf") .. "\n" .. text("workspaces.conf")
-local own_start = lua:find("workspace_rule", 1, true) or lua:find("default_monitor", 1, true) or conf:find("\n%s*workspace%s*=")
+-- Ce que le joueur a écrit, sans les commentaires, avec les fichiers qu'il charge par
+-- `require` : ses règles qui rangent une fenêtre sur un écran ou un bureau (ce
+-- qu'elles visent), et s'il décide lui-même où la session commence.
+local theirs, own_start
+local function learn()
+    local lua, files, known = "", { "hyprland.lua", "last1-panel-perso.lua" }, {}
+    local function add(module)
+        if known[module] or module:find("last1-panel", 1, true) then return end
+        known[module] = true
+        module = module:gsub("^~/", (os.getenv("HOME") or "~") .. "/")
+        local path = module:find("^%.?%.?/") and module or module:gsub("%.", "/")
+        for _, ending in ipairs({ "", ".lua", "/init.lua" }) do files[#files + 1] = path .. ending end
+    end
+    for module in pairs(package.loaded) do add(tostring(module)) end
+    for _, file in ipairs(files) do
+        local its = read(file:sub(1, 1) == "/" and file or dir .. file):gsub("%-%-[^\n]*", "")
+        lua = lua .. "\n" .. its
+        for module in its:gmatch("%f[%w_]require[%s,(]*[\"']([^\"'\n]+)[\"']") do add(module) end
+    end
+    local conf = "\n" .. text("monitors.conf") .. "\n" .. text("workspaces.conf")
+    own_start = lua:find("workspace_rule", 1, true) or lua:find("default_monitor", 1, true) or conf:find("\n%s*workspace%s*=")
 
--- ses règles qui rangent une fenêtre sur un écran ou un bureau : ce qu'elles visent
-local theirs = {}
-for rule in lua:gmatch("window_rule%s*(%b())") do
-    local target = rule:match("%f[%w_]match%s*=%s*(%b{})") or ""
-    local from, to = rule:find(target, 1, true)
-    local what = target == "" and rule or rule:sub(1, from - 1) .. rule:sub(to + 1)
-    if what:find("%f[%w_]monitor%s*=") or what:find("%f[%w_]workspace%s*=") then theirs[#theirs + 1] = target end
+    theirs = {}
+    for rule in lua:gmatch("window_rule%s*(%b())") do
+        local target = rule:match("%f[%w_]match%s*=%s*(%b{})") or ""
+        local from, to = rule:find(target, 1, true)
+        local what = target == "" and rule or rule:sub(1, from - 1) .. rule:sub(to + 1)
+        if what:find("%f[%w_]monitor%s*=") or what:find("%f[%w_]workspace%s*=") then theirs[#theirs + 1] = target end
+    end
 end
 
 -- cette expression peut-elle désigner ce nom, en entier ? Dans le doute, oui
-local any, dot = "\1", "\2"
+local any, digits = "\1", "\2"
 local function may(shape, name)
     shape = shape:gsub("%(%?i%)", ""):gsub("%(%?i?:", "(")
     if shape:find("^negative:") or shape:find("(?", 1, true) or shape:find("%)[%?%*%+{]") then return true end
-    shape = shape:gsub("\\+%.", dot):gsub("\\+%a", any):gsub("\\+", ""):gsub("%[.-%]", any)
+    -- « steam_app_[0-9]+ » ne vise pas « steam_app_default »
+    shape = shape:gsub("\\+d", digits):gsub("%[0%-9%]", digits):gsub("%[%[:digit:%]%]", digits)
+    shape = shape:gsub(digits .. "[%?%*%+]", digits):gsub(digits .. "%b{}", digits)
+    shape = shape:gsub("\\+.", any):gsub("%[:%a+:%]", ""):gsub("%[.-%]", any)
     shape = shape:gsub(".%b{}", any):gsub(".[%?%*]", any):gsub("%+", any):gsub("%.", any):gsub("[%^%$]", "")
     shape = shape:match("^%((.*)%)$") or shape
     -- « a(b|c) » : chaque morceau n'importe où
     local loose = shape:find("[%(%)]") and any or ""
     for choice in (shape:gsub("[%(%)]", any) .. "|"):gmatch("([^|]*)|") do
-        local exact = choice:lower():gsub("%p", "%%%0"):gsub(any, ".*"):gsub(dot, "%%.")
+        local exact = choice:lower():gsub("%p", "%%%0"):gsub(any, ".*"):gsub(digits, "%%d*")
         if name:lower():find("^" .. loose:gsub(any, ".*") .. exact .. loose:gsub(any, ".*") .. "$") then return true end
     end
     return false
@@ -84,32 +104,54 @@ local function main()
     return same or there
 end
 
--- Un jeu, comme pour last1-panel-cli (core/src/games/screen.rs) : à son nom, ou parce
--- que Steam l'a lancé. Jamais un lanceur, ni un programme du système (navigateur
--- ouvert par un jeu).
-local shapes = { "^steam_app_", "^gamescope$", "^osu!$", "^minecraft%*?$", "^minecraft%*? [0-9]" }
+-- À quel jeu est cette fenêtre, comme pour last1-panel-cli (game_of,
+-- core/src/games/screen.rs) : à son nom, ou parce que Steam l'a lancée. Jamais un
+-- lanceur, même quand Proton donne à sa fenêtre le nom du jeu, ni un programme du
+-- système (navigateur ouvert par un jeu).
+local shapes = { "%.exe$", "^gamescope$", "^osu!$", "^org%.vinegarhq%.sober$", "^minecraft%*?$", "^minecraft%*? [0-9]" }
 local launchers = {
-    ["battle.net"] = true, eadesktop = true, galaxyclient = true, riotclientservices = true, riotclientux = true,
-    steam = true, steamwebhelper = true, ubisoftconnect = true, upc = true, uplaywebcore = true,
+    ["battle.net"] = true, eadesktop = true, galaxyclient = true, heroic = true, hyp = true, itch = true, lutris = true,
+    origin = true, riotclientservices = true, riotclientux = true, socialclubhelper = true, steam = true,
+    steamwebhelper = true, ubisoftconnect = true, upc = true, uplaywebcore = true, wgc = true,
 }
+local function launcher(name) return launchers[name] or name:find("launcher", 1, true) ~= nil end
+local function windows_program(pid)
+    local left = 3
+    for argument in read("/proc/" .. pid .. "/cmdline"):lower():gmatch("[^\0]+") do
+        local name = argument:match("([^/\\]*)%.exe$")
+        if name then return name end
+        left = left - 1
+        if left == 0 then break end
+    end
+    return ""
+end
 local function from_steam(pid)
-    local program_file = read("/proc/" .. pid .. "/maps"):match("^[^\n]-%s(/[^\n]*)") or ""
+    -- son programme : le premier fichier cité (un navigateur réserve de la mémoire avant)
+    local program_file = read("/proc/" .. pid .. "/maps", 65536):match("%s(/[^\n]*)") or ""
     for _, system in ipairs({ "/usr/", "/opt/", "/app/", "/snap/" }) do
         if program_file:sub(1, #system) == system then return false end
     end
     for _ = 1, 64 do
-        if read("/proc/" .. pid .. "/cmdline"):find("%cSteamLaunch%cAppId=[1-9]") then return true end
+        local app = read("/proc/" .. pid .. "/cmdline"):match("\0SteamLaunch\0AppId=([1-9][^\0]*)")
+        if app then return "appid=" .. app end
         pid = tonumber(read("/proc/" .. pid .. "/status"):match("\nPPid:%s*(%d+)")) or 0
         if pid <= 1 then break end
     end
     return false
 end
 local function game(window)
-    local class = (window.class or ""):lower()
-    for _, shape in ipairs(shapes) do if class:match(shape) then return true end end
-    local windows = class:match("^(.*)%.exe$")
-    if launchers[windows or ""] or class:find("launcher", 1, true) then return false end
-    return windows ~= nil or from_steam(math.tointeger(window.pid) or 0)
+    local class, pid = (window.class or ""):lower(), math.tointeger(window.pid) or 0
+    local app = class:match("^steam_app_(.*)")
+    if app then
+        local name = windows_program(pid)
+        if launcher(name) then return false end
+        -- un jeu ajouté à Steam ou lancé sans lui : son lanceur et d'autres jeux
+        -- peuvent porter le même numéro
+        return app:find("^[1-9]%d*$") and #app < 8 and class or class .. " " .. name
+    end
+    if launcher(class:match("^(.*)%.exe$") or class) then return false end
+    for _, shape in ipairs(shapes) do if class:find(shape) then return class end end
+    return from_steam(pid)
 end
 
 -- la session commence sur l'écran principal, dès qu'il est là (un écran lent peut
@@ -125,25 +167,27 @@ local function begin(screen)
     hl.dispatch(hl.dsp.focus({ monitor = screen.name }))
 end
 
--- Le joueur ne range rien lui-même : les jeux reconnus à leur nom s'ouvrent tout de
--- suite au bon endroit. Un jeu qu'il a mis ailleurs y garde ses autres fenêtres.
+-- Le joueur ne range rien lui-même : les jeux que leur nom suffit à reconnaître
+-- s'ouvrent tout de suite au bon endroit. Un jeu qu'il a mis ailleurs y garde ses
+-- autres fenêtres.
 local rule, on
 local function lead(screen, elsewhere)
     if #theirs > 0 then return end
     if on ~= screen.name then
         on = screen.name
-        local named = [[^(steam_app_.*|gamescope|osu!|[Mm]inecraft\*?( [0-9].*)?)$]]
+        local named = [[^(steam_app_[1-9][0-9]{0,6}|gamescope|osu!|org\.vinegarhq\.Sober|[Mm]inecraft\*?( [0-9].*)?)$]]
         rule = hl.window_rule({ name = "last1-panel-ecran-principal", match = { class = named }, monitor = on })
     end
     if elsewhere == rule:is_enabled() then rule:set_enabled(not elsewhere) end
 end
 
--- les fenêtres déjà vues, et si ce sont des jeux
+-- les fenêtres déjà vues, et à quel jeu elles sont
 local seen
 local function look()
+    if not theirs then learn() end
     local screen = main()
     if screen then begin(screen) end
-    local now, new, elsewhere = {}, {}, false
+    local now, new, elsewhere = {}, {}, {}
     for _, window in ipairs(hl.get_windows()) do
         local id = window.stable_id
         local known = seen and seen[id]
@@ -152,7 +196,7 @@ local function look()
         if now[id] and seen and known == nil then
             new[#new + 1] = window
         elseif now[id] and screen and window.monitor and window.monitor.name ~= screen.name then
-            elsewhere = true
+            elsewhere[now[id]] = true
         end
     end
     seen = now
@@ -162,15 +206,17 @@ local function look()
         return
     end
     for _, window in ipairs(new) do
-        if not elsewhere and window.monitor and window.monitor.name ~= screen.name and not placed_by_player(window) then
+        local its = elsewhere[now[window.stable_id]]
+        if not its and window.monitor and window.monitor.name ~= screen.name and not placed_by_player(window) then
             hl.dispatch(hl.dsp.window.move({ monitor = screen.name, window = window, follow = true }))
         end
     end
-    lead(screen, elsewhere)
+    lead(screen, next(elsewhere) ~= nil)
 end
 
 -- Juste après l'événement, jamais pendant : Hyprland en envoie encore en se fermant,
--- et lire ses fenêtres à ce moment-là le ferait planter.
+-- et lire ses fenêtres à ce moment-là le ferait planter. Au chargement aussi : ce que
+-- le joueur charge après ce fichier compte autant.
 local asked = false
 local function soon()
     if asked then return end
@@ -178,7 +224,7 @@ local function soon()
     hl.timer(function() asked = false look() end, { timeout = 1, type = "oneshot" })
 end
 
-look()
+soon()
 hl.on("hyprland.start", function() since = os.time() soon() end)
 for _, event in ipairs({
     "monitor.added", "monitor.removed", "window.open", "window.destroy", "window.move_to_workspace", "workspace.move_to_monitor",

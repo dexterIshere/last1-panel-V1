@@ -277,9 +277,19 @@ impl Panel {
             return Err(CoreError::message(t("Gardez au moins un écran allumé.", "Keep at least one screen on.")));
         }
         let lit: Vec<String> = after.iter().filter(|o| o.enabled).map(|o| o.name.clone()).collect();
+        let mut freed = Vec::new();
         for output in &mut after {
-            // nothing left to show the same as
-            output.mirror_of = output.mirror_of.take().filter(|source| lit.contains(source));
+            // the one it shows is back, or it has nothing left to show the same as:
+            // it takes its place
+            let shown = output.mirror_of.take();
+            output.mirror_of = output.twin_of.clone().filter(|source| lit.contains(source));
+            if output.enabled
+                && output.mirror_of.is_none()
+                && let Some(place) = before.iter().find(|o| Some(&o.name) == shown.as_ref()).map(|o| o.position)
+            {
+                output.position = place;
+                freed.push(output.name.clone());
+            }
         }
         if let Some(main) = main {
             if !lit.contains(&main) {
@@ -296,7 +306,20 @@ impl Panel {
         let by_hand = changes.iter().any(|change| change.position.is_some() && source(&change.name).is_none());
         crate::display::model::relayout(before, &mut after);
         crate::display::model::tidy(before, &mut after, by_hand);
-        Ok(crate::display::model::diff(before, &after))
+        let mut whole = crate::display::model::diff(before, &after);
+        // said even when it looks the same: the desktop only knew the place of the
+        // screen it showed
+        for output in after.iter().filter(|output| freed.contains(&output.name)) {
+            match whole.iter_mut().find(|change| change.name == output.name) {
+                Some(change) => change.position = Some(output.position),
+                None => whole.push(OutputChange {
+                    name: output.name.clone(),
+                    position: Some(output.position),
+                    ..Default::default()
+                }),
+            }
+        }
+        Ok(whole)
     }
 
     fn is_ours(&self, path: &str) -> bool {

@@ -401,6 +401,58 @@ mod tests {
         assert_eq!(panel.outputs().unwrap()[1].position.x, 2560);
     }
 
+    /// Last1 Panel on Plasma with these screens, as kscreen-doctor gives them.
+    fn plasma(outputs: serde_json::Value) -> (tempfile::TempDir, Panel, Arc<crate::exec::FakeExec>) {
+        let screens = serde_json::json!({ "outputs": outputs }).to_string();
+        let exec = Arc::new(crate::exec::FakeExec::new().on("kscreen-doctor", &screens));
+        let dir = tempfile::tempdir().unwrap();
+        let kde = crate::display::kde::Kde::new(exec.clone(), dir.path().join("sys"));
+        let panel = Panel::with(
+            exec.clone(),
+            Desktop::Plasma,
+            SysPaths { sys: dir.path().join("sys"), pci_ids: vec![] },
+            dir.path().join("settings.json"),
+            dir.path().join("icc"),
+            Some(Box::new(kde)),
+        );
+        (dir, panel, exec)
+    }
+
+    /// What kscreen-doctor was asked to change.
+    fn orders(exec: &crate::exec::FakeExec) -> Vec<String> {
+        exec.calls().into_iter().map(|(_, args)| args.join(" ")).filter(|args| args != "-j").collect()
+    }
+
+    /// HDMI-A-1 shows what DP-1 does, DP-2 next to them: DP-1 off, then back on.
+    #[test]
+    fn a_duplicated_screen_turned_off_then_on_leaves_no_hole_on_plasma() {
+        let turn = |tv: u32, on: bool, next: i32| {
+            let screen = |id: u32, name: &str, on: bool, x: i32, w: u32, source: u32| {
+                serde_json::json!({
+                    "id": id, "name": name, "connected": true, "enabled": on, "priority": 4 - id, "currentModeId": "1",
+                    "modes": [{ "id": "1", "refreshRate": 60.0, "size": { "width": w, "height": 1440 } }],
+                    "pos": { "x": x, "y": 0 }, "scale": 1.0, "rotation": 1, "replicationSource": source
+                })
+            };
+            let (_dir, panel, exec) = plasma(serde_json::json!([
+                screen(1, "DP-1", !on, 0, 2560, 0),
+                screen(2, "HDMI-A-1", true, 0, tv, 1),
+                screen(3, "DP-2", true, next, 1920, 0),
+            ]));
+            let change = OutputChange { name: "DP-1".into(), enabled: Some(on), ..Default::default() };
+            let kept = panel.whole_change(&panel.outputs().unwrap(), std::slice::from_ref(&change)).unwrap();
+            assert!(panel.try_outputs(&[change], Owner::this_process()).unwrap());
+            assert_eq!(orders(&exec).len(), 1);
+            let places = kept.into_iter().filter_map(|c| Some((c.name, c.position?.x)));
+            places.map(|(name, x)| format!("{name} {x}")).collect::<Vec<_>>()
+        };
+        // as wide as the other one, then not: DP-2 follows it, and goes back
+        assert_eq!(turn(2560, false, 2560), ["HDMI-A-1 0"]);
+        assert!(turn(2560, true, 2560).is_empty(), "KWin puts the TV back where it was by itself");
+        assert_eq!(turn(1920, false, 2560), ["DP-2 1920", "HDMI-A-1 0"]);
+        assert_eq!(turn(1920, true, 1920), ["DP-2 2560"]);
+    }
+
     /// The desktop of the one who asked for it, on Plasma: upright on the left,
     /// the 240 Hz one on the right.
     #[test]
@@ -416,28 +468,10 @@ mod tests {
             })
         };
         let plasma = |scale: f64| {
-            let outputs = [
+            plasma(serde_json::json!([
                 screen("DP-1", 1, 0, (1920, 1080, 60.0), 2, 1.0),
                 screen("DP-2", 2, 1080, (2560, 1440, 240.0), 1, scale),
-            ];
-            let exec = Arc::new(
-                crate::exec::FakeExec::new()
-                    .on("kscreen-doctor", &serde_json::json!({ "outputs": outputs }).to_string()),
-            );
-            let dir = tempfile::tempdir().unwrap();
-            let kde = crate::display::kde::Kde::new(exec.clone(), dir.path().join("sys"));
-            let panel = Panel::with(
-                exec.clone(),
-                Desktop::Plasma,
-                SysPaths { sys: dir.path().join("sys"), pci_ids: vec![] },
-                dir.path().join("settings.json"),
-                dir.path().join("icc"),
-                Some(Box::new(kde)),
-            );
-            (dir, panel, exec)
-        };
-        let orders = |exec: &crate::exec::FakeExec| {
-            exec.calls().into_iter().map(|(_, args)| args.join(" ")).filter(|args| args != "-j").collect::<Vec<_>>()
+            ]))
         };
         let at = |name: &str, x: i32| OutputChange {
             name: name.into(),

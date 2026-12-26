@@ -618,6 +618,8 @@ impl Hyprland {
             .or(current)
             .filter(|mode| mode.width > 0);
         let vrr = extra("vrr").and_then(|v| v.parse().ok()).unwrap_or(default_vrr);
+        let shown = monitors.iter().find(|other| monitor.mirror_of == other.id.to_string());
+        let twin = twin(monitor, rule.as_ref(), monitors);
 
         Output {
             name: monitor.name.clone(),
@@ -628,14 +630,11 @@ impl Hyprland {
             enabled: !monitor.disabled,
             primary: false,
             primary_by_default: false,
-            // off, its rule says what it'll do once back on
-            mirror_of: monitors
-                .iter()
-                .find(|other| match extra("mirror").filter(|_| monitor.disabled) {
-                    Some(name) => *name == other.name || name.strip_prefix("desc:") == Some(&other.description),
-                    None => monitor.mirror_of == other.id.to_string(),
-                })
+            // off, it'll be one again once back on
+            mirror_of: shown
+                .or(twin.filter(|other| monitor.disabled && !other.disabled))
                 .map(|other| other.name.clone()),
+            twin_of: twin.map(|other| other.name.clone()),
             preferred_mode: modes.first().cloned(),
             modes,
             current_mode,
@@ -689,7 +688,7 @@ impl Hyprland {
         let resized = after.current_mode != before.current_mode || after.scale != before.scale;
         // a new size goes with its place, or the neighbours end up on top of it
         let placed = resized
-            || also == Also::PlaceAndSize
+            || matches!(also, Also::PlaceAndSize | Also::Size)
             || after.position != before.position
             || after.rotation != before.rotation;
         if (resized || placed && !turned_on || rule.mode.is_empty())
@@ -700,7 +699,9 @@ impl Hyprland {
         let position = format!("{}x{}", after.position.x, after.position.y);
         // its old place may be taken since
         let taken = turned_on && !rule.position.starts_with("auto") && rule.position != position;
-        let arranged = before.mirror_of.is_none() && (placed || taken || also != Also::Nothing);
+        // a duplicate has none, see `plan`
+        let arranged =
+            matches!(also, Also::Place | Also::PlaceAndSize) || before.mirror_of.is_none() && (placed || taken);
         if arranged || rule.position.is_empty() {
             rule.position = position;
         }
@@ -760,7 +761,8 @@ impl Hyprland {
     /// rules that change. `tried`: the rules on screen for a try, kept as they are.
     fn plan(&self, before: &[Output], changes: &[OutputChange], tried: &str) -> CoreResult<Plan> {
         let monitors = self.monitors()?;
-        let mut plan = Plan { file: self.file()?, colours: self.colours()?, rules: Vec::new(), main: None };
+        let mut plan =
+            Plan { file: self.file()?, colours: self.colours()?, rules: Vec::new(), main: None, reunited: false };
         let described = |name: &str| monitors.iter().find(|m| m.name == name).map_or("", |m| &m.description);
 
         // Hyprland lines up screens in `auto` after all those with a place:
@@ -786,21 +788,36 @@ impl Hyprland {
 
             let rule = plan.file.applied(&output.name, description).map(Rule::sane);
             let name = rule.as_ref().map_or(&output.name, |rule| &rule.name).clone();
+            // the one it duplicates comes back
+            let twin = monitors.iter().find(|m| m.name == output.name).and_then(|m| twin(m, rule.as_ref(), &monitors));
+            let again = output.enabled
+                && twin.is_some_and(|twin| changes.iter().any(|c| c.name == twin.name && c.enabled == Some(true)));
+            plan.reunited |= again;
             let loose = rule.is_none_or(|rule| rule.position.is_empty() || rule.position.starts_with("auto"));
             // one being turned off already is by the time it's kept
             let there = output.enabled && monitors.iter().any(|m| m.name == output.name);
+            // a duplicate is only given a place when what it showed goes off
+            let freed = output.mirror_of.is_some() && change.is_some_and(|change| change.position.is_some());
             let also = match places && there {
-                true if unread => Also::PlaceAndSize,
-                true if loose && output.mirror_of.is_none() => Also::Place,
+                true if unread && (freed || output.mirror_of.is_none()) => Also::PlaceAndSize,
+                true if unread => Also::Size,
+                true if freed || loose && output.mirror_of.is_none() => Also::Place,
                 _ => Also::Nothing,
             };
             let nothing = OutputChange { name: output.name.clone(), ..Default::default() };
             let asked = change.is_some_and(|change| OutputChange { primary: None, ..change.clone() } != nothing);
             let mut rule = match tried.rule(&name) {
                 Some(rule) if !asked => rule,
-                _ if asked || also != Also::Nothing => self.rule_for(output, &after, &plan.file, description, also),
+                _ if asked || again || also != Also::Nothing => {
+                    self.rule_for(output, &after, &plan.file, description, also)
+                }
                 _ => continue,
             };
+            // a duplicate again: the place it was given goes, or it would leave a hole
+            // the day the other one is unplugged
+            if again {
+                rule.position = "auto".into();
+            }
 
             // Hyprland drops HDR for a color profile: it waits aside
             if rule.is_hdr() {
@@ -889,11 +906,22 @@ impl Hyprland {
     }
 }
 
+/// The screen this one duplicates. Hyprland forgets it as soon as one of the two is
+/// off, the rule doesn't.
+fn twin<'a>(monitor: &Monitor, rule: Option<&Rule>, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
+    let shown = monitors.iter().find(|other| monitor.mirror_of == other.id.to_string());
+    shown.or_else(|| {
+        let name = rule?.extra("mirror")?;
+        monitors.iter().find(|other| name == other.name || name.strip_prefix("desc:") == Some(&other.description))
+    })
+}
+
 /// What a rule says about a screen that didn't change (`Hyprland::rule_for`).
 #[derive(Clone, Copy, PartialEq)]
 enum Also {
     Nothing,
     Place,
+    Size,
     PlaceAndSize,
 }
 
@@ -903,6 +931,9 @@ struct Plan {
     colours: BTreeMap<String, String>,
     rules: Vec<Rule>,
     main: Option<Main>,
+    /// A screen that another one duplicates is turned on: up to 0.56, Hyprland only
+    /// puts the two back together when it loads its files.
+    reunited: bool,
 }
 
 /// Screens that are off keep the place they had (`model::tidy` has the others make
@@ -1030,15 +1061,16 @@ impl DisplayBackend for Hyprland {
             if !plan.rules.is_empty() {
                 self.write(&plan)?;
             }
-            plan.main.iter().try_for_each(|main| self.write_main(main))
+            plan.main.iter().try_for_each(|main| self.write_main(main))?;
+            Ok(plan.reunited)
         });
         self.end_try()?;
         // 0.57 and up: from the try to the file, nothing moves on screen
-        if self.lua() || written.is_err() {
+        if self.lua() || *written.as_ref().unwrap_or(&true) {
             self.reload()?;
         }
         self.show_main();
-        written
+        written.map(drop)
     }
 
     /// Nothing was written: the files still have the screens as they were.
@@ -1096,7 +1128,7 @@ impl DisplayBackend for Hyprland {
         if !aside {
             self.hyprctl(&["keyword", "monitor", &rule.arguments()])?;
         }
-        self.write(&Plan { file, colours, rules: Vec::new(), main: None })?;
+        self.write(&Plan { file, colours, rules: Vec::new(), main: None, reunited: false })?;
         if self.lua() {
             self.reload()?;
         }
@@ -1110,7 +1142,13 @@ impl DisplayBackend for Hyprland {
         let mut colours = self.colours()?;
         let mut changed = file.repair(self.default_vrr() == 3, &mut colours);
         if changed {
-            self.write(&Plan { file: file.clone(), colours: colours.clone(), rules: Vec::new(), main: None })?;
+            self.write(&Plan {
+                file: file.clone(),
+                colours: colours.clone(),
+                rules: Vec::new(),
+                main: None,
+                reunited: false,
+            })?;
         }
         if !self.lua() {
             return Ok(());
@@ -1258,16 +1296,19 @@ mod tests {
     }
 
     /// What our main screen script does in Hyprland 0.57 with these screens
-    /// ("name description"), then `steps`. `None` without a Lua to run it.
+    /// ("name description"), then `steps`, those before "LOAD" ahead of it
+    /// (`then_load`: what the player's files load after it).
+    /// `None` without a Lua to run it.
     fn session(dir: &tempfile::TempDir, screens: &[(&str, &str)], steps: &str) -> Option<Vec<String>> {
         let quoted = super::super::hypr_lua::string;
         let screens: Vec<String> =
             screens.iter().map(|(n, d)| format!("{{ name = {}, description = {} }}", quoted(n), quoted(d))).collect();
         let test = dir.path().join("test.lua");
+        let (ahead, steps) = steps.split_once("LOAD").unwrap_or(("", steps));
         fs::write(
             &test,
             format!(
-                "{}\nscreens = {{ {} }}\ndofile({})\n{steps}\n",
+                "{}\nscreens = {{ {} }}\n{ahead}\ndofile({})\nif then_load then then_load() end run()\n{steps}\n",
                 include_str!("../../tests/fixtures/hyprland-stub.lua"),
                 screens.join(", "),
                 quoted(&dir.path().join(MAIN_SCRIPT).to_string_lossy())
@@ -1499,6 +1540,207 @@ mod tests {
         assert!(conf(&dir).contains("monitor = DP-2, 2560x1440@240, 0x0, 1.25, mirror, DP-1\n"), "{}", conf(&dir));
     }
 
+    /// Name, description, mode and place of each screen Hyprland has with this
+    /// monitors.conf, and the one it duplicates: rules with a place first, `auto`
+    /// ones at the end, a duplicate where the other one is as long as it's on.
+    fn hyprland(conf: &str, screens: &[(&str, (u32, u32), f64)], last: &[Output]) -> String {
+        let file = MonitorsFile::parse(conf);
+        let rule = |name: &str| file.applied(name, name);
+        let on = |name: &str| rule(name).is_none_or(|rule| !rule.disabled);
+        let source = |name: &str| {
+            let of = rule(name)?.extra("mirror")?.to_string();
+            screens.iter().position(|screen| screen.0 == of && on(&of))
+        };
+        let scale = |name: &str, own: f64| rule(name).and_then(|rule| rule.scale.parse().ok()).unwrap_or(own);
+        let mut at: BTreeMap<&str, (i32, i32)> = BTreeMap::new();
+        let mut end = 0;
+        for auto in [false, true] {
+            for (name, size, own) in screens.iter().filter(|(name, ..)| on(name) && source(name).is_none()) {
+                let place = rule(name).map(|rule| rule.position).unwrap_or_else(|| "auto".into());
+                let place = place.split_once('x').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                if place.is_none() == auto {
+                    let place = place.unwrap_or((end, 0));
+                    at.insert(name, place);
+                    end = end.max(place.0 + (f64::from(size.0) / scale(name, *own)) as i32);
+                }
+            }
+        }
+        let all: Vec<String> = screens
+            .iter()
+            .enumerate()
+            .map(|(id, (name, size, own))| {
+                let twin = source(name).filter(|_| on(name));
+                let old =
+                    last.iter().find(|output| output.name == *name).map_or((0, 0), |o| (o.position.x, o.position.y));
+                let place = twin.map_or_else(|| at.get(name), |of| at.get(screens[of].0)).copied().unwrap_or(old);
+                monitor(name, name, (size.0, size.1, 60.0), place, scale(name, *own), 0)
+                    .replacen('{', &format!("{{\"id\":{id},"), 1)
+                    .replace("\"disabled\":false", &format!("\"disabled\":{}", !on(name)))
+                    .replace(
+                        "\"mirrorOf\":\"none\"",
+                        &twin.map_or("\"mirrorOf\":\"none\"".into(), |of| format!("\"mirrorOf\":\"{of}\"")),
+                    )
+            })
+            .collect();
+        format!("[{}]", all.join(","))
+    }
+
+    /// The desktop is in one piece, nothing on top of anything else.
+    fn in_one_piece(outputs: &[Output]) -> bool {
+        let boxes: Vec<[i32; 4]> = outputs
+            .iter()
+            .map(|o| (o.position.x, o.position.y, o.logical_size()))
+            .map(|(x, y, (w, h))| [x, y, x + w, y + h])
+            .collect();
+        let common =
+            |a: &[i32; 4], b: &[i32; 4]| [0, 1].map(|axis| a[axis + 2].min(b[axis + 2]) - a[axis].max(b[axis]));
+        let mut reached = vec![0];
+        for turn in 0..boxes.len() {
+            let Some(&from) = reached.get(turn) else { return false };
+            for to in 0..boxes.len() {
+                let [x, y] = common(&boxes[from], &boxes[to]);
+                if to != from && x > 0 && y > 0 {
+                    return false;
+                }
+                if !reached.contains(&to) && (x == 0 && y > 0 || y == 0 && x > 0) {
+                    reached.push(to);
+                }
+            }
+        }
+        true
+    }
+
+    /// Changes kept one after the other from this monitors.conf: what's on after
+    /// each, without the duplicates, and what monitors.conf says at the end.
+    fn after_each(
+        lua: bool,
+        start: &str,
+        screens: &[(&str, (u32, u32), f64)],
+        changes: &[OutputChange],
+    ) -> (Vec<Vec<Output>>, String) {
+        let (dir, _fake, _) = if lua { setup_lua(Some(start)) } else { setup(Some(start)) };
+        let mut last = Vec::new();
+        let mut seen = Vec::new();
+        for change in std::iter::once(None).chain(changes.iter().map(Some)) {
+            let (_, hypr) = with(&dir, &hyprland(&conf(&dir), screens, &last));
+            if lua {
+                hypr.load_script().unwrap();
+            }
+            if let Some(change) = change {
+                let panel = panel(&dir, hypr);
+                if panel.try_outputs(std::slice::from_ref(change), crate::screen_trial::Owner::this_process()).unwrap()
+                {
+                    panel.answer_outputs(true).unwrap();
+                }
+            }
+            let now = hyprland(&conf(&dir), screens, &last);
+            last = with(&dir, &now).1.outputs().unwrap();
+            let doubles: Vec<serde_json::Value> = serde_json::from_str(&now).unwrap();
+            let own =
+                |o: &&Output| o.enabled && doubles.iter().any(|m| m["name"] == *o.name && m["mirrorOf"] == "none");
+            seen.push(last.iter().filter(own).cloned().collect());
+        }
+        (seen, conf(&dir))
+    }
+
+    fn turned(name: &str, on: bool) -> OutputChange {
+        OutputChange { name: name.into(), enabled: Some(on), ..Default::default() }
+    }
+
+    fn where_they_are(outputs: &[Output]) -> Vec<(&str, i32, i32)> {
+        outputs.iter().map(|o| (o.name.as_str(), o.position.x, o.position.y)).collect()
+    }
+
+    /// The TV shows what DP-1 does: DP-1 off, then back on.
+    #[test]
+    fn a_duplicated_screen_turned_off_then_on_leaves_no_hole() {
+        let screens = [("DP-1", (2560, 1440), 1.0), ("DP-2", (1920, 1080), 1.0), ("HDMI-A-1", (3840, 2160), 2.0)];
+        for (one, two) in [(0, 2560), (1920, 0)] {
+            for tv in ["auto", "0x0", "4480x0", &format!("{}x0", one.max(two))] {
+                let start = format!(
+                    "monitor = DP-1, 2560x1440@60, {one}x0, 1\nmonitor = DP-2, 1920x1080@60, {two}x0, 1\n\
+                     monitor = HDMI-A-1, 3840x2160@60, {tv}, 2, mirror, DP-1\n"
+                );
+                for lua in [false, true] {
+                    let steps = [turned("DP-1", false), turned("DP-1", true)];
+                    let (seen, conf) = after_each(lua, &start, &screens, &steps);
+                    let places: Vec<_> = seen.iter().map(|outputs| where_they_are(outputs)).collect();
+                    let tv_at = if one == 0 { 0 } else { 1920 };
+                    assert_eq!(
+                        places[1],
+                        [("DP-2", if one == 0 { 1920 } else { 0 }, 0), ("HDMI-A-1", tv_at, 0)],
+                        "{conf}"
+                    );
+                    assert_eq!(places[2], places[0], "{conf}");
+                    assert!(conf.contains(", auto, 2, mirror, DP-1"), "{conf}");
+                }
+            }
+        }
+    }
+
+    /// The same, with something else done in between, or more screens.
+    #[test]
+    fn a_duplicated_screen_comes_back_whatever_was_done_since() {
+        let two = [("DP-1", (2560, 1440), 1.0), ("DP-2", (1920, 1080), 1.0), ("HDMI-A-1", (3840, 2160), 2.0)];
+        let four = [two[0], two[1], two[2], ("DP-3", (1280, 1024), 1.0)];
+        let row = "monitor = DP-1, 2560x1440@60, 1280x0, 1\nmonitor = DP-2, 1920x1080@60, 3840x0, 1\n\
+                   monitor = DP-3, 1280x1024@60, 0x0, 1\nmonitor = HDMI-A-1, 3840x2160@60, auto, 2, mirror, DP-1\n";
+        let pair = "monitor = DP-1, 2560x1440@60, 0x0, 1\nmonitor = DP-2, 1920x1080@60, 2560x0, 1\n\
+                    monitor = HDMI-A-1, 3840x2160@60, 4480x0, 2, mirror, DP-1\n";
+        let pile = pair.replace("2560x0, 1", "0x1440, 1");
+        let twins = row.replace("DP-3, 1280x1024@60, 0x0, 1", "DP-3, 1280x1024@60, auto, 1, mirror, DP-1");
+        let twins = twins.replace("1280x0", "0x0").replace("3840x0", "2560x0");
+        let bigger = OutputChange { name: "HDMI-A-1".into(), scale: Some(1.5), ..Default::default() };
+        let (off, on) = (turned("DP-1", false), turned("DP-1", true));
+        for (what, start, screens, steps, same) in [
+            ("in the middle", row, &four[..], vec![off.clone(), on.clone()], true),
+            ("one above the other", &pile, &two[..], vec![off.clone(), on.clone()], true),
+            ("two duplicates", &twins, &four[..], vec![off.clone(), on.clone()], true),
+            (
+                "the duplicate too",
+                pair,
+                &two[..],
+                vec![off.clone(), turned("HDMI-A-1", false), turned("HDMI-A-1", true), on.clone()],
+                false,
+            ),
+            (
+                "the duplicate first",
+                pair,
+                &two[..],
+                vec![turned("HDMI-A-1", false), off.clone(), turned("HDMI-A-1", true), on.clone()],
+                false,
+            ),
+            (
+                "the other one too",
+                pair,
+                &two[..],
+                vec![off.clone(), turned("DP-2", false), on.clone(), turned("DP-2", true)],
+                false,
+            ),
+            ("the other one moved", pair, &two[..], vec![off.clone(), to("DP-2", 0, 0), on.clone()], false),
+            ("the duplicate resized", pair, &two[..], vec![off.clone(), bigger, on.clone()], false),
+        ] {
+            for lua in [false, true] {
+                let (seen, conf) = after_each(lua, start, screens, &steps);
+                for (step, outputs) in seen.iter().enumerate() {
+                    assert!(in_one_piece(outputs), "{what}, step {step}: {:?}\n{conf}", where_they_are(outputs));
+                }
+                if same {
+                    assert_eq!(where_they_are(&seen[seen.len() - 1]), where_they_are(&seen[0]), "{what}\n{conf}");
+                }
+                assert!(conf.contains("mirror, DP-1"), "{what}\n{conf}");
+            }
+        }
+        // up to 0.56 as well, Hyprland puts the two back together when it loads its files
+        let (_, off) = after_each(false, pair, &two, &[off]);
+        let (dir, _fake, _) = setup(Some(&off));
+        let (fake, hypr) = with(&dir, &hyprland(&off, &two, &[]));
+        let panel = self::panel(&dir, hypr);
+        assert!(panel.try_outputs(&[on], crate::screen_trial::Owner::this_process()).unwrap());
+        panel.answer_outputs(true).unwrap();
+        assert_eq!(orders(&fake).last().unwrap(), "reload");
+    }
+
     #[test]
     fn a_try_nobody_ended_says_nothing_later() {
         let mine = "monitor = DP-1, 1920x1080@60, 0x0, 1, transform, 1\nmonitor = DP-2, 2560x1440@240, 1080x0, 1\n";
@@ -1728,7 +1970,7 @@ mod tests {
         };
         for (class, pid, game) in WINDOWS {
             let Some(done) = opened(&format!("open_window('{class}', {pid})")) else { return };
-            let moved = game.then(|| format!("move {class} to DP-2"));
+            let moved = (!game.is_empty()).then(|| format!("move {class} to DP-2"));
             assert_eq!(done, moved.into_iter().collect::<Vec<_>>(), "{class} {pid}");
         }
         // already on it, or sent elsewhere by the player: left alone, its next windows too
@@ -1736,6 +1978,32 @@ mod tests {
         let taken_away = "open_window('cs2', 4002, 2) windows[1].monitor = screens[1] fire('window.move_to_workspace') run()\n\
                           open_window('hl2_linux', 4002)";
         assert_eq!(opened(taken_away).unwrap(), ["rule false"]);
+        // only that game: another one, or its launcher, left there takes nothing from
+        // the main screen, wherever its class comes from
+        for (left, then) in [
+            ("'steam_app_default', 5000", "'steam_app_default', 5001"),
+            ("'steam_app_3012345678', 5000", "'steam_app_3012345678', 5001"),
+            ("'steam_app_default', 5002", "'steam_app_default', 5001"),
+            ("'Battle.net.exe', 900", "'Overwatch.exe', 900"),
+            ("'steam_app_1', 900", "'steam_app_2', 900"),
+            ("'cs2', 4002", "'steam_app_2', 900"),
+        ] {
+            let class = then.split('\'').nth(1).unwrap();
+            // already there when the script was loaded, or put there since
+            for first in [
+                format!("windows = {{ window({left}) }} LOAD fire('window.open') run()"),
+                format!(
+                    "open_window({left}, 2) windows[1].monitor = screens[1] fire('window.move_to_workspace') run()"
+                ),
+            ] {
+                let done = opened(&format!("{first} open_window({then}) open_window({then})")).unwrap();
+                let moved = done.iter().filter(|line| **line == format!("move {class} to DP-2")).count();
+                assert_eq!(moved, 2, "{left} then {then}: {done:?}");
+            }
+        }
+        let second = "open_window('steam_app_default', 5001, 2) windows[1].monitor = screens[1]\n\
+                      fire('window.move_to_workspace') run() open_window('steam_app_default', 5001)";
+        assert_eq!(opened(second).unwrap(), ["rule false"], "its own next window stays with it");
         // open before the script was (re)loaded
         let there = "windows = { window('cs2', 4002) } fire('window.open') run() open_window('hl2_linux', 4002)";
         assert_eq!(opened(there).unwrap(), ["move cs2 to DP-2", "move hl2_linux to DP-2"]);
@@ -1748,12 +2016,39 @@ mod tests {
         let conf = dir.path().join("hyprland.lua");
         let before = fs::read_to_string(&conf).unwrap();
         // what a rule of the player's says, does it place this Proton game?
-        let placed = |rule: &str| {
+        let placed_as = |class: &str, rule: &str| {
             fs::write(&conf, format!("{before}hl.window_rule({rule})\n")).unwrap();
-            let steps = "open_window('steam_app_730', 900, 1, 'Counter-Strike 2')";
-            let done = session(&dir, &[("DP-1", DELL), ("DP-2", P27)], steps)?;
-            Some(!done.iter().any(|line| line == "move steam_app_730 to DP-2" || line == "rule to DP-2 true"))
+            let steps = format!("open_window('{class}', 900, 1, 'Counter-Strike 2')");
+            let done = session(&dir, &[("DP-1", DELL), ("DP-2", P27)], &steps)?;
+            Some(!done.iter().any(|line| *line == format!("move {class} to DP-2") || line == "rule to DP-2 true"))
         };
+        let placed = |rule: &str| placed_as("steam_app_730", rule);
+        // written in another file, loaded in any of the ways Hyprland has
+        let rules = dir.path().join("conf/rules.lua");
+        fs::create_dir_all(dir.path().join("conf/more")).unwrap();
+        for (load, file) in [
+            ("require('conf.rules')", "conf/rules.lua"),
+            ("pcall(require, \"./conf/rules.lua\")", "conf/rules.lua"),
+            ("require 'conf/rules'", "conf/rules.lua"),
+            ("require('conf.more')", "conf/more/init.lua"),
+            ("-- require('conf.rules')", ""),
+            // its name isn't in the text: Lua has it
+            ("for _, name in ipairs(mine) do require('conf.' .. name) end", "conf/rules.lua"),
+        ] {
+            fs::write(&conf, format!("{before}{load}\n")).unwrap();
+            let named = dir.path().join(if file.is_empty() { "conf/rules.lua" } else { file });
+            fs::write(&named, "hl.window_rule({ match = { class = 'steam_app_.*' }, workspace = '5' })\n").unwrap();
+            let loaded = if load.starts_with("for") {
+                "then_load = function() package.loaded['conf.rules'] = true end LOAD"
+            } else {
+                ""
+            };
+            let steps = format!("{loaded} open_window('steam_app_730', 900)");
+            let Some(done) = session(&dir, &[("DP-1", DELL), ("DP-2", P27)], &steps) else { return };
+            assert_eq!(done.contains(&"move steam_app_730 to DP-2".to_string()), file.is_empty(), "{load}: {done:?}");
+            fs::remove_file(&named).unwrap();
+        }
+        assert!(!rules.exists());
         for (class, theirs) in [
             // Discord on the other screen, Steam on its desktop: the most common ones
             ("^(discord)$", false),
@@ -1771,11 +2066,21 @@ mod tests {
             (".*", true),
             ("negative:discord", true),
             ("(steam_app_)?.*", true),
+            ("steam_app_[[:digit:]]+", true),
+            ("steam_app_730\\\\*?", true),
+            ("firefox_[[:digit:]]+", false),
+            ("steam_app_[0-9]{3,}", true),
         ] {
             let Some(done) = placed(&format!("{{ match = {{ class = \"{class}\" }}, workspace = '3' }}")) else {
                 return;
             };
             assert_eq!(done, theirs, "{class}");
+        }
+        // Steam's games, not the ones started without it
+        for number in ["[0-9]+", "\\\\d*", "[[:digit:]]+", "[0-9]{1,7}"] {
+            let rule = format!("{{ match = {{ class = \"^steam_app_{number}$\" }}, workspace = '3' }}");
+            assert_eq!(placed_as("steam_app_default", &rule), Some(false), "{number}");
+            assert_eq!(placed(&rule), Some(true), "{number}");
         }
         for (rule, theirs) in [
             ("{ match = { title = 'Counter.*' }, monitor = 'DP-1' }", true),

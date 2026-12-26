@@ -106,17 +106,18 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
     let lit = |output: &&JsonOutput| output.connected && output.enabled;
     let source = |output: &JsonOutput| {
         let id = output.replication_source;
-        config.outputs.iter().filter(lit).find(|other| id != 0 && other.id == id).map(|other| other.name.clone())
+        config.outputs.iter().find(|other| id != 0 && other.id == id)
     };
-    let main = config.outputs.iter().filter(lit).filter(|output| source(output).is_none());
+    let main = config.outputs.iter().filter(lit).filter(|output| source(output).filter(lit).is_none());
     let main = main.min_by_key(|output| output.priority).map(|output| output.name.clone());
-    let sources: Vec<Option<String>> = config.outputs.iter().map(source).collect();
+    let name = |output: Option<&JsonOutput>| output.map(|output| output.name.clone());
+    let sources: Vec<_> = config.outputs.iter().map(source).map(|twin| (name(twin.filter(lit)), name(twin))).collect();
     Ok(config
         .outputs
         .into_iter()
         .zip(sources)
         .filter(|(output, _)| output.connected)
-        .map(|(json, mirror_of)| {
+        .map(|(json, (mirror_of, twin_of))| {
             let ids: Vec<(Mode, String)> = json
                 .modes
                 .iter()
@@ -132,6 +133,7 @@ fn parse(json: &str) -> CoreResult<Vec<(Output, Known)>> {
                 primary: main.as_ref() == Some(&json.name),
                 primary_by_default: false,
                 mirror_of,
+                twin_of,
                 current_mode: find(&json.current_mode_id),
                 preferred_mode: json.preferred_modes.first().and_then(|id| find(id)),
                 modes,

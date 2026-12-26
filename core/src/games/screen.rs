@@ -18,43 +18,74 @@ use std::path::Path;
 const PROTON_WINDOW: &str = "steam_app_";
 const WINE_WINDOW: &str = ".exe";
 
-/// Windows programs that start games without being one (their name has "launcher"
-/// in it otherwise).
-const LAUNCHERS: [&str; 10] = [
+/// Programs that start games without being one (their name has "launcher" in it
+/// otherwise).
+const LAUNCHERS: [&str; 17] = [
     "battle.net",
     "eadesktop",
     "galaxyclient",
+    "heroic",
+    "hyp",
+    "itch",
+    "lutris",
+    "origin",
     "riotclientservices",
     "riotclientux",
+    "socialclubhelper",
     "steam",
     "steamwebhelper",
     "ubisoftconnect",
     "upc",
     "uplaywebcore",
+    "wgc",
 ];
+/// Where the system's programs are, a browser for one.
+const SYSTEM: [&str; 4] = ["/usr", "/opt", "/app", "/snap"];
 
 fn windows_game(class: &str) -> bool {
     class.starts_with(PROTON_WINDOW) || class.to_lowercase().ends_with(WINE_WINDOW)
 }
 
-/// Is this window a game's? By its class, else because Steam launched it: a Linux
-/// game's class says nothing (`cs2`, `hl2_linux`). Never a launcher nor a program of
-/// the system's (a web page opened by a game). display/hypr_main_screen.lua goes by
-/// the same rules.
-pub fn is_game(proc_dir: &Path, pid: u64, class: &str) -> bool {
+/// Which game this window belongs to, `None` when it isn't one's: two windows of the
+/// same game get the same answer. By its class, else because Steam launched it: a
+/// Linux game's class says nothing (`cs2`, `hl2_linux`). Never a launcher, even
+/// when Proton gives its window the class of the game it starts, nor a program of the
+/// system's (a web page opened by a game). display/hypr_main_screen.lua goes by the
+/// same rules.
+pub fn game_of(proc_dir: &Path, pid: u64, class: &str) -> Option<String> {
     let class = class.to_lowercase();
-    if let Some(program) = class.strip_suffix(WINE_WINDOW) {
-        return !LAUNCHERS.contains(&program) && !program.contains("launcher");
+    let launcher = |name: &str| LAUNCHERS.contains(&name) || name.contains("launcher");
+    if let Some(app) = class.strip_prefix(PROTON_WINDOW) {
+        let program = windows_program(proc_dir, pid);
+        // a game added to Steam or started without it: its launcher and other
+        // games may have the same number
+        let from_steam = app.len() < 8 && app.parse::<u32>().is_ok_and(|id| id > 0);
+        return (!launcher(&program)).then(|| if from_steam { class } else { format!("{class} {program}") });
+    }
+    if launcher(class.strip_suffix(WINE_WINDOW).unwrap_or(&class)) {
+        return None;
     }
     let minecraft = class.strip_prefix("minecraft").map(|rest| rest.strip_prefix('*').unwrap_or(rest));
     let version =
         |rest: &str| rest.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    let named = class.starts_with(PROTON_WINDOW)
-        || matches!(class.as_str(), "gamescope" | "osu!")
+    let named = class.ends_with(WINE_WINDOW)
+        || matches!(class.as_str(), "gamescope" | "osu!" | "org.vinegarhq.sober")
         || minecraft.is_some_and(|rest| rest.is_empty() || version(rest));
+    if named {
+        return Some(class);
+    }
     let program = fs::read_link(proc_dir.join(pid.to_string()).join("exe")).unwrap_or_default();
-    let system = ["/usr", "/opt", "/app", "/snap"].iter().any(|folder| program.starts_with(folder));
-    named || !system && !class.contains("launcher") && launched_by_steam(proc_dir, pid)
+    let system = SYSTEM.iter().any(|folder| program.starts_with(folder));
+    if system { None } else { launched_by_steam(proc_dir, pid) }
+}
+
+/// Name of the Windows program a Wine process runs, "overwatch": its command line
+/// starts with `C:\\…\\Overwatch.exe`, after Wine itself for an instant.
+fn windows_program(proc_dir: &Path, pid: u64) -> String {
+    let cmdline = fs::read(proc_dir.join(pid.to_string()).join("cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline).to_lowercase();
+    let mut names = cmdline.split('\0').take(3).filter_map(|arg| arg.rsplit(['\\', '/']).next());
+    names.find_map(|name| name.strip_suffix(WINE_WINDOW)).unwrap_or_default().to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +123,7 @@ fn hyprland(exec: &dyn Exec, proc_dir: &Path) -> Option<Spot> {
         .iter()
         .filter(|window| {
             window["class"].as_str().is_some_and(windows_game)
-                || window["pid"].as_u64().is_some_and(|pid| launched_by_steam(proc_dir, pid))
+                || window["pid"].as_u64().is_some_and(|pid| launched_by_steam(proc_dir, pid).is_some())
         })
         // launcher and game open at once: the biggest one is the game
         .max_by_key(|window| window["size"][0].as_i64().unwrap_or(0) * window["size"][1].as_i64().unwrap_or(0))
@@ -104,21 +135,21 @@ fn hyprland(exec: &dyn Exec, proc_dir: &Path) -> Option<Spot> {
     }
 }
 
-/// Does this process come from a game Steam launched (`reaper SteamLaunch …`)?
-fn launched_by_steam(proc_dir: &Path, mut pid: u64) -> bool {
+/// The game Steam launched this process for (`reaper SteamLaunch AppId=730 …`): "appid=730".
+fn launched_by_steam(proc_dir: &Path, mut pid: u64) -> Option<String> {
     // a game sits a dozen processes below Steam at most, a loop in there can't happen
     for _ in 0..64 {
         let process = proc_dir.join(pid.to_string());
-        if running::launched_by_steam(&process) {
-            return true;
+        if let Some(app) = running::launched_by_steam(&process) {
+            return Some(format!("appid={app}"));
         }
         let status = fs::read_to_string(process.join("status")).unwrap_or_default();
         match status.lines().find_map(|line| line.strip_prefix("PPid:")?.trim().parse().ok()) {
             Some(parent) if parent > 1 => pid = parent,
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
 }
 
 fn plasma(exec: &dyn Exec, outputs: &[Output]) -> Option<Spot> {
@@ -183,50 +214,69 @@ pub(crate) mod tests {
         Some(Spot { screen: screen.into(), seen })
     }
 
-    /// Windows of games, and of what isn't one: (class, process, is it a game?).
-    /// The Hyprland script is held to the same list (display/hyprland.rs).
-    pub(crate) const WINDOWS: [(&str, u64, bool); 25] = [
-        ("steam_app_1808500", 900, true),
-        ("Overwatch.exe", 900, true),
-        ("gamescope", 900, true),
-        ("osu!", 900, true),
-        ("Minecraft* 1.21.4", 900, true),
-        ("minecraft", 900, true),
+    /// Windows of games, and of what isn't one: (class, process, which game). The
+    /// Hyprland script is held to the same list (display/hyprland.rs).
+    pub(crate) const WINDOWS: [(&str, u64, &str); 34] = [
+        ("steam_app_1808500", 900, "steam_app_1808500"),
+        ("Overwatch.exe", 900, "overwatch.exe"),
+        ("gamescope", 900, "gamescope"),
+        ("osu!", 900, "osu!"),
+        ("Minecraft* 1.21.4", 900, "minecraft* 1.21.4"),
+        ("minecraft", 900, "minecraft"),
+        ("org.vinegarhq.Sober", 900, "org.vinegarhq.sober"),
         // Linux games, started by Steam: Counter-Strike 2, a Source game
-        ("cs2", 4002, true),
-        ("hl2_linux", 4002, true),
-        ("", 4002, true),
+        ("cs2", 4002, "appid=730"),
+        ("hl2_linux", 4002, "appid=730"),
+        ("", 4002, "appid=730"),
+        // Proton without Steam, or a game added to it: launcher and games go by
+        // the same class
+        ("steam_app_default", 5001, "steam_app_default overwatch"),
+        ("steam_app_default", 5002, "steam_app_default hearthstone"),
+        ("steam_app_3012345678", 5001, "steam_app_3012345678 overwatch"),
+        ("steam_app_default", 5000, ""),
+        ("steam_app_3012345678", 5000, ""),
+        // one Steam sells: its own launcher first
+        ("steam_app_1091500", 5003, ""),
+        ("steam_app_1091500", 5001, "steam_app_1091500"),
         // Steam itself, launchers
-        ("steam", 3000, false),
-        ("steamwebhelper", 3000, false),
-        ("steamwebhelper.exe", 900, false),
-        ("minecraft-launcher", 900, false),
-        ("Paradox Launcher", 4002, false),
-        ("RockstarGamesLauncher.exe", 900, false),
-        ("EpicGamesLauncher.exe", 900, false),
-        ("Battle.net.exe", 900, false),
-        ("upc.exe", 900, false),
-        // ordinary windows, one of them opened by the game
-        ("firefox", 4003, false),
-        ("brave-browser", 4004, false),
-        ("vesktop", 900, false),
-        ("foot", 900, false),
-        ("org.prismlauncher.PrismLauncher", 900, false),
-        ("cs2", 900, false),
-        ("cs2", 77777, false),
+        ("steam", 3000, ""),
+        ("steamwebhelper", 3000, ""),
+        ("steamwebhelper.exe", 900, ""),
+        ("minecraft-launcher", 900, ""),
+        ("Paradox Launcher", 4002, ""),
+        ("RockstarGamesLauncher.exe", 900, ""),
+        ("EpicGamesLauncher.exe", 900, ""),
+        ("Battle.net.exe", 900, ""),
+        ("heroic", 4002, ""),
+        // ordinary windows, some of them opened by the game
+        ("firefox", 4003, ""),
+        ("brave-browser", 4004, ""),
+        ("com.discordapp.Discord", 4005, ""),
+        ("vesktop", 900, ""),
+        ("foot", 900, ""),
+        ("org.prismlauncher.PrismLauncher", 900, ""),
+        ("cs2", 900, ""),
+        ("cs2", 77777, ""),
     ];
 
-    /// `/proc` of a session: Steam (3000), its game (4000 to 4002) and the browsers
-    /// that one opened, Discord.
+    /// `/proc` of a session: Steam (3000), its game (4000 to 4002) and the programs
+    /// that one opened, Battle.net and its games on Proton, Discord.
     pub(crate) fn processes(proc_dir: &Path) {
-        for (pid, parent, program, args) in [
-            (3000, 1, "/home/a/.local/share/Steam/ubuntu12_32/steam", "/home/a/steam\0-silent\0"),
-            (4000, 3000, "/home/a/.steam/reaper", "/home/a/.steam/reaper\0SteamLaunch\0AppId=730\0--\0game.sh\0"),
-            (4001, 4000, "/usr/bin/bash", "/bin/sh\0game.sh\0"),
-            (4002, 4001, "/games/My Games/cs2", "/games/My Games/cs2\0-steam\0"),
-            (4003, 4002, "/usr/lib/firefox/firefox", "/usr/lib/firefox/firefox\0"),
-            (4004, 4002, "/opt/brave-bin/brave", "/opt/brave-bin/brave\0"),
-            (900, 1, "/usr/bin/vesktop", "/usr/bin/vesktop\0"),
+        // what a browser sets aside before anything else
+        let aside = "00010000-100100000 ---p 00000000 00:00 0 \n336fe300000-336fe400000 rw-p 00000000 00:00 0 \n";
+        for (pid, parent, program, args, first) in [
+            (3000, 1, "/home/a/.local/share/Steam/ubuntu12_32/steam", "/home/a/steam\0-silent\0", ""),
+            (4000, 3000, "/home/a/.steam/reaper", "/home/a/.steam/reaper\0SteamLaunch\0AppId=730\0--\0game.sh\0", ""),
+            (4001, 4000, "/usr/bin/bash", "/bin/sh\0game.sh\0", ""),
+            (4002, 4001, "/games/My Games/cs2", "/games/My Games/cs2\0-steam\0", ""),
+            (4003, 4002, "/usr/lib/firefox/firefox", "/usr/lib/firefox/firefox\0", aside),
+            (4004, 4002, "/opt/brave-bin/brave", "/opt/brave-bin/brave\0", aside),
+            (4005, 4002, "/app/discord/Discord", "/app/discord/Discord\0", aside),
+            (5000, 1, "/home/a/wine64", "C:\\Program Files (x86)\\Battle.net\\Battle.net.exe\0--exec=x\0", ""),
+            (5001, 1, "/home/a/wine64", "Z:\\home\\a\\_retail_\\Overwatch.exe\0-launcher\0C:\\Battle.net.exe\0", ""),
+            (5002, 1, "/home/a/wine64", "/home/a/wine64-preloader\0/home/a/wine64\0C:\\Hearthstone.exe\0", ""),
+            (5003, 1, "/home/a/wine64", "Z:\\games\\Cyberpunk 2077\\REDprelauncher.exe\0", ""),
+            (900, 1, "/usr/bin/vesktop", "/usr/bin/vesktop\0", aside),
         ] {
             let dir = proc_dir.join(pid.to_string());
             fs::create_dir_all(&dir).unwrap();
@@ -234,7 +284,10 @@ pub(crate) mod tests {
             fs::write(dir.join("status"), format!("Name:\tx\nPPid:\t{parent}\n")).unwrap();
             fs::write(
                 dir.join("maps"),
-                format!("00400000-0040b000 r-xp 00000000 08:01 42                 {program}\n7f00-7f01 rw-p 0 0:0 0\n"),
+                format!(
+                    "{first}00400000-0040b000 r-xp 00000000 08:01 42                 {program}\n\
+                     7f00-7f01 r-xp 0 08:01 43 /usr/lib/libc.so.6\n"
+                ),
             )
             .unwrap();
             std::os::unix::fs::symlink(program, dir.join("exe")).unwrap();
@@ -246,7 +299,15 @@ pub(crate) mod tests {
         let proc_dir = tempfile::tempdir().unwrap();
         processes(proc_dir.path());
         for (class, pid, game) in WINDOWS {
-            assert_eq!(is_game(proc_dir.path(), pid, class), game, "{class} {pid}");
+            assert_eq!(game_of(proc_dir.path(), pid, class).unwrap_or_default(), game, "{class} {pid}");
+        }
+        // Hyprland's script has the same launchers
+        let script = include_str!("../display/hypr_main_screen.lua");
+        for name in LAUNCHERS {
+            assert!(
+                script.contains(&format!("{name} = true")) || script.contains(&format!("[\"{name}\"] = true")),
+                "{name}"
+            );
         }
     }
 

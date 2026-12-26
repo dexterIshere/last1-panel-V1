@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub fn find(proc_dir: &Path) -> Option<PathBuf> {
     let mut wine = None;
     for process in processes(proc_dir) {
-        if launched_by_steam(&process) {
+        if launched_by_steam(&process).is_some() {
             return Some(process);
         }
         if wine.is_none() && fs::read_to_string(process.join("comm")).is_ok_and(|comm| comm.trim() == "wineserver") {
@@ -22,18 +22,16 @@ pub fn find(proc_dir: &Path) -> Option<PathBuf> {
 
 /// A game Steam launched: closing Steam would close it too.
 pub fn in_steam(proc_dir: &Path) -> bool {
-    processes(proc_dir).any(|process| launched_by_steam(&process))
+    processes(proc_dir).any(|process| launched_by_steam(&process).is_some())
 }
 
-/// Steam's own launcher for a game (its tools get AppId=0).
-pub fn launched_by_steam(process: &Path) -> bool {
-    let Ok(cmdline) = fs::read(process.join("cmdline")) else { return false };
+/// Steam's own launcher for a game, and which one (its tools get AppId=0).
+pub fn launched_by_steam(process: &Path) -> Option<String> {
+    let cmdline = fs::read(process.join("cmdline")).ok()?;
     let mut args = cmdline.split(|&byte| byte == 0);
-    args.any(|arg| arg == b"SteamLaunch")
-        && args
-            .next()
-            .and_then(|id| id.strip_prefix(b"AppId="))
-            .is_some_and(|id| matches!(id.first(), Some(b'1'..=b'9')))
+    args.find(|arg| *arg == b"SteamLaunch")?;
+    let id = args.next()?.strip_prefix(b"AppId=")?;
+    matches!(id.first(), Some(b'1'..=b'9')).then(|| String::from_utf8_lossy(id).into_owned())
 }
 
 fn processes(proc_dir: &Path) -> impl Iterator<Item = PathBuf> {

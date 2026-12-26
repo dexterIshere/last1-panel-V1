@@ -1,7 +1,7 @@
-//! "Is this window a game?", answered on the session bus: a KWin script can't look
+//! "Which game is this window of?", answered on the session bus: a KWin script can't look
 //! into /proc by itself (display/kwin_main_screen.js). Hyprland's can.
 
-use crate::games::screen::is_game;
+use crate::games::screen::game_of;
 use std::path::Path;
 use std::time::Duration;
 use zbus::blocking::{Connection, connection, fdo::DBusProxy};
@@ -14,8 +14,10 @@ struct Games;
 
 #[zbus::interface(name = "fun.last1.Panel.Games")]
 impl Games {
-    fn is_game(&self, pid: i32, class: &str) -> bool {
-        u64::try_from(pid).is_ok_and(|pid| is_game(Path::new("/proc"), pid, class))
+    /// Empty when it isn't one's.
+    fn game_of(&self, pid: i32, class: &str) -> String {
+        let pid = u64::try_from(pid).ok();
+        pid.and_then(|pid| game_of(Path::new("/proc"), pid, class)).unwrap_or_default()
     }
 }
 

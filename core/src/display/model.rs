@@ -89,6 +89,10 @@ pub struct Output {
     /// place of its own on the desktop, nobody arranges it.
     #[serde(default)]
     pub mirror_of: Option<String>,
+    /// The same, even while that one is off and it shows a picture of its own: it's
+    /// a duplicate again once that one is back. Not for the window.
+    #[serde(skip)]
+    pub twin_of: Option<String>,
     /// Available modes, biggest first, highest rate first.
     pub modes: Vec<Mode>,
     pub current_mode: Option<Mode>,
@@ -360,8 +364,9 @@ fn join(outputs: &mut [Output], placed: &[usize], group: &[usize]) {
     }
 }
 
-/// A screen turned back on takes the place it had between the others, which make
-/// room for it; at the end when they've been arranged otherwise since.
+/// A screen turned back on takes the place it had between the others, or before
+/// them, and those make room for it; at the end when they've been arranged
+/// otherwise since.
 fn make_room(before: &[Output], after: &mut [Output]) {
     for i in 0..after.len() {
         let back = before.iter().any(|o| o.name == after[i].name && !o.enabled && o.position == after[i].position);
@@ -371,10 +376,17 @@ fn make_room(before: &[Output], after: &mut [Output]) {
             continue;
         }
         let mut roomy = after.to_vec();
-        if let Some(axis) = others.iter().find_map(|&other| after[i].beside(&after[other])) {
-            let (from, to) = after[i].span(axis);
-            for &other in others.iter().filter(|&&other| after[other].span(axis).0 >= from) {
-                roomy[other].shift(axis, to - from);
+        let start = |other: usize, axis: usize| after[other].span(axis).0;
+        // what's past where it starts, or starts before the first of them
+        let first =
+            |axis: usize| others.iter().map(|&o| start(o, axis)).filter(|&at| at >= after[i].span(axis).0).min();
+        let beside = others.iter().find_map(|&other| after[i].beside(&after[other]));
+        let before_all = |axis: &usize| others.iter().all(|&o| start(o, *axis) > after[i].span(*axis).0);
+        if let Some(axis) = beside.or_else(|| [0, 1].into_iter().find(before_all))
+            && let Some(first) = first(axis)
+        {
+            for &other in others.iter().filter(|&&other| start(other, axis) >= first) {
+                roomy[other].shift(axis, after[i].span(axis).1 - first);
             }
         }
         if !taken(&roomy) {
@@ -394,7 +406,7 @@ pub fn tidy(before: &[Output], after: &mut [Output], by_hand: bool) {
     make_room(before, after);
     let same_place = |output: &Output| {
         let old = before.iter().find(|o| o.name == output.name);
-        old.is_some_and(|o| o.enabled && o.position == output.position && o.logical_size() == output.logical_size())
+        old.is_some_and(|o| o.is_placed() && o.position == output.position && o.logical_size() == output.logical_size())
     };
     let order = lit(after);
     for (rank, &i) in order.iter().enumerate() {
@@ -483,6 +495,7 @@ pub(crate) mod tests {
             primary: false,
             primary_by_default: false,
             mirror_of: None,
+            twin_of: None,
             modes: vec![mode.clone()],
             current_mode: Some(mode.clone()),
             preferred_mode: Some(mode),
