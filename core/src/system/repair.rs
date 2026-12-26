@@ -73,6 +73,15 @@ pub fn install_script(package: &str) -> String {
     format!("set -e\n{}\nlast1_install {package}", installer(PACMAN_LOCK, true))
 }
 
+/// While we're root anyway: rules of older versions that opened more than needed go (the
+/// keyboards) or come down to what's used (Razer laptops), which an AppImage update can't do
+/// on its own. The package does the same when it's updated.
+pub fn old_rules_script(etc: &str) -> String {
+    let keyboards = crate::clips::drop_old_rule_script(etc, "/dev");
+    let razer = crate::system::razer::narrow_rule_script(etc, "/sys", "/dev");
+    format!("{keyboards}\n{razer}")
+}
+
 /// The PC the fixes go to.
 pub struct Target<'a> {
     /// /etc, or a test folder.
@@ -330,14 +339,14 @@ fn root_script(steps: &[(Fix, String)], pc: &Target) -> String {
     if steps.iter().any(|(_, step)| step.contains("last1_")) {
         script = format!("{}\n", installer(PACMAN_LOCK, pc.full_update));
     }
+    // before the steps, one of them writes the Razer rule again
+    script += &(old_rules_script(&pc.etc.to_string_lossy()) + "\n");
     for (fix, step) in steps {
         script += &format!(
             "printf '\\n%s\\n' '{STEP} {fix:?}' >&2\n(\nset -e\n{step}\n)\nprintf '\\n%s\\n' \"{STEP} {fix:?} $?\"\n"
         );
     }
-    // while we're root anyway: the keyboard rule of older versions goes (an
-    // AppImage update can't take it off on its own)
-    script + &crate::clips::drop_old_rule_script(&pc.etc.to_string_lossy(), "/dev") + "\nexit 0\n"
+    script + "exit 0\n"
 }
 
 /// Steps the script didn't get through, and why.
@@ -510,10 +519,14 @@ mod tests {
             "rm -f /etc/udev/rules.d/70-last1-panel-input.rules",
             "systemctl enable --now lactd.service",
             "/etc/udev/rules.d/70-last1-panel-razer.rules",
+            "setfacl -b \"/dev/${node##*/}\"",
             "udevadm trigger --subsystem-match=hidraw",
         ] {
             assert!(script.contains(expected), "{expected}\n{script}");
         }
+        // an older Razer rule comes down before the fix writes ours over it
+        let at = |text: &str| script.find(text).unwrap();
+        assert!(at("setfacl -b \"/dev/${node##*/}\"") < at("70-last1-panel-razer.rules <<"), "{script}");
         // only the long-term cpu limit goes to the player, not every RAPL constraint
         assert!(!script.contains("constraint_*_power_limit_uw"), "{script}");
         // the shell parses it fine

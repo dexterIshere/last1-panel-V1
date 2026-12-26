@@ -14,10 +14,33 @@ _last1_drop_old_rule() {
   fi
 }
 
+# Older versions (and go-to-linux) opened every interface of a Razer laptop's
+# built-in device to the session, when Last1 Panel only talks to interface 0
+# (fans during games). The rule comes down to that one, and the others are
+# closed right away; interface 0, mice and gamepads aren't touched. Kept in
+# step with core/src/system/razer.rs (narrow_rule_script), a test checks both.
+_last1_narrow_razer_rule() {
+  if grep -q '^SUBSYSTEM=="hidraw", ATTRS' /etc/udev/rules.d/70-last1-panel-razer.rules 2>/dev/null; then
+    sed -i 's|^SUBSYSTEM=="hidraw", ATTRS|SUBSYSTEM=="hidraw", DEVPATH=="*:1.0/0003:*", ATTRS|' /etc/udev/rules.d/70-last1-panel-razer.rules || true
+    udevadm control --reload || true
+    nodes=
+    for node in /sys/class/hidraw/hidraw*; do
+      product=$(readlink -f "$node" | sed -n -e '/:1\.0\/0003:/d' -e 's|.*/0003:1532:\([0-9A-F]*\)\..*|\1|p')
+      if [ -n "$product" ] && grep -qi "{idProduct}==\"$product\"" /etc/udev/rules.d/70-last1-panel-razer.rules; then udevadm trigger --action=change "$node" || true; nodes="$nodes $node"; fi
+    done
+    if [ -n "$nodes" ]; then
+      udevadm settle --timeout=30 || true
+      for node in $nodes; do setfacl -b "/dev/${node##*/}" || true; done
+    fi
+  fi
+}
+
 post_install() {
   _last1_drop_old_rule
+  _last1_narrow_razer_rule
 }
 
 post_upgrade() {
   _last1_drop_old_rule
+  _last1_narrow_razer_rule
 }

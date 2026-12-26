@@ -6,7 +6,9 @@
 //! Razer-Linux/razer-laptop-control-no-dkms, GPL-2.0 or later, and openrazer).
 //!
 //! /dev/hidraw* is root only: the diagnostic button (Fix::RazerCooling) adds a `uaccess`
-//! udev rule for just these devices.
+//! udev rule for just these devices, and just their interface 0, the one we talk to: the
+//! others belong to the keyboard and stay root's. go-to-linux writes the same rule
+//! (linux/lib/files.sh, gtl_razer_cooling), word for word.
 
 use crate::i18n::t;
 use std::fs;
@@ -15,6 +17,8 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const VENDOR: &str = "1532";
+/// Our udev rule (Fix::RazerCooling, or go-to-linux).
+pub const RULE: &str = "/etc/udev/rules.d/70-last1-panel-razer.rules";
 
 /// Laptops razer-laptop-control knows: product id and max fan speed (rpm).
 pub const LAPTOPS: [(u16, u16); 37] = [
@@ -205,16 +209,41 @@ pub fn restore(laptop: &Laptop, mode: u8) -> io::Result<()> {
     Ok(())
 }
 
-/// Udev rule: known laptops, for the logged-in user.
+/// Udev rule: interface 0 of known laptops (`.../1-8:1.0/0003:1532:0279.0002/hidraw/...`),
+/// for the logged-in user.
 pub fn udev_rule() -> String {
     let mut text =
         String::from("# Last1 Panel : contrôleur des portables Razer (mode, ventilateurs) pendant les jeux\n");
     for (product, _) in LAPTOPS {
         text.push_str(&format!(
-            "SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{VENDOR}\", ATTRS{{idProduct}}==\"{product:04x}\", TAG+=\"uaccess\"\n"
+            "SUBSYSTEM==\"hidraw\", DEVPATH==\"*:1.0/0003:*\", ATTRS{{idVendor}}==\"{VENDOR}\", ATTRS{{idProduct}}==\"{product:04x}\", TAG+=\"uaccess\"\n"
         ));
     }
     text
+}
+
+/// Root shell lines that bring a rule written by an older version down to interface 0, then
+/// close the other interfaces of these laptops right away. Interface 0 isn't touched (games
+/// stay cooled), nor is any device the rule doesn't name (mice, gamepads). The access goes
+/// last: udev gives it once more when it hears the rule changed. Nothing happens on a PC
+/// without that older rule. `etc`, `sys` and `dev` are the real ones or test folders.
+pub fn narrow_rule_script(etc: &str, sys: &str, dev: &str) -> String {
+    let rule = RULE.replacen("/etc", etc, 1);
+    format!(
+        r#"if grep -q '^SUBSYSTEM=="hidraw", ATTRS' {rule} 2>/dev/null; then
+  sed -i 's|^SUBSYSTEM=="hidraw", ATTRS|SUBSYSTEM=="hidraw", DEVPATH=="*:1.0/0003:*", ATTRS|' {rule} || true
+  udevadm control --reload || true
+  nodes=
+  for node in {sys}/class/hidraw/hidraw*; do
+    product=$(readlink -f "$node" | sed -n -e '/:1\.0\/0003:/d' -e 's|.*/0003:1532:\([0-9A-F]*\)\..*|\1|p')
+    if [ -n "$product" ] && grep -qi "{{idProduct}}==\"$product\"" {rule}; then udevadm trigger --action=change "$node" || true; nodes="$nodes $node"; fi
+  done
+  if [ -n "$nodes" ]; then
+    udevadm settle --timeout=30 || true
+    for node in $nodes; do setfacl -b "{dev}/${{node##*/}}" || true; done
+  fi
+fi"#
+    )
 }
 
 #[cfg(test)]
@@ -261,5 +290,113 @@ mod tests {
             Some(Laptop { product: 0x0279, hidraw: PathBuf::from("/dev/hidraw2"), fan_max: 4300 })
         );
         assert!(udev_rule().contains("ATTRS{idProduct}==\"0279\", TAG+=\"uaccess\""));
+        // and only that interface is opened
+        let rules: Vec<String> = udev_rule().lines().skip(1).map(str::to_string).collect();
+        assert_eq!(rules.len(), LAPTOPS.len());
+        let start = "SUBSYSTEM==\"hidraw\", DEVPATH==\"*:1.0/0003:*\", ATTRS{idVendor}==\"1532\", ";
+        assert!(rules.iter().all(|rule| rule.starts_with(start)), "{rules:?}");
+    }
+
+    /// The rule older versions wrote (go-to-linux too): every interface of the laptop.
+    fn old_rule() -> String {
+        udev_rule().replace(" DEVPATH==\"*:1.0/0003:*\",", "")
+    }
+
+    /// A Blade behind a hub, a Razer mouse and a Razer gamepad, with `rule` in place. Fake
+    /// udevadm and setfacl note what's asked of them.
+    fn blade_pc(rule: &str) -> tempfile::TempDir {
+        let pc = tempfile::tempdir().unwrap();
+        let class = pc.path().join("sys/class/hidraw");
+        for dir in ["bin", "dev", "etc/udev/rules.d", "sys/class/hidraw"] {
+            fs::create_dir_all(pc.path().join(dir)).unwrap();
+        }
+        let devices = [
+            ("1-1/1-1.4/1-1.4", "023B", 0),
+            ("1-1/1-1.4/1-1.4", "023B", 1),
+            ("1-1/1-1.4/1-1.4", "023B", 2),
+            ("1-3/1-3", "0084", 0),
+            ("1-3/1-3", "0084", 1),
+            ("1-5/1-5", "0A14", 1),
+        ];
+        for (n, (usb, product, interface)) in devices.into_iter().enumerate() {
+            let usb = pc.path().join(format!("sys/devices/usb1/{usb}:1.{interface}"));
+            let hid = usb.join(format!("0003:1532:{product}.000{n}"));
+            let node = hid.join(format!("hidraw/hidraw{n}"));
+            fs::create_dir_all(&node).unwrap();
+            fs::write(usb.join("bInterfaceNumber"), format!("0{interface}\n")).unwrap();
+            std::os::unix::fs::symlink(&hid, node.join("device")).unwrap();
+            std::os::unix::fs::symlink(&node, class.join(format!("hidraw{n}"))).unwrap();
+            fs::write(pc.path().join(format!("dev/hidraw{n}")), "").unwrap();
+        }
+        for tool in ["udevadm", "setfacl"] {
+            let path = pc.path().join("bin").join(tool);
+            fs::write(&path, format!("#!/bin/sh\necho \"{tool} $*\" >> {}/calls\n", pc.path().display())).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        fs::write(pc.path().join("etc/udev/rules.d/70-last1-panel-razer.rules"), rule).unwrap();
+        pc
+    }
+
+    /// Runs `script` as is on that PC: the rule afterwards, and what the tools were asked.
+    fn run(pc: &Path, script: &str) -> (String, String) {
+        let path = format!("{}:/usr/bin:/bin", pc.join("bin").display());
+        let script = format!("set -e\n{script}\n");
+        let status = std::process::Command::new("/bin/sh").args(["-c", &script]).env("PATH", path).status().unwrap();
+        assert!(status.success());
+        let calls = fs::read_to_string(pc.join("calls")).unwrap_or_default();
+        let _ = fs::remove_file(pc.join("calls"));
+        (fs::read_to_string(pc.join("etc/udev/rules.d/70-last1-panel-razer.rules")).unwrap_or_default(), calls)
+    }
+
+    /// What closing the Blade's interfaces 1 and 2, and nothing else, asks for.
+    fn closed(pc: &Path) -> String {
+        let pc = pc.display();
+        format!(
+            "udevadm control --reload\n\
+             udevadm trigger --action=change {pc}/sys/class/hidraw/hidraw1\n\
+             udevadm trigger --action=change {pc}/sys/class/hidraw/hidraw2\n\
+             udevadm settle --timeout=30\n\
+             setfacl -b {pc}/dev/hidraw1\nsetfacl -b {pc}/dev/hidraw2\n"
+        )
+    }
+
+    #[test]
+    fn an_older_rule_comes_down_to_interface_0() {
+        assert!(
+            old_rule().contains("\nSUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", ATTRS{idProduct}==\"023b\", TAG")
+        );
+        let pc = blade_pc(&old_rule());
+        let at = |dir: &str| pc.path().join(dir).to_string_lossy().into_owned();
+        let script = narrow_rule_script(&at("etc"), &at("sys"), &at("dev"));
+        assert_eq!(run(pc.path(), &script), (udev_rule(), closed(pc.path())));
+        // the one we talk to is the one left alone
+        let laptop = find(&pc.path().join("sys"), Path::new("/dev")).unwrap();
+        assert_eq!(laptop.hidraw, PathBuf::from("/dev/hidraw0"));
+        // done: nothing more, nor on a PC that never had the rule
+        assert_eq!(run(pc.path(), &script), (udev_rule(), String::new()));
+        fs::remove_file(pc.path().join("etc/udev/rules.d/70-last1-panel-razer.rules")).unwrap();
+        assert_eq!(run(pc.path(), &script), (String::new(), String::new()));
+    }
+
+    /// Package update (pacman runs it as root): same lines as the root scripts.
+    #[test]
+    fn package_update_brings_an_older_rule_down_to_interface_0() {
+        let install = include_str!("../../../packaging/arch/last1-panel.install");
+        for line in narrow_rule_script("/etc", "/sys", "/dev").lines() {
+            assert!(install.contains(line.trim()), "{line}");
+        }
+        for function in ["post_upgrade", "post_install"] {
+            let pc = blade_pc(&old_rule());
+            let root = pc.path().display();
+            let script = install
+                .replace("/etc/udev", &format!("{root}/etc/udev"))
+                .replace("/sys/class", &format!("{root}/sys/class"))
+                .replace("/dev/", &format!("{root}/dev/"))
+                // the only /dev that isn't a device folder
+                .replace(&format!("{root}/dev/null"), "/dev/null");
+            let script = format!("{script}\n{function}");
+            assert_eq!(run(pc.path(), &script), (udev_rule(), closed(pc.path())), "{function}");
+            assert_eq!(run(pc.path(), &script), (udev_rule(), String::new()), "{function}");
+        }
     }
 }

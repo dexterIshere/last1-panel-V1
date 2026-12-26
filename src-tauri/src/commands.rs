@@ -403,11 +403,7 @@ pub async fn install_clips() -> Result<()> {
         }
 
         // the install last: its result is the script's
-        as_root(&format!(
-            "{}\n{}",
-            last1_panel_core::clips::drop_old_rule_script("/etc", "/dev"),
-            repair::install_script("gpu-screen-recorder")
-        ))?;
+        as_root(&format!("{}\n{}", repair::old_rules_script("/etc"), repair::install_script("gpu-screen-recorder")))?;
         Ok(())
     })
     .await
