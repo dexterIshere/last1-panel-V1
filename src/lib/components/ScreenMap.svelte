@@ -112,7 +112,8 @@
     onmove?.(changes);
     const near = neighbour(to, name);
     if (!near) return;
-    const [a, b] = [label(name), label(near.name)];
+    const a = label(name);
+    const b = label(near.name) === a ? t("l'autre", "the other one") : label(near.name);
     said = {
       left: t(`${a} est à gauche de ${b}`, `${a} is on the left of ${b}`),
       right: t(`${a} est à droite de ${b}`, `${a} is on the right of ${b}`),
@@ -144,6 +145,15 @@
     stop();
   }
 
+  // the page scrolling under a screen being moved would take it away from the pointer
+  const moving = $derived(held !== null);
+  $effect(() => {
+    if (!moving) return;
+    const still = (e: WheelEvent) => e.preventDefault();
+    window.addEventListener("wheel", still, { passive: false, capture: true });
+    return () => window.removeEventListener("wheel", still, { capture: true });
+  });
+
   /** The keyboard goes back to the picked screen. */
   export function focus(name = selected) {
     [...stage.querySelectorAll<HTMLElement>("[role=radio]")].find((el) => el.dataset.screen === name)?.focus();
@@ -160,7 +170,7 @@
 <svelte:window onkeydowncapture={escape} onblur={stop} />
 
 <div class="map">
-  <div class="stage" class:moving={held} bind:this={stage} role="radiogroup" aria-label={t("Écrans", "Screens")} style:--width={view.width} style:--height={view.height}>
+  <div class="stage" class:moving bind:this={stage} role="radiogroup" aria-label={t("Écrans", "Screens")} style:--width={view.width} style:--height={view.height}>
     {#if held && slot}<span class="slot" style={vars(slot, slot)}></span>{/if}
     {#each view.screens as place (place.name)}
       {@const output = outputs.find((o) => o.name === place.name)}

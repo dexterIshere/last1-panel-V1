@@ -332,6 +332,8 @@ export function installMockBackend(): void {
       // only places and the main screen: nothing to lose the picture for, kept at once
       const safe = changes.every((c) => Object.keys(c).every((key) => ["name", "position", "primary"].includes(key)));
       if (safe && desk === "refus") throw say("Le bureau n'a pas voulu ranger les écrans ainsi. Rien n'a changé.", "The desktop wouldn't arrange the screens this way. Nothing changed.");
+      if (changes.some((c) => c.primary && !(c.enabled ?? outputs.find((o) => o.name === c.name)?.enabled)))
+        throw say("Cet écran est éteint : allumez-le pour en faire l'écran principal.", "This screen is off: turn it on to make it the main one.");
       changes.forEach(applyChange);
       main = changes.find((c) => c.primary)?.name ?? main;
       picked ||= changes.some((c) => c.primary);

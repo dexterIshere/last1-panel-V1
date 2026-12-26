@@ -61,7 +61,7 @@
   async function load() {
     loading = true;
     try {
-      outputs = await api.outputs();
+      outputs = granted = await api.outputs();
       if (!outputs.some((o) => o.name === selected)) selected = outputs.find((o) => o.enabled)?.name ?? outputs[0]?.name ?? "";
       reset();
     } catch (e) {
@@ -89,7 +89,10 @@
     reset();
   }
 
-  /** The screens as the core gives them back. What waits for Apply still waits. */
+  /** The screens as the core last gave them. `outputs` runs ahead of it while a move is sent. */
+  let granted: Output[] = [];
+
+  /** Shows these screens. What waits for Apply still waits. */
   function adopt(next: Output[]) {
     const before = current;
     outputs = next;
@@ -117,13 +120,15 @@
         wishes = [];
         const trial = await api.tryOutputs(wish);
         // moved again meanwhile: what comes back is already old
-        if (wishes.length === 0) adopt(trial.outputs);
+        granted = trial.outputs;
+        if (wishes.length === 0) adopt(granted);
         if (trial.seconds > 0) asking = trial.seconds;
       }
     } catch (e) {
       wishes = [];
       error = { title: t("Réglage refusé", "Setting refused"), text: errorMessage(e) };
-      adopt(await api.outputs().catch(() => outputs));
+      // the desktop doesn't answer at all: back to what it last said, not to what was asked
+      adopt((granted = await api.outputs().catch(() => granted)));
     }
   }
 
@@ -137,16 +142,16 @@
   async function apply() {
     if (!change) return;
     applying = true;
-    // a screen moved just before goes first
-    await sending;
     error = null;
+    // a screen moved just before goes first; refused, its message stays
+    await sending;
     try {
       const trial = await api.tryOutputs(change ? [$state.snapshot(change)] : []);
-      outputs = trial.outputs;
+      outputs = granted = trial.outputs;
       asking = trial.seconds > 0 ? trial.seconds : null;
     } catch (e) {
       error = { title: t("Réglage refusé", "Setting refused"), text: errorMessage(e) };
-      outputs = await api.outputs().catch(() => outputs);
+      outputs = granted = await api.outputs().catch(() => granted);
     }
     reset();
     applying = false;
@@ -155,7 +160,7 @@
   async function reply(keep: boolean) {
     asking = null;
     const end = await answer(keep, api.confirmOutputs, api.outputs);
-    if (end.outputs) adopt(end.outputs);
+    if (end.outputs) adopt((granted = end.outputs));
     if (end.refused !== null) error = { text: errorMessage(end.refused) };
   }
 
@@ -210,14 +215,16 @@
           {#snippet actions()}<button class="btn" disabled={!!features?.readOnly} onclick={() => (screen.enabled = true)}>{t("L'allumer", "Turn it on")}</button>{/snippet}
         </Callout>
       {:else}
-        {#if several && current && features?.primary}
+        {#if several && current?.enabled && features?.primary}
           {@const here = current}
           <Callout
             icon="jeux"
             title={here === main
               ? t("Les jeux s'ouvrent sur cet écran", "Games open on this screen")
               : main
-                ? t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)
+                ? main.label !== here.label
+                  ? t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)
+                  : t("Les jeux s'ouvrent sur l'autre écran, marqué Principal", "Games open on the other screen, marked Main")
                 : t("Les jeux s'ouvrent sur l'écran où vous êtes", "Games open on the screen you're on")}
           >
             {#snippet actions()}
