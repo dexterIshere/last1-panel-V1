@@ -912,7 +912,13 @@ fn twin<'a>(monitor: &Monitor, rule: Option<&Rule>, monitors: &'a [Monitor]) -> 
     let shown = monitors.iter().find(|other| monitor.mirror_of == other.id.to_string());
     shown.or_else(|| {
         let name = rule?.extra("mirror")?;
-        monitors.iter().find(|other| name == other.name || name.strip_prefix("desc:") == Some(&other.description))
+        // the start of a description is enough, like for the rule itself
+        let theirs = |other: &&Monitor| match name.strip_prefix("desc:") {
+            Some(start) => !start.trim().is_empty() && other.description.replace(',', "").starts_with(start.trim()),
+            None => name == other.name,
+        };
+        // a rule for every screen says it of the original too: Hyprland leaves that one alone
+        monitors.iter().find(theirs).filter(|other| other.name != monitor.name)
     })
 }
 
@@ -1545,11 +1551,17 @@ mod tests {
     /// ones at the end, a duplicate where the other one is as long as it's on.
     fn hyprland(conf: &str, screens: &[(&str, (u32, u32), f64)], last: &[Output]) -> String {
         let file = MonitorsFile::parse(conf);
-        let rule = |name: &str| file.applied(name, name);
+        let described = |name: &str| format!("{name} SERIE");
+        let rule = |name: &str| file.applied(name, &described(name));
         let on = |name: &str| rule(name).is_none_or(|rule| !rule.disabled);
         let source = |name: &str| {
             let of = rule(name)?.extra("mirror")?.to_string();
-            screens.iter().position(|screen| screen.0 == of && on(&of))
+            let is = |other: &str| match of.strip_prefix("desc:") {
+                Some(start) => described(other).starts_with(start.trim()),
+                None => other == of,
+            };
+            // never itself
+            screens.iter().position(|screen| is(screen.0) && on(screen.0)).filter(|at| screens[*at].0 != name)
         };
         let scale = |name: &str, own: f64| rule(name).and_then(|rule| rule.scale.parse().ok()).unwrap_or(own);
         let mut at: BTreeMap<&str, (i32, i32)> = BTreeMap::new();
@@ -1573,7 +1585,7 @@ mod tests {
                 let old =
                     last.iter().find(|output| output.name == *name).map_or((0, 0), |o| (o.position.x, o.position.y));
                 let place = twin.map_or_else(|| at.get(name), |of| at.get(screens[of].0)).copied().unwrap_or(old);
-                monitor(name, name, (size.0, size.1, 60.0), place, scale(name, *own), 0)
+                monitor(name, &described(name), (size.0, size.1, 60.0), place, scale(name, *own), 0)
                     .replacen('{', &format!("{{\"id\":{id},"), 1)
                     .replace("\"disabled\":false", &format!("\"disabled\":{}", !on(name)))
                     .replace(
@@ -1656,10 +1668,17 @@ mod tests {
     fn a_duplicated_screen_turned_off_then_on_leaves_no_hole() {
         let screens = [("DP-1", (2560, 1440), 1.0), ("DP-2", (1920, 1080), 1.0), ("HDMI-A-1", (3840, 2160), 2.0)];
         for (one, two) in [(0, 2560), (1920, 0)] {
-            for tv in ["auto", "0x0", "4480x0", &format!("{}x0", one.max(two))] {
+            for (tv, of) in [
+                ("auto", "DP-1"),
+                ("0x0", "DP-1"),
+                ("4480x0", "DP-1"),
+                (&format!("{}x0", one.max(two)), "DP-1"),
+                ("auto", "desc:DP-1 SER"),
+                ("auto", "desc: DP-1 SERIE"),
+            ] {
                 let start = format!(
                     "monitor = DP-1, 2560x1440@60, {one}x0, 1\nmonitor = DP-2, 1920x1080@60, {two}x0, 1\n\
-                     monitor = HDMI-A-1, 3840x2160@60, {tv}, 2, mirror, DP-1\n"
+                     monitor = HDMI-A-1, 3840x2160@60, {tv}, 2, mirror, {of}\n"
                 );
                 for lua in [false, true] {
                     let steps = [turned("DP-1", false), turned("DP-1", true)];
@@ -1672,7 +1691,28 @@ mod tests {
                         "{conf}"
                     );
                     assert_eq!(places[2], places[0], "{conf}");
-                    assert!(conf.contains(", auto, 2, mirror, DP-1"), "{conf}");
+                    assert!(conf.contains(&format!(", auto, 2, mirror, {of}")), "{conf}");
+                }
+            }
+        }
+    }
+
+    /// "Any other screen shows what DP-1 does", which goes for DP-1 as well.
+    #[test]
+    fn a_rule_to_duplicate_for_every_screen_leaves_the_original_in_its_place() {
+        let screens = [("DP-1", (2560, 1440), 1.0), ("DP-2", (1920, 1080), 1.0)];
+        let scaled = |scale: f64| OutputChange { name: "DP-2".into(), scale: Some(scale), ..Default::default() };
+        for (dp2, steps) in [
+            ("auto, 1", vec![to("DP-2", -1920, 0), to("DP-2", 2560, 0), to("DP-2", 0, 1440)]),
+            ("0x0, 1.25", vec![scaled(1.0), scaled(1.5)]),
+        ] {
+            let start =
+                format!("monitor = DP-2, 1920x1080@60, {dp2}\nmonitor = , 2560x1440@60, auto, 1, mirror, DP-1\n");
+            for lua in [false, true] {
+                let (seen, conf) = after_each(lua, &start, &screens, &steps);
+                for (step, outputs) in seen.iter().enumerate() {
+                    let places = where_they_are(outputs);
+                    assert!(places.len() == 2 && in_one_piece(outputs), "{dp2}, step {step}: {places:?}\n{conf}");
                 }
             }
         }
@@ -2076,6 +2116,13 @@ mod tests {
             };
             assert_eq!(done, theirs, "{class}");
         }
+        // a rule with several blanks and a long title: read in no time, the desktop waits for it
+        let editor = "{ match = { title = \"^(.*)( - )(.*)(Visual Studio Code)$\" }, workspace = '2' }";
+        fs::write(&conf, format!("{before}hl.window_rule({editor})\n")).unwrap();
+        let steps = "open_window('steam_app_1086940', 900, 1, \"Baldur's Gate 3 (3840x2160) - (Vulkan) - (16 + 16 WT)\")\n\
+                     if os.clock() > 1 then print('slow') end";
+        let done = session(&dir, &[("DP-1", DELL), ("DP-2", P27)], steps).unwrap();
+        assert_eq!(done.last().unwrap(), "move steam_app_1086940 to DP-2", "{done:?}");
         // Steam's games, not the ones started without it
         for number in ["[0-9]+", "\\\\d*", "[[:digit:]]+", "[0-9]{1,7}"] {
             let rule = format!("{{ match = {{ class = \"^steam_app_{number}$\" }}, workspace = '3' }}");

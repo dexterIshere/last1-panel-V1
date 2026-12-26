@@ -69,8 +69,11 @@ local function may(shape, name)
     -- « a(b|c) » : chaque morceau n'importe où
     local loose = shape:find("[%(%)]") and any or ""
     for choice in (shape:gsub("[%(%)]", any) .. "|"):gmatch("([^|]*)|") do
-        local exact = choice:lower():gsub("%p", "%%%0"):gsub(any, ".*"):gsub(digits, "%%d*")
-        if name:lower():find("^" .. loose:gsub(any, ".*") .. exact .. loose:gsub(any, ".*") .. "$") then return true end
+        -- jamais deux « n'importe quoi » de suite : Lua essaierait toutes les façons de
+        -- couper un long titre, et le bureau se figerait
+        local exact = (loose .. choice:lower() .. loose):gsub(any .. "+", any)
+        exact = exact:gsub("%p", "%%%0"):gsub(any, ".*"):gsub(digits, "%%d*")
+        if name:lower():find("^" .. exact .. "$") then return true end
     end
     return false
 end
