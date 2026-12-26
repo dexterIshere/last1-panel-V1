@@ -85,6 +85,7 @@ export function installMockBackend(): void {
       label: "AW2723DF",
       enabled: true,
       primary: true,
+      primaryByDefault: true,
       modes: [mode(2560, 1440, 280), mode(2560, 1440, 240), mode(2560, 1440, 165), mode(2560, 1440, 144), mode(2560, 1440, 59.951), mode(1920, 1080, 240), mode(1920, 1080, 60), mode(1280, 720, 60)],
       currentMode: mode(2560, 1440, 165),
       preferredMode: mode(2560, 1440, 280),
@@ -101,6 +102,7 @@ export function installMockBackend(): void {
       label: "LG TV SSCR2",
       enabled: true,
       primary: false,
+      primaryByDefault: false,
       modes: [mode(3840, 2160, 120), mode(3840, 2160, 60), mode(3840, 2160, 59.94), mode(1920, 1080, 120), mode(1920, 1080, 60)],
       currentMode: mode(3840, 2160, 60),
       preferredMode: mode(3840, 2160, 60),
@@ -115,7 +117,7 @@ export function installMockBackend(): void {
   ];
   const desk = params.get("ecrans");
   if (desk) {
-    const like = (over: Partial<Output>): Output => ({ ...structuredClone(outputs[0]), primary: false, ...over });
+    const like = (over: Partial<Output>): Output => ({ ...structuredClone(outputs[0]), primary: false, primaryByDefault: false, ...over });
     const p2710s = like({
       name: "DP-2",
       label: "P2710S",
@@ -128,6 +130,7 @@ export function installMockBackend(): void {
       name: "DP-1",
       label: "DELL P2422H",
       primary: true,
+      primaryByDefault: true,
       modes: [mode(1920, 1080, 60), mode(1920, 1080, 50), mode(1280, 720, 60)],
       currentMode: mode(1920, 1080, 60),
       preferredMode: mode(1920, 1080, 60),
@@ -143,6 +146,8 @@ export function installMockBackend(): void {
 
   /** The main screen the player picked, by name. Off, another one stands in for it. */
   let main = outputs.find((o) => o.primary)?.name ?? "";
+  /** ?principal=choisi: the player picked it already. */
+  let picked = params.get("principal") === "choisi";
   const settle = (list: Output[]): Output[] => {
     const lit = list.filter((o) => o.enabled);
     const on = lit.find((o) => o.name === main) ?? lit[0];
@@ -151,9 +156,11 @@ export function installMockBackend(): void {
     const [left, top] = [Math.min(...stand.map((p) => p.x)), Math.min(...stand.map((p) => p.y))];
     return list.map((o) => {
       const place = stand.find((p) => p.name === o.name);
-      return { ...o, primary: lit.length > 1 && o === on, position: place ? { x: place.x - left, y: place.y - top } : o.position };
+      return { ...o, primary: lit.length > 1 && o === on, primaryByDefault: lit.length > 1 && o === on && !picked, position: place ? { x: place.x - left, y: place.y - top } : o.position };
     });
   };
+
+  outputs = settle(outputs);
 
   /** Language the core was told (set_language). */
   let coreLang: string = params.get("lang") ?? "fr";
@@ -327,6 +334,7 @@ export function installMockBackend(): void {
       if (safe && desk === "refus") throw say("Le bureau n'a pas voulu ranger les écrans ainsi. Rien n'a changé.", "The desktop wouldn't arrange the screens this way. Nothing changed.");
       changes.forEach(applyChange);
       main = changes.find((c) => c.primary)?.name ?? main;
+      picked ||= changes.some((c) => c.primary);
       outputs = settle(outputs);
       if (safe && !trial) return { outputs, seconds: 0 };
       const changed = JSON.stringify(outputs) !== text;
@@ -345,6 +353,7 @@ export function installMockBackend(): void {
       if (!args.keep) {
         outputs = trial.before;
         main = outputs.find((o) => o.primary)?.name ?? main;
+        picked = outputs.some((o) => o.primary && !o.primaryByDefault);
       }
       trial = null;
       return outputs;

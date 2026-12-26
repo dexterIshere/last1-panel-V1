@@ -25,6 +25,7 @@ const screen = (refreshMhz: number, over: Partial<Output> = {}): Output => ({
   label: "",
   enabled: true,
   primary: true,
+  primaryByDefault: false,
   modes: [],
   currentMode: { width: 2560, height: 1440, refreshMhz },
   preferredMode: null,

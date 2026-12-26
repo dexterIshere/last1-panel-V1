@@ -41,8 +41,10 @@
   const off = $derived(!draft?.enabled || !!features?.readOnly);
   /** The only screen lit: it can't be turned off from here. */
   const last = $derived(!!current?.enabled && outputs.filter((o) => o.enabled).length === 1);
-  /** Where games open, when there's a choice. */
-  const main = $derived(outputs.filter((o) => o.enabled).length > 1 ? outputs.find((o) => o.enabled && o.primary) : undefined);
+  /** Several lit: one can be the main screen. */
+  const several = $derived(outputs.filter((o) => o.enabled).length > 1);
+  /** The main screen the player picked, where games open. Until then, they open where the player is. */
+  const main = $derived(outputs.find((o) => o.enabled && o.primary && !o.primaryByDefault));
 
   const sizeList = $derived(draft ? sizes(draft) : []);
   const sizesShown = $derived(
@@ -208,11 +210,18 @@
           {#snippet actions()}<button class="btn" disabled={!!features?.readOnly} onclick={() => (screen.enabled = true)}>{t("L'allumer", "Turn it on")}</button>{/snippet}
         </Callout>
       {:else}
-        {#if main && current && features?.primary}
+        {#if several && current && features?.primary}
           {@const here = current}
-          <Callout icon="jeux" title={here.primary ? t("Les jeux s'ouvrent sur cet écran", "Games open on this screen") : t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)}>
+          <Callout
+            icon="jeux"
+            title={here === main
+              ? t("Les jeux s'ouvrent sur cet écran", "Games open on this screen")
+              : main
+                ? t(`Les jeux s'ouvrent sur ${main.label}`, `Games open on ${main.label}`)
+                : t("Les jeux s'ouvrent sur l'écran où vous êtes", "Games open on the screen you're on")}
+          >
             {#snippet actions()}
-              {#if !here.primary}<button class="btn" disabled={applying} onclick={() => makeMain(here)}>{t("En faire l'écran principal", "Make it the main screen")}</button>{/if}
+              {#if here !== main}<button class="btn" disabled={applying} onclick={() => makeMain(here)}>{t("En faire l'écran principal", "Make it the main screen")}</button>{/if}
             {/snippet}
           </Callout>
         {/if}

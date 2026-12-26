@@ -197,7 +197,7 @@
             <svg class="light" viewBox="0 0 160 90" preserveAspectRatio="none" aria-hidden="true"><path d="M96 0h40l-90 90h-40zM150 0h10v8l-82 82h-18z" /></svg>
             <strong>{output.label}</strong>
             <span class="words">{#each mode(output) as part, i (i)}{#if i > 0}<span class="dot">{" · "}</span>{/if}<span class="part">{part}</span>{/each}</span>
-            {#if output.primary && several}<span class="main">{t("Principal", "Main")}</span>{/if}
+            {#if output.primary && !output.primaryByDefault && several}<span class="main">{t("Principal", "Main")}</span>{/if}
           </span></span>
         </button>
       {/if}

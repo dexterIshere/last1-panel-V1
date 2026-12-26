@@ -104,6 +104,8 @@ export interface Output {
   enabled: boolean;
   /** Exactly one of the lit screens, when there are several. */
   primary: boolean;
+  /** `primary` only because nobody picked one: games open where the player is. */
+  primaryByDefault: boolean;
   modes: Mode[];
   currentMode: Mode | null;
   preferredMode: Mode | null;

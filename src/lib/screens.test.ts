@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { Output } from "$lib/api/types";
+import type { Output, OutputChange } from "$lib/api/types";
 import { answer, atSize, changes, drop, neighbour, placed, places, positions, rates, rebase, sizes, step, tidied, tidy, together, toward, type Place } from "./screens";
 
 const mode = (width: number, height: number, hz: number) => ({ width, height, refreshMhz: hz * 1000 });
@@ -8,6 +8,7 @@ const screen = (over: Partial<Output> = {}): Output => ({
   label: "Écran",
   enabled: true,
   primary: false,
+  primaryByDefault: false,
   modes: [mode(1920, 1080, 60), mode(2560, 1440, 144), mode(2560, 1440, 280), mode(1920, 1080, 240)],
   currentMode: mode(2560, 1440, 144),
   preferredMode: mode(2560, 1440, 144),
@@ -104,6 +105,15 @@ test("several moves in a row: the last place and the last main screen win", () =
     [1080, false],
     [0, true],
   ]);
+});
+
+test("nobody picked the main screen: moving one doesn't pick it, clicking does", () => {
+  const desk = [screen({ primary: true, primaryByDefault: true }), screen({ name: "DP-2" })];
+  const said = (wishes: OutputChange[]) => placed(desk, wishes).map((o) => [o.primary, o.primaryByDefault]);
+  expect(said([{ name: "DP-2", position: { x: 0, y: 0 } }])).toEqual([[true, true], [false, false]]);
+  // the default one can be picked too
+  expect(said([{ name: "DP-1", primary: true }])).toEqual([[true, false], [false, false]]);
+  expect(said([{ name: "DP-2", primary: true }])).toEqual([[false, false], [true, false]]);
 });
 
 // The desk

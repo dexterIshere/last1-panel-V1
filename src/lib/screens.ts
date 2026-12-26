@@ -333,7 +333,7 @@ export function placed(outputs: Output[], wishes: OutputChange[]): Output[] {
   return outputs.map((o) => ({
     ...o,
     position: changes.find((c) => c.name === o.name)?.position ?? o.position,
-    primary: main === undefined ? o.primary : o.name === main,
+    ...(main !== undefined && { primary: o.name === main, primaryByDefault: false }),
   }));
 }
 
