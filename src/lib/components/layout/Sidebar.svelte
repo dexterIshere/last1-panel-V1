@@ -78,8 +78,8 @@
         class="quit"
         onclick={() => api.quit()}
         title={t(
-          "Ferme la fenêtre et l'icône près de l'horloge. L'icône revient à la prochaine connexion.",
-          "Closes the window and the icon by the clock. The icon comes back at the next login.",
+          "Ferme la fenêtre et l'icône près de l'horloge. Les deux reviennent quand vous rouvrez Last1 Panel.",
+          "Closes the window and the icon by the clock. Both come back when you open Last1 Panel again.",
         )}
       >
         <Icon name="eteindre" size={18} />{t("Quitter", "Quit")}

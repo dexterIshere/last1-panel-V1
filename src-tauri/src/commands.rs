@@ -302,7 +302,7 @@ pub async fn shader_precache() -> Result<Option<last1_panel_core::games::shaders
 }
 
 /// Quits Last1 Panel for good: tray icon (session service) then the window.
-/// Everything's back on next login.
+/// Everything's back when it's opened again, or on next login.
 #[tauri::command]
 pub async fn quit(app: tauri::AppHandle) -> Result<()> {
     blocking(|| {
