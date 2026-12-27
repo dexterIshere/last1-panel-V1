@@ -151,9 +151,11 @@ jobs:
 
   # Arch package built in an Arch container, then published with the AppImage
   # on last1.fun with a publish token limited to last1-panel (secret
-  # LAST1_PANEL_PUBLISH_TOKEN, given to the publish step only). No release key
-  # anywhere here: last1.fun signs the release itself. Only this exact repo
-  # publishes, not forks or copies
+  # LAST1_PANEL_PUBLISH_TOKEN, given to the publish step only). That step only
+  # reads what the build's account, "builder", can't write: a copy of the
+  # sources made before building, and the files to publish, all in /root. No
+  # release key anywhere here: last1.fun signs the release itself. Only this
+  # exact repo publishes, not forks or copies
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'dexterIshere/last1-panel-V1'
     needs: [check, appimage]
@@ -182,29 +184,40 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           tools/release-notes.sh > release-notes.tsv
           echo "value=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1).r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - name: Sources to publish from, out of the build's reach
+        run: |
+          cp -a "$GITHUB_WORKSPACE" /root/sources
+          chown -R root:root /root/sources
       - name: Package
         run: |
           chown -R builder "$GITHUB_WORKSPACE"
           sudo -u builder git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sudo -u builder packaging/arch/build.sh '${{ steps.version.outputs.value }}' /home/builder/out
+          # content copied here, without the token: never a link followed later
+          install -D -m 0644 -t /root/package /home/builder/out/last1-panel-*.pkg.tar.zst
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: last1-panel-${{ steps.version.outputs.value }}
-          path: /home/builder/out/*.pkg.tar.zst
+          path: /root/package/*.pkg.tar.zst
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: last1-panel-appimage
-          path: /home/builder/appimage
+          path: /root/appimage
       - name: Same file as the one built and opened by "appimage"
         env:
           SHA256: ${{ needs.appimage.outputs.sha256 }}
           VERSION: ${{ steps.version.outputs.value }}
-        run: echo "$SHA256  /home/builder/appimage/Last1Panel_${VERSION}_amd64.AppImage" | sha256sum --check --strict
+        run: echo "$SHA256  /root/appimage/Last1Panel_${VERSION}_amd64.AppImage" | sha256sum --check --strict
       - name: Publish on last1.fun
         env:
           PUBLISH_TOKEN: ${{ secrets.LAST1_PANEL_PUBLISH_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
+          cd /root/sources
+          if [ -n "$(find /root/sources /root/package /root/appimage ! -user root -print -quit)" ]; then
+            echo "::error::the build's account can write what gets published: not published."
+            exit 1
+          fi
           if [ -z "${PUBLISH_TOKEN:-}" ]; then
             echo "::error::LAST1_PANEL_PUBLISH_TOKEN secret missing: not published."
             exit 1
@@ -219,8 +232,8 @@ jobs:
             echo "::warning::last1-panel isn't in the $SITE_URL catalog, package not published."
             exit 0
           fi
-          packages=(/home/builder/out/last1-panel-*.pkg.tar.zst)
-          appimage=/home/builder/appimage/Last1Panel_${VERSION}_amd64.AppImage
+          package=$(ls "/root/package/last1-panel-$VERSION-"*.pkg.tar.zst)
+          appimage=/root/appimage/Last1Panel_${VERSION}_amd64.AppImage
           # a critical fix ("Critique: oui" line in a commit) not published as
           # such yet: ship this version as critical, installed without a click
           # (criticalSince in the signed manifest). Look from the last critical
@@ -233,4 +246,4 @@ jobs:
             echo "Critical version: installs without a click."
           fi
           # AppImage first, it's the download players get offered
-          tools/publish-release.sh last1-panel "$VERSION" "download:$appimage" "download:${packages[0]}"
+          tools/publish-release.sh last1-panel "$VERSION" "download:$appimage" "download:$package"
