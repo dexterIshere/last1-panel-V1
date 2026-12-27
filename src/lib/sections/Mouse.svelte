@@ -1,11 +1,10 @@
-<!-- Mouse: a drawing of it, the DPI stages and polling rate kept in gaming mice (like
+<!-- Mouse: the DPI stages and polling rate kept in gaming mice (like
      G HUB), then acceleration and sensitivity for every mouse (desktop). -->
 <script lang="ts">
   import { api, errorMessage } from "$lib/api/ipc";
   import type { MouseState } from "$lib/api/types";
   import PageHead from "$lib/components/layout/PageHead.svelte";
   import GamingMouseCard from "$lib/components/mouse/GamingMouseCard.svelte";
-  import MouseDrawing from "$lib/components/mouse/MouseDrawing.svelte";
   import ApplyBar from "$lib/components/ui/ApplyBar.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
   import Icon from "$lib/components/ui/Icon.svelte";
@@ -108,7 +107,6 @@
     {#if drafts[mouse.id]}<GamingMouseCard {mouse} bind:draft={drafts[mouse.id]} />{/if}
   {:else}
     <section class="hero tile">
-      <div class="drawing"><MouseDrawing /></div>
       <div class="hero__text">
         <h2>{pointer.mice.length === 1 ? pointer.mice[0] : t("Toutes vos souris", "All your mice")}</h2>
         {#if pointer.mice.length > 1}<p class="muted">{pointer.mice.join(", ")}</p>{/if}
@@ -193,10 +191,6 @@
   }
 
   .hero {
-    display: grid;
-    grid-template-columns: clamp(9rem, 20vw, 13rem) minmax(0, 1fr);
-    align-items: center;
-    gap: clamp(1rem, 3vw, 2.5rem);
     padding: 1.5rem;
   }
 

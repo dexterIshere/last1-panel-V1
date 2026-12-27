@@ -74,6 +74,7 @@ pub fn run() {
             commands::enable_lact,
             commands::games,
             pictures::game_cover,
+            pictures::game_scene,
             pictures::clip_picture,
             commands::save_game_settings,
             commands::set_wrapped,

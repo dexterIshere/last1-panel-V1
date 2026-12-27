@@ -1,4 +1,4 @@
-//! Pictures already on this PC, for the tiles of the window: a game's cover from
+//! Pictures already on this PC, for the window: a game's cover and its wide art from
 //! Steam's own cache, a frame of a saved clip. Read only: nothing is written,
 //! nothing is downloaded, and nothing found is not an error (the tile draws its own).
 
@@ -23,6 +23,20 @@ pub async fn game_cover(app_id: u32) -> Option<String> {
     read(move || cover(&steam::find_root(&home_dir())?, app_id)).await
 }
 
+/// Wide art of a Steam game, as a `data:` URL. No game given: the last one played that
+/// has some.
+#[tauri::command]
+pub async fn game_scene(app_id: Option<u32>) -> Option<String> {
+    read(move || {
+        let steam = steam::find_root(&home_dir())?;
+        match app_id {
+            Some(app_id) => scene(&steam, app_id),
+            None => steam::recently_played(&steam).iter().find_map(|game| scene(&steam, game.app_id)),
+        }
+    })
+    .await
+}
+
 /// A frame of a video of the clips folder, as a `data:` URL.
 #[tauri::command]
 pub async fn clip_picture(path: String) -> Option<String> {
@@ -34,10 +48,17 @@ async fn read(work: impl FnOnce() -> Option<String> + Send + 'static) -> Option<
     tauri::async_runtime::spawn_blocking(work).await.ok().flatten()
 }
 
-/// Steam keeps it in `librarycache/<app>/`, sometimes one folder deeper (named after
-/// the picture's hash), and in `librarycache/<app>_…` for older versions.
 fn cover(steam: &Path, app_id: u32) -> Option<String> {
-    const NAMES: [&str; 2] = ["library_600x900.jpg", "library_capsule.jpg"];
+    kept(steam, app_id, &["library_600x900.jpg", "library_capsule.jpg"])
+}
+
+fn scene(steam: &Path, app_id: u32) -> Option<String> {
+    kept(steam, app_id, &["library_hero.jpg"])
+}
+
+/// Steam keeps them in `librarycache/<app>/`, sometimes one folder deeper (named after
+/// the picture's hash), and in `librarycache/<app>_…` for older versions.
+fn kept(steam: &Path, app_id: u32, names: &[&str]) -> Option<String> {
     let cache = steam.join("appcache/librarycache");
     let folder = cache.join(app_id.to_string());
 
@@ -48,13 +69,13 @@ fn cover(steam: &Path, app_id: u32) -> Option<String> {
         .map(|entry| entry.path())
         .filter(|p| p.is_dir())
         .collect();
-    // the publisher changed the cover: the latest one
+    // the publisher changed the picture: the latest one
     deeper.sort_by_key(|path| std::cmp::Reverse(path.metadata().and_then(|meta| meta.modified()).ok()));
 
     std::iter::once(folder)
         .chain(deeper)
-        .flat_map(|dir| NAMES.map(|name| dir.join(name)))
-        .chain(NAMES.map(|name| cache.join(format!("{app_id}_{name}"))))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .chain(names.iter().map(|name| cache.join(format!("{app_id}_{name}"))))
         .find_map(|file| picture(&file))
 }
 
@@ -165,6 +186,16 @@ mod tests {
             write(&steam.path().join(place), JPEG);
             assert_eq!(cover(steam.path(), 570).as_deref(), Some(URL), "{place}");
             assert_eq!(cover(steam.path(), 57), None);
+        }
+    }
+
+    #[test]
+    fn the_wide_art_is_not_the_cover() {
+        for place in ["570/library_hero.jpg", "570/0a1b2c/library_hero.jpg", "570_library_hero.jpg"] {
+            let steam = tempfile::tempdir().unwrap();
+            write(&steam.path().join("appcache/librarycache").join(place), JPEG);
+            assert_eq!(scene(steam.path(), 570).as_deref(), Some(URL), "{place}");
+            assert_eq!(cover(steam.path(), 570), None, "{place}");
         }
     }
 

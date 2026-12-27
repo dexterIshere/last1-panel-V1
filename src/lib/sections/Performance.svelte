@@ -10,7 +10,7 @@
   import Callout from "$lib/components/ui/Callout.svelte";
   import Fold from "$lib/components/ui/Fold.svelte";
   import Icon from "$lib/components/ui/Icon.svelte";
-  import Scene from "$lib/components/ui/Scene.svelte";
+  import GamePicture from "$lib/components/ui/GamePicture.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import { locale, t } from "$lib/i18n.svelte";
@@ -130,7 +130,7 @@
 
   const hero = $derived(
     lines.length === 0
-      ? { title: t("Prêt à jouer", "Ready to play"), words: t("Rien ne freine vos jeux.", "Nothing holds your games back."), scene: "ready" as const }
+      ? { title: t("Prêt à jouer", "Ready to play"), words: t("Rien ne freine vos jeux.", "Nothing holds your games back.") }
       : {
           title:
             fixable.length > 0
@@ -141,7 +141,6 @@
                 ? t(`${lines.length} choses à voir`, `${lines.length} things to see`)
                 : t("Une chose à voir", "One thing to see"),
           words: t("Vos jeux peuvent aller plus vite.", "Your games can go faster."),
-          scene: "todo" as const,
         },
   );
   const card = $derived(app.gamesGpu?.name ?? "");
@@ -163,7 +162,7 @@
         </button>
       </div>
     </div>
-    <Scene name={hero.scene} />
+    <GamePicture />
   </header>
 {:else}
   <header class="hero">

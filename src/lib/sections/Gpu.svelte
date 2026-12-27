@@ -13,7 +13,6 @@
   import FactTile from "$lib/components/ui/FactTile.svelte";
   import Fold from "$lib/components/ui/Fold.svelte";
   import Icon from "$lib/components/ui/Icon.svelte";
-  import Scene from "$lib/components/ui/Scene.svelte";
   import Slider from "$lib/components/ui/Slider.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import { differs, draftOf, tuningOf, type FanMode, type GpuDraft } from "$lib/gpu";
@@ -191,7 +190,6 @@
         {#if enabling}<Spinner />{tools?.lact ? t("Un instant…", "One moment…") : t("Installation…", "Installing…")}{:else}{t("Activer", "Turn on")}{/if}
       </button>
     </div>
-    <Scene name="card" />
   </section>
 {:else if unavailable}
   <Callout kind="warning" title={t("Carte graphique indisponible", "Graphics card unavailable")}>
@@ -360,10 +358,6 @@
   }
 
   .hero {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 2rem;
     padding: 2rem;
   }
 

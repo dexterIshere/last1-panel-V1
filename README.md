@@ -153,7 +153,8 @@ last1-panel-core` is enough when working on the settings.
 ## License
 
 GPL-3.0-or-later, see [LICENSE](LICENSE). Archivo (heading font, embedded): SIL
-Open Font License ([static/Archivo-OFL.txt](static/Archivo-OFL.txt)).
+Open Font License ([static/Archivo-OFL.txt](static/Archivo-OFL.txt)). Photos: Poly Haven
+(Neurathen Rock Castle, Gamrig, Reinforced Concrete 01, Wooden Motel), CC0.
 
 ## Look
 

@@ -23,6 +23,7 @@
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import { num, percent, t } from "$lib/i18n.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { pictures } from "$lib/state/pictures.svelte";
   import { spoken } from "$lib/state/spoken";
   import { arrows } from "$lib/util/arrows";
   import { confirmed } from "$lib/util/confirm";
@@ -122,6 +123,7 @@
     void load();
     void loadProfiles();
     void loadGames();
+    pictures.askScene();
     // the reasons only: the sliders stay where the player put them
     return spoken(async (again) => {
       if (!again) return;
@@ -321,8 +323,8 @@
   {#if info?.colorUnavailable}<Callout kind="warning" title={t("Pas de réglage sur cet écran pour l'instant", "No settings on this screen for now")}>{info.colorUnavailable}</Callout>{/if}
 
   <div class="compare">
-    <figure><Preview adjust={NEUTRAL.color} /><figcaption>{t("Avant", "Before")}</figcaption></figure>
-    <figure><Preview {adjust} {vibrance} /><figcaption>{t("Après", "After")}</figcaption></figure>
+    <figure><Preview adjust={NEUTRAL.color} picture={pictures.scene()} /><figcaption>{t("Avant", "Before")}</figcaption></figure>
+    <figure><Preview {adjust} {vibrance} picture={pictures.scene()} /><figcaption>{t("Après", "After")}</figcaption></figure>
   </div>
 
   <section class="sliders tile" aria-label={t("Réglages", "Settings")}>
@@ -370,6 +372,7 @@
         <ProfileTile
           name={profile.name}
           words={inGames(profile)}
+          appId={gamesOf(profile.id)[0]?.appId}
           adjust={profile.color}
           vibrance={profile.vibrance}
           current={isCurrent(profile)}

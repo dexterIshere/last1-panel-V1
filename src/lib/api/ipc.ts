@@ -84,6 +84,8 @@ export const api = {
 
   /** Cover Steam keeps on this PC for a game (data: URL), null without one. */
   gameCover: (appId: number) => invoke<string | null>("game_cover", { appId }),
+  /** Its wide art, or the last played game's (null). */
+  gameScene: (appId: number | null) => invoke<string | null>("game_scene", { appId }),
 
   mouseState: () => invoke<MouseState>("mouse_state"),
   /** Acceleration and sensitivity (libinput speed, -1 to 1), saved and reapplied at login. */

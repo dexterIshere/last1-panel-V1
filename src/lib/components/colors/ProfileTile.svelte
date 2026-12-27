@@ -1,4 +1,4 @@
-<!-- A color profile as a picture of what it does. A click puts it on the screen, the
+<!-- A color profile as a picture of what it does, on its own game if it has one. A click puts it on the screen, the
      rest is in "…" or on a right click. -->
 <script lang="ts">
   import type { ColorAdjust } from "$lib/api/types";
@@ -6,10 +6,12 @@
   import Icon from "$lib/components/ui/Icon.svelte";
   import Menu, { type MenuAction } from "$lib/components/ui/Menu.svelte";
   import { t } from "$lib/i18n.svelte";
+  import { pictures } from "$lib/state/pictures.svelte";
 
   let {
     name,
     words = "",
+    appId = null,
     adjust,
     vibrance,
     current,
@@ -19,6 +21,8 @@
   }: {
     name: string;
     words?: string;
+    /** Game whose picture is shown, the last one played otherwise. */
+    appId?: number | null;
     adjust: ColorAdjust;
     vibrance: number;
     /** What the screen shows now. */
@@ -27,6 +31,8 @@
     actions?: MenuAction[];
     onapply: () => void;
   } = $props();
+
+  $effect(() => pictures.askScene(appId));
 
   let menu = $state<Menu | null>(null);
 </script>
@@ -40,7 +46,7 @@
   }}
 >
   <button class="tile apply" data-tile aria-pressed={current} {disabled} onclick={onapply}>
-    <span class="picture"><Preview {adjust} {vibrance} /></span>
+    <span class="picture"><Preview {adjust} {vibrance} picture={pictures.scene(appId)} /></span>
     {#if current}<span class="here"><Icon name="coche" size={18} /><span class="sr-only">{t("Sur l'écran", "On screen")}</span></span>{/if}
     <span class="text" class:text--menu={actions.length > 0}>
       <strong>{name}</strong>

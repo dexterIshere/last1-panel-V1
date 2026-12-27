@@ -1,8 +1,7 @@
-<!-- A gaming mouse: its drawing, its DPI stages as big buttons (the white one is in use,
+<!-- A gaming mouse: its DPI stages as big buttons (the white one is in use,
      and the slider changes that one), its polling rate. -->
 <script lang="ts">
   import type { GamingMouse } from "$lib/api/types";
-  import MouseDrawing from "$lib/components/mouse/MouseDrawing.svelte";
   import Choices from "$lib/components/ui/Choices.svelte";
   import Slider from "$lib/components/ui/Slider.svelte";
   import { num, t } from "$lib/i18n.svelte";
@@ -19,7 +18,6 @@
 </script>
 
 <section class="card tile on-raised" aria-labelledby="{id}-name">
-  <div class="drawing"><MouseDrawing stages={draft.dpis.length} active={draft.active} /></div>
   <div class="settings">
     <h2 id="{id}-name">{mouse.name}</h2>
     {#if draft.dpis.length > 0}
@@ -59,10 +57,6 @@
 
 <style>
   .card {
-    display: grid;
-    grid-template-columns: clamp(9rem, 20vw, 13rem) minmax(0, 1fr);
-    align-items: center;
-    gap: clamp(1rem, 3vw, 2.5rem);
     padding: 1.5rem;
   }
 

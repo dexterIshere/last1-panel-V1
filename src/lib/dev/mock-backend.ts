@@ -34,17 +34,25 @@ import type {
   SystemInfo,
   Tuning,
 } from "$lib/api/types";
+import house from "$lib/dev/photos/house.jpg";
+import path from "$lib/dev/photos/path.jpg";
+import rocks from "$lib/dev/photos/rocks.jpg";
+import ruin from "$lib/dev/photos/ruin.jpg";
 import { placeable, places, tidied, tidy } from "$lib/screens";
 import { app, type Section } from "$lib/state/app.svelte";
 
-/** A made-up picture: a sky, a sun, hills. Always the same one for a number. */
-function drawing(seed: number, width: number, height: number): string {
-  const hue = (seed * 47) % 360;
-  const at = (n: number) => ((seed * (n + 3) * 7919) % 1000) / 1000;
-  const hill = (y: number, light: number) =>
-    `<path d="M0 ${height} L0 ${height * y} L${width * at(1)} ${height * (y - 0.14 - at(light) * 0.1)} L${width * (0.55 + at(2) * 0.3)} ${height * (y + 0.05)} L${width} ${height * (y - 0.1)} L${width} ${height} Z" fill="hsl(${hue + light} 45% ${light}%)"/>`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="hsl(${hue} 55% 38%)"/><circle cx="${width * (0.25 + at(4) * 0.5)}" cy="${height * (0.2 + at(5) * 0.15)}" r="${width * 0.13}" fill="hsl(${hue + 40} 90% 72%)"/>${hill(0.55, 28)}${hill(0.72, 18)}${hill(0.88, 10)}</svg>`;
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+const PHOTOS = [house, path, rocks, ruin];
+
+/** A photo standing for a game's picture, always the same one for a number. Sent as a
+ * `data:` URL, like the real thing. */
+async function picture(seed: number): Promise<string> {
+  const photo = await (await fetch(PHOTOS[seed % PHOTOS.length])).blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(photo);
+  });
 }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -510,11 +518,16 @@ export function installMockBackend(): void {
       await wait(40);
       const id = args.appId as number;
       // three games without a picture in Steam's cache
-      return [2694490, 9005, 9006].includes(id) || (id >= 20_000 && id < 30_000) ? null : drawing(id, 300, 450);
+      return [2694490, 9005, 9006].includes(id) || (id >= 20_000 && id < 30_000) ? null : picture(id);
+    },
+    game_scene: async (args) => {
+      await wait(40);
+      // ?jeux=0: nothing to show, our photo
+      return games.length === 0 ? null : picture((args.appId as number | null) ?? games[0].appId);
     },
     clip_picture: async (args) => {
       await wait(120);
-      return drawing([...(args.path as string)].reduce((sum, c) => sum + c.charCodeAt(0), 0), 480, 270);
+      return picture([...(args.path as string)].reduce((sum, c) => sum + c.charCodeAt(0), 0));
     },
     games: () => ({
       steam: true,

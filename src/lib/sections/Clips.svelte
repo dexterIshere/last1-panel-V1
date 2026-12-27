@@ -8,7 +8,7 @@
   import PageHead from "$lib/components/layout/PageHead.svelte";
   import Callout from "$lib/components/ui/Callout.svelte";
   import Icon from "$lib/components/ui/Icon.svelte";
-  import Scene from "$lib/components/ui/Scene.svelte";
+  import GamePicture from "$lib/components/ui/GamePicture.svelte";
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import WarningDialog from "$lib/components/ui/WarningDialog.svelte";
   import { t } from "$lib/i18n.svelte";
@@ -130,7 +130,7 @@
           </button>
         {/if}
       </div>
-      <Scene name="clips" />
+      <GamePicture />
     </section>
   {:else}
     <section class="power tile">
@@ -156,7 +156,7 @@
     </ul>
   {:else if info.installed && !info.vice}
     <div class="empty">
-      <Scene name="clips" />
+      <GamePicture />
       <p>{t("Pendant un jeu, appuyez sur F8 : la vidéo arrive ici.", "During a game, press F8: the video shows up here.")}</p>
     </div>
   {/if}
