@@ -106,11 +106,7 @@ jobs:
       - name: AppImage
         run: |
           tools/release-notes.sh > release-notes.tsv
-          docker build --quiet --tag last1-panel-appimage packaging/appimage
-          mkdir -p dist
-          docker run --rm --env VERSION='${{ steps.version.outputs.value }}' \
-            --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
-            --volume "$PWD:/src:ro" --volume "$PWD/dist:/out" last1-panel-appimage
+          packaging/appimage/make.sh '${{ steps.version.outputs.value }}' dist
       - uses: actions/upload-artifact@v4
         with:
           name: last1-panel-appimage
