@@ -25,8 +25,13 @@ cp -r tests/hyprland/signal "$work/signal"
 mkdir -p "$work/hypr056"
 # last example still in hyprlang is 0.54 (0.55 and 0.56 ship it in Lua)
 curl -fsSL https://raw.githubusercontent.com/hyprwm/Hyprland/v0.54.3/example/hyprland.conf -o "$work/hypr056/hyprland.conf"
-# KooL's dots (JaKooLit/Hyprland-Dots), latest hyprlang version
-git clone --quiet --depth 1 https://github.com/JaKooLit/Hyprland-Dots.git "$work/kool-src" \
+# KooL's dots (JaKooLit/Hyprland-Dots), main on 2026-12-27. Pinned: publishing
+# waits for this job, and their next commit must not be able to stop or change
+# it. No network: "no hyprland.conf" warning below, the other configs still count
+kool_commit=c093e836764d62346390ba307c9163ca11d0229b
+git init --quiet "$work/kool-src" \
+  && git -C "$work/kool-src" fetch --quiet --depth 1 https://github.com/JaKooLit/Hyprland-Dots.git "$kool_commit" \
+  && git -C "$work/kool-src" -c advice.detachedHead=false checkout --quiet FETCH_HEAD \
   && cp -r "$work/kool-src/config/hypr" "$work/kool"
 
 failed=0

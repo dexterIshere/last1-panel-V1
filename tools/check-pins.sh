@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Everything the CI takes from someone else is pinned to its exact content: an
 # action by its commit (with its version in a comment), a container image by
-# its digest. A tag can be moved to something else overnight, and every push to
-# main publishes. Lists what isn't pinned and fails.
+# its digest, a git repository by the commit fetched ("git clone" takes whatever
+# is there today). A tag can be moved to something else overnight, and every
+# push to main publishes. Lists what isn't pinned and fails.
 #   tools/check-pins.sh [checkout]
 set -euo pipefail
 cd "${1:-$(dirname "$0")/..}"
@@ -25,9 +26,11 @@ check "container image without its digest" "^[^#]*\b(container|image)['\"]?[[:sp
 stages=$(sed -nE 's/^FROM .* AS ([a-z]+)$/\1/p' "${dockerfiles[@]}" | paste -sd '|')
 check "base image without its digest" '^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]' \
     "FROM ([A-Za-z0-9._/:-]+@sha256:[0-9a-f]{64}|(${stages:-none}))( AS [a-z]+)?\$" "${dockerfiles[@]}"
+check "git repository without its commit" '^[^#]*\bgit[[:space:]]+([^|&;]*[[:space:]])?clone\b' '^$' \
+    "${workflows[@]}" "${dockerfiles[@]}" tools/*.sh packaging/*/*.sh
 
 if [ -n "$loose" ]; then
     printf '::error::not pinned to its exact content\n%s' "$loose" >&2
     exit 1
 fi
-echo "actions and images: all pinned"
+echo "actions, images and repositories: all pinned"
