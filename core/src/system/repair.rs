@@ -78,7 +78,7 @@ pub fn install_script(package: &str) -> String {
 /// on its own. The package does the same when it's updated.
 pub fn old_rules_script(etc: &str) -> String {
     let keyboards = crate::clips::drop_old_rule_script(etc, "/dev");
-    let razer = crate::system::razer::narrow_rule_script(etc, "/sys", "/dev");
+    let razer = crate::system::razer::narrow_rule_script(etc, "/sys", "/dev", "/run");
     format!("{keyboards}\n{razer}")
 }
 

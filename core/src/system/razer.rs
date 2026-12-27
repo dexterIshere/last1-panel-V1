@@ -225,9 +225,10 @@ pub fn udev_rule() -> String {
 /// Root shell lines that bring a rule written by an older version down to interface 0, then
 /// close the other interfaces of these laptops right away. Interface 0 isn't touched (games
 /// stay cooled), nor is any device the rule doesn't name (mice, gamepads). The access goes
-/// last: udev gives it once more when it hears the rule changed. Nothing happens on a PC
-/// without that older rule. `etc`, `sys` and `dev` are the real ones or test folders.
-pub fn narrow_rule_script(etc: &str, sys: &str, dev: &str) -> String {
+/// last: udev gives it once more when it hears the rule changed. Its own note of the older
+/// rule goes too, or the next event would open them again. Nothing happens on a PC without
+/// that older rule. `etc`, `sys`, `dev` and `run` are the real ones or test folders.
+pub fn narrow_rule_script(etc: &str, sys: &str, dev: &str, run: &str) -> String {
     let rule = RULE.replacen("/etc", etc, 1);
     format!(
         r#"if grep -q '^SUBSYSTEM=="hidraw", ATTRS' {rule} 2>/dev/null; then
@@ -240,7 +241,10 @@ pub fn narrow_rule_script(etc: &str, sys: &str, dev: &str) -> String {
   done
   if [ -n "$nodes" ]; then
     udevadm settle --timeout=30 || true
-    for node in $nodes; do setfacl -b "{dev}/${{node##*/}}" || true; done
+    for node in $nodes; do
+      setfacl -b "{dev}/${{node##*/}}" || true
+      sed -i '/^G:uaccess$/d' "{run}/udev/data/c$(cat "$node/dev")" || true
+    done
   fi
 fi"#
     )
@@ -307,7 +311,7 @@ mod tests {
     fn blade_pc(rule: &str) -> tempfile::TempDir {
         let pc = tempfile::tempdir().unwrap();
         let class = pc.path().join("sys/class/hidraw");
-        for dir in ["bin", "dev", "etc/udev/rules.d", "sys/class/hidraw"] {
+        for dir in ["bin", "dev", "etc/udev/rules.d", "run/udev/data", "sys/class/hidraw"] {
             fs::create_dir_all(pc.path().join(dir)).unwrap();
         }
         let devices = [
@@ -327,6 +331,9 @@ mod tests {
             std::os::unix::fs::symlink(&hid, node.join("device")).unwrap();
             std::os::unix::fs::symlink(&node, class.join(format!("hidraw{n}"))).unwrap();
             fs::write(pc.path().join(format!("dev/hidraw{n}")), "").unwrap();
+            // what udev keeps about it until the next restart
+            fs::write(node.join("dev"), format!("239:{n}\n")).unwrap();
+            fs::write(pc.path().join(format!("run/udev/data/c239:{n}")), "I:1000\nG:uaccess\nG:seat\n").unwrap();
         }
         for tool in ["udevadm", "setfacl"] {
             let path = pc.path().join("bin").join(tool);
@@ -360,6 +367,17 @@ mod tests {
         )
     }
 
+    /// Devices udev would open again at its next event, and the notes left as they were.
+    fn reopened(pc: &Path) -> Vec<usize> {
+        (0..6)
+            .filter(|n| {
+                let note = fs::read_to_string(pc.join(format!("run/udev/data/c239:{n}"))).unwrap();
+                assert!(note.starts_with("I:1000\n") && note.ends_with("G:seat\n"), "{note}");
+                note.contains("G:uaccess\n")
+            })
+            .collect()
+    }
+
     #[test]
     fn an_older_rule_comes_down_to_interface_0() {
         assert!(
@@ -367,8 +385,9 @@ mod tests {
         );
         let pc = blade_pc(&old_rule());
         let at = |dir: &str| pc.path().join(dir).to_string_lossy().into_owned();
-        let script = narrow_rule_script(&at("etc"), &at("sys"), &at("dev"));
+        let script = narrow_rule_script(&at("etc"), &at("sys"), &at("dev"), &at("run"));
         assert_eq!(run(pc.path(), &script), (udev_rule(), closed(pc.path())));
+        assert_eq!(reopened(pc.path()), [0, 3, 4, 5]);
         // the one we talk to is the one left alone
         let laptop = find(&pc.path().join("sys"), Path::new("/dev")).unwrap();
         assert_eq!(laptop.hidraw, PathBuf::from("/dev/hidraw0"));
@@ -382,7 +401,7 @@ mod tests {
     #[test]
     fn package_update_brings_an_older_rule_down_to_interface_0() {
         let install = include_str!("../../../packaging/arch/last1-panel.install");
-        for line in narrow_rule_script("/etc", "/sys", "/dev").lines() {
+        for line in narrow_rule_script("/etc", "/sys", "/dev", "/run").lines() {
             assert!(install.contains(line.trim()), "{line}");
         }
         for function in ["post_upgrade", "post_install"] {
@@ -391,11 +410,13 @@ mod tests {
             let script = install
                 .replace("/etc/udev", &format!("{root}/etc/udev"))
                 .replace("/sys/class", &format!("{root}/sys/class"))
+                .replace("/run/udev", &format!("{root}/run/udev"))
                 .replace("/dev/", &format!("{root}/dev/"))
                 // the only /dev that isn't a device folder
                 .replace(&format!("{root}/dev/null"), "/dev/null");
             let script = format!("{script}\n{function}");
             assert_eq!(run(pc.path(), &script), (udev_rule(), closed(pc.path())), "{function}");
+            assert_eq!(reopened(pc.path()), [0, 3, 4, 5], "{function}");
             assert_eq!(run(pc.path(), &script), (udev_rule(), String::new()), "{function}");
         }
     }

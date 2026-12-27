@@ -30,7 +30,10 @@ _last1_narrow_razer_rule() {
     done
     if [ -n "$nodes" ]; then
       udevadm settle --timeout=30 || true
-      for node in $nodes; do setfacl -b "/dev/${node##*/}" || true; done
+      for node in $nodes; do
+        setfacl -b "/dev/${node##*/}" || true
+        sed -i '/^G:uaccess$/d' "/run/udev/data/c$(cat "$node/dev")" || true
+      done
     fi
   fi
 }
