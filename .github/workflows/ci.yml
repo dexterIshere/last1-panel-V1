@@ -63,6 +63,7 @@ jobs:
     steps:
       - name: Hyprland and tools
         run: |
+          pacman-key --init
           pacman -Sy --noconfirm --needed archlinux-keyring
           pacman -Su --noconfirm --needed hyprland git curl
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -88,6 +89,7 @@ jobs:
     steps:
       - name: Tools
         run: |
+          pacman-key --init
           pacman -Sy --noconfirm --needed archlinux-keyring
           pacman -Su --noconfirm --needed base-devel cmake ninja glslang spirv-tools vulkan-headers vulkan-icd-loader binutils
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -158,7 +160,7 @@ jobs:
   # exact repo publishes, not forks or copies
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'dexterIshere/last1-panel-V1'
-    needs: [check, appimage]
+    needs: [check, hyprland, appimage]
     runs-on: ubuntu-24.04
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     permissions:
@@ -171,6 +173,7 @@ jobs:
     steps:
       - name: Build tools
         run: |
+          pacman-key --init
           pacman -Sy --noconfirm --needed archlinux-keyring
           pacman -Su --noconfirm --needed base-devel git rust bun webkit2gtk-4.1 gtk3 lcms2 lact jq curl \
             meson cmake ninja glslang spirv-headers spirv-tools vulkan-headers vulkan-icd-loader libx11
@@ -190,9 +193,10 @@ jobs:
           chown -R root:root /root/sources
       - name: Package
         run: |
-          chown -R builder "$GITHUB_WORKSPACE"
-          sudo -u builder git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          sudo -u builder packaging/arch/build.sh '${{ steps.version.outputs.value }}' /home/builder/out
+          # built from its own copy: the checkout stays out of its reach until the job ends
+          cp -a "$GITHUB_WORKSPACE" /home/builder/sources
+          chown -R builder: /home/builder/sources
+          sudo -u builder /home/builder/sources/packaging/arch/build.sh '${{ steps.version.outputs.value }}' /home/builder/out
           # content copied here, without the token: never a link followed later
           install -D -m 0644 -t /root/package /home/builder/out/last1-panel-*.pkg.tar.zst
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
