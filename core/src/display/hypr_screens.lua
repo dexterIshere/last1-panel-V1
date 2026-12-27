@@ -3,7 +3,7 @@
 -- Last1 Panel remet ce fichier : changez plutôt monitors.conf.
 local dir = @DOSSIER@
 
--- arguments d'une règle « monitor = … » et leur sorte en Lua
+-- args of a "monitor = …" rule and their Lua type
 local kinds = {
     transform = "number", bitdepth = "number", vrr = "number", sdrbrightness = "number", sdrsaturation = "number",
     supports_wide_color = "number", supports_hdr = "number", sdr_min_luminance = "number", sdr_max_luminance = "number",
@@ -31,8 +31,8 @@ local function add(rule)
     rules[#rules + 1] = rule
 end
 
--- `mine` : règles d'un fichier réglé à la main ou dans une fenêtre (un écran qui y
--- est allumé l'est, même éteint plus haut)
+-- `mine`: rules from a file set by hand or from a window (a screen turned on there
+-- stays on, even if turned off higher up)
 local function read(all, mine)
     for _, raw in ipairs(all) do
         local value = trim((raw:gsub("#.*$", ""))):match("^monitor%s*=%s*(.*)$")
@@ -56,7 +56,7 @@ end
 local conf = lines("monitors.conf")
 read(conf, trim(conf[1] or "") ~= "# gtl:auto")
 
--- réglage à l'essai : ne compte que le temps d'y répondre
+-- setting on trial: only counts while the player answers
 local try = lines("last1-panel-essai.txt")
 if os.time() < (tonumber((try[1] or ""):match("(%d+)")) or 0) then read(try, true) end
 
@@ -66,7 +66,7 @@ local function rule_of(name)
         if rule.output == name then return rule end
         if rule.output == "" then any = rule end
     end
-    -- jamais réglé : la règle de tous les écrans, à son nom
+    -- never set: the all-screens rule, under its name
     local rule = { output = name, mode = "preferred", position = "auto", scale = "auto" }
     for key, value in pairs(any or {}) do
         if key ~= "output" then rule[key] = value end
@@ -80,8 +80,8 @@ for _, line in ipairs(lines("last1-panel-couleurs.txt")) do
     if name then rule_of(name).icc = icc end
 end
 
--- Écran coupé ici, et l'autre débranché, en panne ou sur une nouvelle carte (les
--- noms changent) : plus aucune image. Ceux qui restent branchés sont rallumés.
+-- Screen turned off here and the other one unplugged, dead or on a new card (names
+-- change): no picture at all. The ones still plugged in get turned back on.
 local function blind()
     local off = {}
     for _, rule in ipairs(rules) do if rule.disabled then off[rule.output] = true end end
@@ -107,7 +107,7 @@ if blind() then
 end
 
 for _, rule in ipairs(rules) do
-    -- un profil ferait perdre le HDR ; effacé, il ferait une erreur à l'écran
+    -- a profile would drop HDR; cleared, it'd show an error on screen
     local file = rule.icc and rule.cm ~= "hdr" and rule.cm ~= "hdredid" and io.open(rule.icc, "r")
     if file then file:close() else rule.icc = nil end
     hl.monitor(rule)

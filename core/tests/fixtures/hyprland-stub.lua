@@ -1,5 +1,5 @@
--- Hyprland 0.57 vu par last1-panel-ecran-principal.lua, dit ce qu'on lui demande.
--- `proc` : dossier lu à la place de /proc ; `installed` : Last1 Panel est là
+-- Hyprland 0.57 as last1-panel-ecran-principal.lua sees it, tells what it's asked.
+-- `proc`: folder read instead of /proc; `installed`: Last1 Panel is there
 windows, installed = {}, true
 local open, stub = io.open, debug.getinfo(1, "S").source:sub(2)
 function io.open(path, how)
@@ -39,7 +39,7 @@ hl = {
         table.insert(timers, what)
     end,
 }
--- une fenêtre s'ouvre, comme Hyprland la donne
+-- a window opens, as Hyprland hands it over
 local opened = 0
 function window(class, pid, screen, title)
     opened = opened + 1

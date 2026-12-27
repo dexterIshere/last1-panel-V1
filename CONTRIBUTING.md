@@ -11,6 +11,17 @@ bun run check
 
 Every push to `main` publishes a release on last1.fun through CI, so keep it green.
 
+## Commits
+
+Author `dexterIshere <theskar.company@gmail.com>`, message in English, and no
+trailer besides the release notes below (no co-authors, no sign-offs).
+`tools/check-commits.sh` checks the whole history in CI and nothing gets
+published until it passes.
+
+```bash
+git -c user.name=dexterIshere -c user.email=theskar.company@gmail.com commit
+```
+
 ## Release notes
 
 If a commit changes something players see or feel, add a short line for them in
