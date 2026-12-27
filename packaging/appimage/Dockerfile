@@ -1,5 +1,5 @@
-# Container of the Last1 Panel AppImage, identical on GitHub Actions and on a
-# PC (packaging/appimage/make.sh runs it).
+# Containers of the Last1 Panel AppImage, identical on GitHub Actions and on a
+# PC (packaging/appimage/make.sh runs them): "build" makes it, "test" opens it.
 #
 # An AppImage runs on systems at least as new as the one it's built on:
 # Debian 12 (glibc 2.36) covers Arch, CachyOS and every current gaming distro.
@@ -70,3 +70,19 @@ ENV APPIMAGE_EXTRACT_AND_RUN=1
 
 COPY --chmod=0755 build.sh /usr/local/bin/build-last1-panel
 ENTRYPOINT ["build-last1-panel"]
+
+# A player's PC: a graphical session and the libraries every desktop has, none
+# of the ones the AppImage must bring. No FUSE either
+FROM base AS test
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        dbus libasound2 libcom-err2 libdrm2 libegl1 libexpat1 libfontconfig1 \
+        libfreetype6 libfribidi0 libgbm1 libgl1 libgles2 libgmp10 libgpg-error0 \
+        libharfbuzz0b libwayland-client0 libx11-6 libx11-xcb1 libxcb1 \
+        fonts-dejavu-core x11-apps xauth xvfb \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home player
+COPY --chmod=0644 runtime-x86_64 /usr/local/share/appimage-runtime-x86_64
+COPY --chmod=0755 test.sh /usr/local/bin/test-last1-panel
+USER player
+ENTRYPOINT ["test-last1-panel"]

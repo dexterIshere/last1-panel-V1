@@ -141,7 +141,7 @@ params: `?bureau=plasma`, `?carte=amd`, `?lact=arrete`, `?steam=ouvert`,
 
 Arch package: `packaging/arch/build.sh <version> <dir>` (PKGBUILD in
 `packaging/arch/`). AppImage: `packaging/appimage/make.sh <version> <dir>`
-(Docker; built on Debian 12). On every commit to `main`, CI
+(Docker; built on Debian 12, then opened there). On every commit to `main`, CI
 builds both and publishes them together on last1.fun
 (`tools/publish-release.sh`, with a publish token limited to Last1 Panel;
 last1.fun signs the version). Without the token, that step fails and nothing is

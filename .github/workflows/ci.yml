@@ -85,8 +85,9 @@ jobs:
           path: framegen-dist/
           if-no-files-found: error
 
-  # AppImage built on Debian 12 (packaging/appimage), so it
-  # runs on anything newer
+  # AppImage built on Debian 12 (packaging/appimage), so it runs on anything
+  # newer, then opened there: nothing goes further if it doesn't install or
+  # show its window
   appimage:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [check, framegen]
@@ -103,7 +104,7 @@ jobs:
       - id: version
         name: Version (Cargo.toml version plus the run number)
         run: echo "value=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1).r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-      - name: AppImage
+      - name: AppImage, built then opened
         run: |
           tools/release-notes.sh > release-notes.tsv
           packaging/appimage/make.sh '${{ steps.version.outputs.value }}' dist
